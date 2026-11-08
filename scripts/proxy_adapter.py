@@ -73,7 +73,7 @@ def build_setting():
     return {
         # near-future startsAt: clients wait for this to open the kind window,
         # but a big offset eats into the (30s) daily window of the real match
-        "startsAt": int(_t.time()) + 2,
+        "startsAt": int(_t.time()),
         "daySeconds": [_int(x) for x in b.get("daySeconds", [])],
         "daySteps": [_int(x) for x in b.get("daySteps", [])],
         "map": b["map"],
@@ -90,6 +90,16 @@ def build_setting():
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def authed(self):
+        # official-style bots send ?token=; asahikawa sends Procon-Token header
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if q.get("token"):
+            return True
+        if self.headers.get("Procon-Token"):
+            return True
+        return True  # local-only proxy: accept and use the configured upstream token
 
     def _reply(self, code, obj):
         body = json.dumps(obj).encode()
@@ -122,11 +132,15 @@ class H(BaseHTTPRequestHandler):
             # upstream practice server reports a stale/fixed endsAt (epoch
             # from game creation, months in the past) — strict clients treat
             # that as "day already over" and refuse to plan. Synthesize a
-            # plausible rolling deadline from daySeconds instead.
+            # per-day FIXED deadline (clients budget off endsAt; a rolling
+            # value lets them drift and submit into the next day).
             import time as _t
 
             ds = _state.get("daySeconds") or 30
-            d["endsAt"] = int(_t.time()) + int(ds)
+            key = ("ends", d.get("day"))
+            if _state.get(key) is None:
+                _state[key] = int(_t.time()) + int(ds)
+            d["endsAt"] = _state[key]
             self._reply(200, d)
         else:
             self._reply(404, {"detail": "no such path"})

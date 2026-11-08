@@ -1,0 +1,42 @@
+{
+  "_comment": "Fixture tay-verify (hand-verified) — scenario A. Ban do 4x3, even-r. EXPECTED VALUES phai khop voi test_official_example.cpp (nguon su-that duy nhat). Ma tran mo ta o day chi de doc; ban dich executable la test C++.",
+  "name": "scenario_A_multi_rules",
+  "map": {
+    "width": 4, "height": 3,
+    "terrain": { "5": "ROAD", "_others": "PLAIN" },
+    "spots": [
+      { "cell": 2, "chain": 0, "maxStock": 1 },
+      { "cell": 9, "chain": 1, "maxStock": 2 }
+    ],
+    "agentStarts": [0, 1, 3]
+  },
+  "config": { "F_max": 6 },
+  "day": { "steps": 12, "roadState": "all_CLEAR" },
+  "agentTypes": ["PATROL", "PATROL", "REFUEL"],
+  "plans": {
+    "agent0": ["MOVE 4", "MOVE 5", "MOVE 9", "WAIT 2", "MOVE 5"],
+    "agent1": ["MOVE 2", "MOVE 1", "MOVE 2", "WAIT 3"],
+    "agent2": ["MOVE 7", "MOVE 6", "MOVE 5", "WAIT 2"]
+  },
+  "expected": {
+    "ok": true,
+    "portions": 2,
+    "harvestOrder": [
+      { "agent": 1, "spot": 0, "step": 2 },
+      { "agent": 0, "spot": 1, "step": 5 }
+    ],
+    "dayChains": [0, 1],
+    "endStates": [
+      { "cell": 5, "fuel": 6 },
+      { "cell": 2, "fuel": 3 },
+      { "cell": 5, "fuel": 0 }
+    ],
+    "stops": { "5": 9 },
+    "notes": [
+      "A0: gap spot 9 o t=5 (qua duong 5 CLEAR, 1 step, 2 fuel); ve lai duong 5 luc t=9, forced wait -> A2 doi tren 5 => nap day: fuel cuoi = 6",
+      "A1: gap spot 2 hai lan, chi lan dau (t=2) duoc thuong",
+      "stops[5] = A0 forced(3) + A2 WAIT(2) + A2 forced(4) = 9; MOVE tren o duong KHONG dem (trafficCountsMove=false)",
+      "Kiểm tra them: BAD_TARGET_POND/ADJ/NOT_ENOUGH_STEPS/NOT_ENOUGH_FUEL/ZERO_WAIT pin trong test C++"
+    ]
+  }
+}

@@ -1,0 +1,752 @@
+// rest_main.cpp — Online runner: plays a match against the HEXUDON REST
+// server driven by .env configuration. Reuses the offline solver pipeline.
+//
+// .env keys:
+//   HEXUDON_API_BASE   e.g. https://hexudon.hairbui76.id.vn
+//   HEXUDON_TOKEN      JWT bearer token (team login)
+//   HEXUDON_GAME_ID    match id
+//
+// Flow per the server OpenAPI:
+//   1. GET  /api/game/board          -> map, spots, fuelLimits, thresholds, days
+//   2. run role assignment locally, POST /api/game/agent-types
+//   3. loop: GET /api/game/day -> solve -> POST /api/game/actions, sleep until
+//      the next day is live; stop when the match status says finished.
+#include "solver/env_loader.hpp"
+#include "solver/hex_rest_client.hpp"
+#include "solver/mini_json.hpp"
+#include "solver/solvers.hpp"
+#include "solver/config.hpp"
+#include "solver/simulator_bridge.hpp"
+#include <chrono>
+#include <thread>
+#include <cstdio>
+#include <memory>
+
+using namespace hexudon;
+
+namespace {
+
+struct BoardInfo {
+    GameMap map;
+    Config cfg;
+    std::vector<int> daySteps;
+    double daySeconds0 = 0; // first day duration (fallback polling rhythm)
+    int numDays = 0;
+    bool isPractice = false;
+};
+
+// GET /api/game/board -> map config. Fills the CORE Config placeholders with
+// the REAL server values (fuel limits, thresholds, numTeams).
+bool fetchBoard(RestClient& api, const std::string& gameId, BoardInfo& bi) {
+    HttpResponse r = api.get("/api/game/board?game_id=" + gameId);
+    if (!r.ok2xx()) {
+        fprintf(stderr, "[rest] board: HTTP %ld: %s\n", r.status, r.body.substr(0, 200).c_str());
+        return false;
+    }
+    const std::string& b = r.body;
+    GameMap& m = bi.map;
+    m.H = (int)mj::num(b, "height");
+    m.W = (int)mj::num(b, "width");
+    if (m.H <= 0 || m.W <= 0) {
+        fprintf(stderr, "[rest] board: missing height/width\n");
+        return false;
+    }
+    m.N = m.H * m.W;
+    m.terrain.assign(m.N, Terrain::PLAIN);
+    // CONFIRMED live by probing: 0=Plain, 1=Road, 2=Mountain, 3=Pond.
+    // (Moving onto terrain=2 cells is accepted; terrain=3 cells trigger
+    //  "move onto a pond" — we previously had Pond/Mountain swapped.)
+    auto rows = mj::intArray2D(b, "cells");
+    for (int rr = 0; rr < (int)rows.size() && rr < m.H; ++rr)
+        for (int cc = 0; cc < (int)rows[rr].size() && cc < m.W; ++cc) {
+            int t = (int)rows[rr][cc];
+            m.terrain[rr * m.W + cc] =
+                (t == 1) ? Terrain::ROAD :
+                (t == 3) ? Terrain::POND :
+                (t == 2) ? Terrain::MOUNTAIN : Terrain::PLAIN;
+        }
+    // spots: [{brand,pos,stocks},...]
+    m.spots.clear();
+    for (const std::string& obj : mj::objectsInArray(b, "spots")) {
+        Spot s;
+        s.chain = (int)mj::num(obj, "brand", -1);
+        s.cell  = (int)mj::num(obj, "pos", -1);
+        s.maxStock = (int)mj::num(obj, "stocks", -1);
+        if (s.cell >= 0 && s.chain >= 0) m.spots.push_back(s);
+    }
+    m.numChains = 0;
+    for (auto& s : m.spots) m.numChains = std::max(m.numChains, s.chain + 1);
+    // agent starts live in the TEAM-specific /api/game/config (field "agents").
+    HttpResponse cr = api.get("/api/game/config?game_id=" + gameId);
+    if (cr.ok2xx()) {
+        auto v = mj::intArray(cr.body, "agents");
+        for (long long x : v) m.agentStartCells.push_back((int)x);
+    }
+    if (m.agentStartCells.empty()) {
+        // fallback: same-named fields on the board payload
+        for (const char* key : {"agents", "agent_positions", "positions"}) {
+            auto v = mj::intArray(b, key);
+            if (!v.empty()) {
+                for (long long x : v) m.agentStartCells.push_back((int)x);
+                break;
+            }
+        }
+    }
+    // core Config placeholders replaced by REAL server values
+    bi.cfg.F_max = (int)mj::num(b, "fuelLimits", mj::num(b, "fuel_limits", 50));
+    bi.cfg.crowdedThreshold = (int)mj::num(b, "busyThreshold", mj::num(b, "busy_threshold", 10));
+    bi.cfg.jammedThreshold = (int)mj::num(b, "jammedThreshold", mj::num(b, "jammed_threshold", 30));
+    bi.cfg.numTeams = (int)mj::num(b, "players", 10);
+    // day steps schedule
+    bi.daySteps.clear();
+    for (const char* key : {"daySteps", "day_steps", "steps"}) {
+        auto v = mj::intArray(b, key);
+        if (!v.empty()) { for (long long x : v) bi.daySteps.push_back((int)x); break; }
+    }
+    auto secs = mj::intArray(b, "daySeconds");
+    if (!secs.empty()) bi.daySeconds0 = (double)secs[0];
+    bi.numDays = (int)bi.daySteps.size();
+    bi.isPractice = b.find("\"is_practice\":true") != std::string::npos;
+    return !m.agentStartCells.empty() && bi.numDays > 0;
+}
+
+// ---- Traffic forecaster from opponent replay (exploit #1) ----
+// Opponent road-idle steps observed in the last finished day(s) are a strong
+// prior for tomorrow: agents park where they ended today, and repeat routes.
+// traffic[cell] = opponent idle steps on that road cell last completed day.
+// The DayInfo the solver receives only carries TODAY's server state; the
+// forecaster instead produces a speculative next-day overlay the caller may
+// use to bias route choice AWAY from cells likely to become JAMMED tomorrow.
+// ownAgents: our agent start cells (from /api/game/config) — used to identify
+// our own team in the replay by position match, replacing the old hardcoded
+// team-id "82" which would silently break on any server/team change.
+std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& gameId,
+                                          const GameMap& m,
+                                          const std::vector<int>& ownAgents) {
+    std::vector<int> idle(m.N, 0);
+    HttpResponse r = api.get("/api/game/replay?game_id=" + gameId);
+    if (!r.ok2xx() || m.N <= 0) return idle;
+    const std::string& s = r.body;
+    // "days":[...] — iterate teams of the LAST day entry only.
+    size_t dp;
+    if (!mj::findKey(s, "days", dp)) return idle;
+    std::string daysArr = mj::arrayAt(s, "days");
+    // find last day object: scan top-level objects inside days array
+    std::string lastDay;
+    {
+        size_t i = 0;
+        while (i < daysArr.size()) {
+            size_t o = daysArr.find('{', i);
+            if (o == std::string::npos) break;
+            size_t depth = 0, j = o;
+            for (; j < daysArr.size(); ++j) {
+                if (daysArr[j] == '{') ++depth;
+                else if (daysArr[j] == '}') { --depth; if (depth == 0) break; }
+            }
+            if (j >= daysArr.size()) break;
+            lastDay = daysArr.substr(o, j - o + 1);
+            i = j + 1;
+        }
+    }
+    if (lastDay.empty()) return idle;
+    // teams: [ {team_id, frames: [ {step, agents:[{cell,...}] } ] } ]
+    for (const std::string& team : mj::objectsInArray(lastDay, "teams")) {
+        std::string tid = mj::str(team, "team_id");
+        // identify ourselves: explicit env override first, else positional
+        // match of the frame-0 agent cells against OUR start cells.
+        const char* envTid = std::getenv("HEXUDON_TEAM_ID");
+        bool isOwn = envTid && tid == envTid;
+        if (!isOwn) {
+            auto frames = mj::objectsInArray(team, "frames");
+            if (!frames.empty()) {
+                std::vector<int> f0;
+                for (const std::string& ag : mj::objectsInArray(frames[0], "agents"))
+                    f0.push_back((int)mj::num(ag, "cell", -1));
+                if (f0.size() == ownAgents.size()) {
+                    int matched = 0;
+                    for (int c : f0) {
+                        for (int oc : ownAgents) if (c == oc) { ++matched; break; }
+                    }
+                    isOwn = (matched == (int)ownAgents.size());
+                }
+            }
+        }
+        if (isOwn) continue; // our own team — skip, we already account for ourselves
+        for (const std::string& frame : mj::objectsInArray(team, "frames")) {
+            for (const std::string& ag : mj::objectsInArray(frame, "agents")) {
+                int cell = (int)mj::num(ag, "cell", -1);
+                if (cell >= 0 && cell < m.N && m.terrain[cell] == Terrain::ROAD)
+                    idle[cell] += 1; // one frame = one step stationary on a road cell
+            }
+        }
+    }
+    return idle;
+}
+
+} // namespace
+
+int main() {
+    const Env& env = Env::instance();
+    std::string base = env.get("HEXUDON_API_BASE", "https://hexudon.hairbui76.id.vn");
+    std::string token = env.get("HEXUDON_TOKEN");
+    std::string gameId = env.get("HEXUDON_GAME_ID");
+    if (token.empty() || gameId.empty()) {
+        fprintf(stderr, "Missing HEXUDON_TOKEN / HEXUDON_GAME_ID (set in .env or environment)\n");
+        return 1;
+    }
+    RestClient api(base, token);
+
+    BoardInfo bi;
+    if (!fetchBoard(api, gameId, bi)) {
+        fprintf(stderr, "[rest] could not load board — aborting\n");
+        return 1;
+    }
+    printf("[rest] board: %dx%d, %zu spots, %d chains, %d days, F_max=%d, agents=%zu\n",
+           bi.map.H, bi.map.W, bi.map.spots.size(), bi.map.numChains,
+           bi.numDays, bi.cfg.F_max, bi.map.agentStartCells.size());
+
+    int preSelectedK = -1; // set when the fast POST succeeded
+    // ---- FAST agent-type submission (startup-race fix, live lesson
+    // 2026-11-08 game 1addebd7: 48-team game's selection window closes while
+    // APSP/via-table/role-assignment boot was still running; agent-types POST
+    // then hit HTTP 400 "closed" -> missed_selection + roles locked to
+    // defaults for the whole match). We now claim types IMMEDIATELY after
+    // the board loads using the cheap total-demand heuristic; the refined
+    // assignTwoDay result may still PATCH the types later if the window is
+    // still open (second POST), but we never miss the window itself.
+    {
+        int Apre = (int)bi.map.agentStartCells.size();
+        long long totalSteps = 0;
+        for (int s : bi.daySteps) totalSteps += s;
+        // demand model: ~1.5 fuel/step averaged over plain/road, patrol count K
+        // K-floor (chain coverage): each patrol reliably sustains ~4.5 fresh
+        // chains/day across tested formats (day1/day2 本選 sweeps); fewer
+        // patrols than ceil(chains/4.5) forfeit full-type coverage or rely
+        // on cross-day retry. Measured optima: A4/12ch -> 3, A5/18ch -> 4,
+        // A7/25ch -> 5.
+        // Empirical K table (day1+day2 full sweeps, lex-best): A4->3, A5->4,
+        // A7->5 — matches K = A - ceil(A/5) (1-2 refuelers by team size).
+        int Kcov = Apre - (Apre + 4) / 5;
+        int Kfuel = (int)(((long long)totalSteps * 3 / 2)
+                          / std::max((long long)1, (long long)bi.cfg.F_max * 8 / 10));
+        Kfuel = std::min(Kfuel, Apre);
+        int Kpre = std::min(Kcov >= 1 ? Kcov : Apre, std::max(1, Kfuel));
+        if (Apre >= 2) Kpre = std::min(Kpre, Apre - 1); // always keep >=1 refueler
+        if (Kpre < 1) Kpre = std::max(1, Apre - 1);
+        std::string bodyPre = "{\"game_id\":\"" + gameId + "\",\"types\":[";
+        for (int a = 0; a < Apre; ++a)
+            bodyPre += std::to_string(a < Kpre ? 0 : 1) + (a + 1 < Apre ? "," : "");
+        bodyPre += "]}";
+        HttpResponse rPre = api.post("/api/game/agent-types", bodyPre);
+        printf("[rest] pre-boot agent-types: HTTP %ld %s (K=%d)\n",
+               rPre.status, rPre.body.substr(0, 120).c_str(), Kpre);
+        if (rPre.ok2xx() || rPre.body.find("\"ok\"") != std::string::npos) preSelectedK = Kpre;
+    }
+
+    RuleVariant rules;
+    SolverConfig scfg; {
+        std::ifstream f("config.json");
+        if (f) { std::stringstream ss; ss << f.rdbuf(); scfg = loadSolverConfig(ss.str()); }
+    }
+    rules.layout = scfg.offsetType;
+    HexGrid grid(bi.map, rules.layout);
+    static ApspTables apBoot;
+    {
+        DayInfo clearDay;
+        clearDay.roadState.assign(bi.map.N, RoadState::CLEAR);
+        std::vector<int> dests;
+        for (auto& s : bi.map.spots) dests.push_back(s.cell);
+        for (int c : bi.map.agentStartCells) dests.push_back(c);
+        std::sort(dests.begin(), dests.end());
+        dests.erase(std::unique(dests.begin(), dests.end()), dests.end());
+        apBoot.computeDestinations(grid, clearDay, dests);
+    }
+
+    // ---- Pass-through via-table (research upgrade) ----
+    // For every ordered spot pair, count OTHER spots lying on the deterministic
+    // hop-chain shortest path. Cheap (<= NS^2 * pathlen). Fed to the solvers so
+    // greedy favours routes that graze free spots (server harvests on
+    // move-through, no stop needed).
+    std::vector<int8_t> viaTbl;
+    int viaNS = (int)bi.map.spots.size();
+    {
+        const auto& spots = bi.map.spots;
+        viaTbl.assign((size_t)viaNS * 64, 0);
+        if (viaNS <= 64) {
+            auto spotAt = [&](int cell) {
+                for (int i = 0; i < viaNS; ++i) if (spots[i].cell == cell) return i;
+                return -1;
+            };
+            for (int i = 0; i < viaNS; ++i) {
+                for (int j = 0; j < viaNS; ++j) {
+                    if (i == j) continue;
+                    int u = spots[i].cell, v = spots[j].cell;
+                    if (apBoot.steps(u, v) < 0) continue;
+                    int cnt = 0;
+                    while (u != v) {
+                        int h = apBoot.hop(u, v);
+                        if (h < 0) break;
+                        u = h;
+                        if (u == v) break;
+                        int k = spotAt(u);
+                        if (k >= 0 && k != i && k != j) ++cnt;
+                    }
+                    viaTbl[(size_t)i * 64 + j] = (int8_t)std::min(cnt, 100);
+                }
+            }
+        }
+    }
+
+    int A = (int)bi.map.agentStartCells.size();
+    const char* actionsEp = bi.isPractice ? "/api/game/practice/actions"
+                                          : "/api/game/actions";
+    std::vector<AgentState> states(A);
+    for (int a = 0; a < A; ++a)
+        states[a] = {bi.map.agentStartCells[a], bi.cfg.F_max, AgentType::PATROL};
+
+    // role assignment on the boot (CLEAR) day-1 model
+    std::array<AgentType, MAX_AGENTS> types{};
+    {
+        DayInfo d1; d1.steps = bi.daySteps.empty() ? 100 : bi.daySteps[0];
+        d1.roadState.assign(bi.map.N, RoadState::CLEAR);
+        TimeManager tm;
+        tm.start(std::chrono::milliseconds(scfg.roleAssignmentLimitMs));
+        RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, apBoot);
+        // fuel-aware 2-day chained assignment: refuelers pay off from day 2+
+        // when overnight fuel does NOT reset (official format F_max=40 etc.)
+        // Without fuelPenalty the eval sees only today's portions and picks
+        // K=A (all-patrol) — which starves from day 3 on F_max=40 maps.
+        ra.setFuelPenalty(scfg.fuelPenalty);
+        DayInfo d2; d2.steps = bi.daySteps.size() > 1 ? bi.daySteps[1] : d1.steps;
+        d2.roadState.assign(bi.map.N, RoadState::CLEAR);
+        int K = ra.assignTwoDay(states, d1, d2, types, scfg.tuning(), scfg.energyWeights(), tm);
+        // Short-fuel heuristic v2: decide by TOTAL MATCH DEMAND, not a bare
+        // F_max cutoff. Non-resetting fuel means each patrol must cover its
+        // share of ~1.5 fuel/step (plain 1, road 2) for the WHOLE match from
+        // one tank unless refueled. Observed live (game 1addebd7): F_max=161,
+        // ~1300 total steps -> all-patrol starved from day 2 (5 srv/day).
+        {
+            long long totalSteps = 0;
+            for (int s : bi.daySteps) totalSteps += s;
+            long long demandPerPatrol = (totalSteps * 3 / 2) / std::max(1, K);
+            if (K >= A && demandPerPatrol > (long long)bi.cfg.F_max) {
+                K = A - 1;
+                RoleAssigner<CoreSimulator>::fillTypes(types, A, K);
+                printf("[rest] short-fuel override v2: totalSteps=%lld demand/patrol=%lld > F_max=%d -> K=%d\n",
+                       totalSteps, demandPerPatrol, bi.cfg.F_max, K);
+            }
+        }
+        printf("[rest] role assignment: %d patrol, %d refuel\n", K, A - K);
+        // refine-POST: only if the refined K differs from what we already
+        // claimed pre-boot AND the window may still be open (400 harmless).
+        if (K != preSelectedK) {
+            std::string body = "{\"game_id\":\"" + gameId + "\",\"types\":[";
+            for (int a = 0; a < A; ++a) body += std::to_string((int)(types[a] == AgentType::PATROL ? 0 : 1)) + (a + 1 < A ? "," : "");
+            body += "]}";
+            HttpResponse r = api.post("/api/game/agent-types", body);
+            printf("[rest] agent-types refine: HTTP %ld %s\n", r.status, r.body.substr(0, 120).c_str());
+            if (r.ok2xx() || r.body.find("\"ok\"") != std::string::npos) {
+                preSelectedK = K;
+            } else if (preSelectedK >= 0) {
+                // window closed with the OLD selection: server keeps pre-K —
+                // our solver model must MATCH the server truth, not the wish.
+                K = preSelectedK;
+                RoleAssigner<CoreSimulator>::fillTypes(types, A, K);
+                printf("[rest] agent-types refine rejected — falling back to server-locked K=%d\n", K);
+            }
+        } else {
+            printf("[rest] agent-types: kept pre-boot selection (K=%d)\n", K);
+        }
+        // sync the SOLVER model with whatever the SERVER actually locked in
+        for (int a = 0; a < A; ++a) states[a].type = types[a];
+    }
+
+    // main day loop: poll /day until each day is open, solve, submit, advance
+    EnergyWeights wBase = scfg.energyWeights();
+    wBase.roadBusyThreshold = bi.cfg.crowdedThreshold; // real server busy threshold
+    // end-game daily-chain targeting (A/B'd on 本選day2): env-gated profile,
+    // default mild (weight-boost only, no udon division — aggressive variants
+    // lost unique types on RV maps; see bench5 ENDGAME_* knobs to reproduce).
+    int egDays = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 0;
+    long long egWDaily = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 0;
+    double egBias = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.0;
+    EnergyWeights w = wBase;
+    int dayDone = 0;
+    int submittedDay = -1;
+    while (dayDone < bi.numDays) {
+        // current-day info (409 while in agent-selection window -> wait)
+        HttpResponse r = api.get("/api/game/day?game_id=" + gameId);
+        if (r.status == 409) {
+            HttpResponse st = api.get("/api/game/state?game_id=" + gameId);
+            std::string stat = mj::str(st.body, "status");
+            if (stat == "finished") { printf("[rest] server reports match finished\n"); break; }
+            long long sd = mj::num(st.body, "day", -1);
+            double selIn = mj::fnum(st.body, "selection_opens_in", -1);
+            double selDl = mj::fnum(st.body, "selection_deadline_in", -1);
+            printf("[rest] waiting for day to open (state.day=%lld sel_opens_in=%.1f dl=%.1f)\n",
+                   sd, selIn, selDl);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            continue;
+        }
+        if (!r.ok2xx()) {
+            fprintf(stderr, "[rest] day info: HTTP %ld — retry in 5s\n", r.status);
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            continue;
+        }
+        const std::string& d = r.body;
+        long long serverDay = mj::num(d, "day", -1);
+        if (serverDay < 0) {
+            // day not open on this endpoint either
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            continue;
+        }
+        // server can serve a terminal "day":numDays once the match ends (or
+        // past-the-end day index) — that day has no steps to fill and used to
+        // produce an EMPTY plan that got 422'd. Ignore anything out of range.
+        if ((int)serverDay >= bi.numDays) {
+            printf("[rest] day %lld out of range (%d days) — treating as finished\n",
+                   serverDay, bi.numDays);
+            break;
+        }
+        if ((int)serverDay == submittedDay) {
+            // already submitted for this day: wait for the next one
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            continue;
+        }
+        dayDone = (int)serverDay;
+        // per-day end-game profile: recompute weights for this day phase
+        {
+            int daysLeft = bi.numDays - (dayDone + 1);
+            bool endgame = egDays > 0 && daysLeft < egDays;
+            w = wBase;
+            if (endgame) {
+                if (egWDaily > 0) w.wDailyChain = egWDaily;
+                printf("[rest] ENDGAME day %d/%d: wDailyChain=%lld bias=%.1f\n",
+                       dayDone + 1, bi.numDays, w.wDailyChain, egBias);
+            }
+        }
+        // exploit #1: opponent road-idle forecaster (replay of finished days).
+        // Cheap (~1 request/day); harmless for single-player games (returns zeros).
+        static std::vector<int> forecast;
+        forecast.assign(bi.map.N, 0);
+        if (dayDone > 0) {
+            forecast = forecastOpponentRoadIdle(api, gameId, bi.map, bi.map.agentStartCells);
+            int risky = 0;
+            for (int v = 0; v < bi.map.N; ++v)
+                if (forecast[v] > 0) ++risky;
+            if (risky > 0)
+                printf("[rest] day %d forecast: %d opponent-parked road cells\n", dayDone, risky);
+        }
+        // status
+        // /day carries no step count; trust /state's steps_today, else daySteps[day].
+        long long steps = -1;
+        {
+            HttpResponse st = api.get("/api/game/state?game_id=" + gameId);
+            if (st.ok2xx()) steps = mj::num(st.body, "steps_today", -1);
+        }
+        if (steps < 0 && dayDone < (int)bi.daySteps.size()) steps = bi.daySteps[dayDone];
+        if (steps < 0) steps = mj::num(d, "steps", mj::num(d, "day_steps", 100));
+        // positions & fuel: /day serves "agents":[{"kind":0,"pos":558,"fuel":468},...]
+        // (fallback: legacy "positions"/"fuel" arrays)
+        {
+            std::vector<long long> pos, fuel;
+            size_t pa = d.find("\"agents\"");
+            if (pa != std::string::npos) {
+                size_t ob = d.find('[', pa);
+                size_t cb2 = d.find(']', ob);
+                if (ob != std::string::npos && cb2 != std::string::npos) {
+                    size_t i = ob;
+                    while (true) {
+                        size_t eo = d.find('{', i);
+                        if (eo == std::string::npos || eo > cb2) break;
+                        size_t ec = d.find('}', eo);
+                        long long kind = mj::num(d.substr(eo, ec - eo + 1), "kind", -1);
+                        pos.push_back(mj::num(d.substr(eo, ec - eo + 1), "pos", -1));
+                        fuel.push_back(kind == 0 ? mj::num(d.substr(eo, ec - eo + 1), "fuel", bi.cfg.F_max) : 0);
+                        i = ec + 1;
+                    }
+                }
+            } else {
+                pos = mj::intArray(d, "positions");
+                fuel = mj::intArray(d, "fuel");
+            }
+            if ((int)pos.size() == A) {
+                for (int a = 0; a < A; ++a) states[a].cell = (int)pos[a];
+                for (int a = 0; a < A; ++a)
+                    if (types[a] == AgentType::PATROL && fuel[a] >= 0)
+                        states[a].fuel = (int)fuel[a];
+            } else {
+                fprintf(stderr, "[rest] WARN: parsed %zu agent positions (expected %d)\n", pos.size(), A);
+            }
+        }
+
+        DayInfo day;
+        day.steps = (int)steps;
+        day.roadState.assign(bi.map.N, RoadState::CLEAR);
+        // /day serves "traffics":[{"pos":2,"status":0},...] (array of objects);
+        // older field name "road_condition" was a map {cell:state} — kept as fallback.
+        {
+            auto applyState = [&](int cell, int st) {
+                if (cell >= 0 && cell < bi.map.N)
+                    day.roadState[cell] = st >= 2 ? RoadState::JAMMED
+                                      : st == 1 ? RoadState::CROWDED
+                                                 : RoadState::CLEAR;
+            };
+            size_t tp = d.find("\"traffics\"");
+            if (tp != std::string::npos) {
+                size_t ob = d.find('[', tp);
+                size_t cb2 = d.find(']', ob);
+                if (ob != std::string::npos && cb2 != std::string::npos) {
+                    size_t i = ob;
+                    while (true) {
+                        size_t eo = d.find('{', i);
+                        if (eo == std::string::npos || eo > cb2) break;
+                        size_t ec = d.find('}', eo);
+                        if (ec == std::string::npos) break;
+                        std::string obj = d.substr(eo, ec - eo + 1);
+                        applyState((int)mj::num(obj, "pos", -1), (int)mj::num(obj, "status", 0));
+                        i = ec + 1;
+                    }
+                }
+            } else {
+                size_t p = d.find("\"road_condition\"");
+                if (p == std::string::npos) p = d.find("\"roads\"");
+                if (p != std::string::npos) {
+                    size_t ob = d.find('{', p);
+                    size_t cb = d.find('}', ob);
+                    if (ob != std::string::npos && cb != std::string::npos) {
+                        size_t i = ob;
+                        while (true) {
+                            size_t qs = d.find('"', i);
+                            if (qs == std::string::npos || qs >= cb) break;
+                            size_t qe = d.find('"', qs + 1);
+                            if (qe == std::string::npos) break;
+                            int cell = atoi(d.substr(qs + 1, qe - qs - 1).c_str());
+                            size_t colon = d.find(':', qe);
+                            int st = atoi(d.c_str() + colon + 1);
+                            applyState(cell, st);
+                            i = qe + 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- match-wide collected-chains mask (kyogi globalBrands port) ----
+        // Replay YESTERDAY's accepted plan from yesterday's start states to
+        // accumulate which chains the whole MATCH has collected. Drives the
+        // solver's criterion-1 bonus (see SolverBase::matchCollected_).
+        static std::bitset<1024> matchMask;
+        static std::vector<AgentState> prevDayStart;
+        static DayPlan prevDayPlan;
+        static DayInfo prevDayInfo;
+        if (!prevDayStart.empty() && dayDone > 0) {
+            CoreSimulator cs;
+            SimResult pr = cs.simulate(bi.map, grid, rules, bi.cfg, prevDayInfo,
+                                       prevDayStart, prevDayPlan);
+            if (pr.ok) {
+                for (int c = 0; c < 1024; ++c) if (pr.dayChains.test(c)) matchMask.set(c);
+            }
+        }
+        prevDayStart.assign(states.begin(), states.end());
+        prevDayPlan = DayPlan{};
+        prevDayInfo = day;
+
+        // solve
+        const ApspTables* apToday = &apBoot;
+        static ApspTables apDaily;
+        bool allClear = true;
+        for (RoadState rs : day.roadState) if (rs != RoadState::CLEAR) { allClear = false; break; }
+        if (!allClear) {
+            std::vector<int> dests;
+            for (auto& s : bi.map.spots) dests.push_back(s.cell);
+            for (int c : bi.map.agentStartCells) dests.push_back(c);
+            std::sort(dests.begin(), dests.end());
+            dests.erase(std::unique(dests.begin(), dests.end()), dests.end());
+            apDaily.computeDestinations(grid, day, dests);
+            apToday = &apDaily;
+        }
+
+        long long usable = scfg.dailyBudgetMs - scfg.safetyBufferMs;
+        auto submitPlan = [&](const DayPlan& plan) -> bool {
+        std::string body = "{\"game_id\":\"" + gameId + "\",\"day\":" + std::to_string(dayDone) + ",\"actions\":[";
+        for (int a = 0; a < A; ++a) {
+            body += "[";
+            int curCell = states[a].cell;
+            int used = 0;
+            std::string acts;
+            for (size_t i = 0; i < plan.perAgent[a].size(); ++i) {
+                const Action& act = plan.perAgent[a][i];
+                if (act.kind == Action::MOVE) {
+                    int dir = -1;
+                    for (int d = 0; d < HexGrid::NUM_DIRS; ++d)
+                        if (grid.neighbor(curCell, d) == act.target) { dir = d; break; }
+                    if (dir < 0) { // adjacency mismatch: skip this and stop the tail
+                        fprintf(stderr, "[rest] WARN: action target %d not adjacent to %d — truncating agent %d\n",
+                                act.target, curCell, a);
+                        break;
+                    }
+                    acts += std::to_string((dir + 1) % 6);
+                    used += grid.cost(curCell, day.roadState[curCell]).first;
+                    curCell = act.target;
+                } else {
+                    acts += std::to_string(-act.k);
+                    used += act.k;
+                }
+                if (i + 1 < plan.perAgent[a].size()) acts += ",";
+            }
+            // pad the remainder of the day with WAIT so total == stepsToday
+            if (used < day.steps) acts += (acts.empty() ? "" : ",") + std::to_string(-(day.steps - used));
+            body += acts;
+            body += "]";
+            if (a + 1 < A) body += ",";
+        }
+        body += "]}";
+            HttpResponse sr = api.post(actionsEp, body);
+            printf("[rest] day %d submit: HTTP %ld %s\n", dayDone, sr.status, sr.body.substr(0, 200).c_str());
+            bool ok = sr.ok2xx() || sr.body.find("\"ok\"") != std::string::npos;
+            if (!ok) fprintf(stderr, "[rest] rejected body (len %zu): %s\n", body.size(),
+                             body.substr(0, 600).c_str());
+            else prevDayPlan = plan; // remember the ACCEPTED plan for mask replay
+            return ok;
+        };
+        // helper: compile + EOD patch + legality-gate a schedule into a plan
+        auto finalizeSchedule = [&](const Schedule& sched, DayPlan& out) -> bool {
+            PlanCompiler comp;
+            comp.ap = apToday; comp.grid = &grid; comp.map = &bi.map; comp.cfg = &bi.cfg;
+            if (!comp.compile(day, states, sched, types, out)) { out.perAgent.assign(A, {}); return false; }
+            {
+                DayPlan patched = out;
+                EndOfDayOptimizer eod;
+                eod.ap = apToday; eod.grid = &grid; eod.map = &bi.map; eod.cfg = &bi.cfg;
+                std::vector<int> stock(bi.map.spots.size());
+                for (size_t si = 0; si < bi.map.spots.size(); ++si) stock[si] = bi.map.spots[si].maxStock;
+                // exploit #1: bias overnight positioning away from roads the
+                // opponents are predicted to jam tomorrow (replay forecaster)
+                eod.apply(day, states, stock, dayDone + 1 >= bi.numDays, patched,
+                          forecast.data(), bi.cfg.jammedThreshold);
+                CoreSimulator cs;
+                if (cs.simulate(bi.map, grid, rules, bi.cfg, day, states, patched).ok) out = patched;
+                // Kyogi prepare()-equivalent: reuse the refueler's trailing
+                // idle time to top up patrols at their final cells BEFORE the
+                // day ends — prevents the "low-tank dawn" failure mode where a
+                // patrol ends at fuel=8, dawn-harvests, then sits dead all next
+                // day (live day-5 incident: 6/20 types instead of 18).
+                if (dayDone + 1 < bi.numDays) {
+                    DayPlan tail = out;
+                    SupplierTailOptimizer sto;
+                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
+                    sto.cfg = &bi.cfg;
+                    if (sto.apply(day, states, types, rules, tail, cs)
+                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
+                        out = tail;
+                }
+            }
+            CoreSimulator cs;
+            return cs.simulate(bi.map, grid, rules, bi.cfg, day, states, out).ok;
+        };
+
+        // Submit-early-improve-later: get a valid plan on the server ASAP (locks
+        // a low response time), then keep optimizing and resubmit when better.
+        // The server applies the LAST valid submission; equal-or-better plans
+        // re-sent are free insurance, strictly better ones raise the score.
+        Schedule sched; sched.clear(A);
+        DayEvaluation bestEv;
+        DayPlan plan;
+        // True lexicographic preference (mirrors BTC criteria): dayChains >
+        // portions > roadStops > energy. Used for ALL submit/adopt decisions
+        // so weighted-energy drift can never trade chains for portions.
+        auto lexBetter = [](const DayEvaluation& a, const DayEvaluation& b) {
+            if (a.dayChains.count() != b.dayChains.count()) return a.dayChains.count() > b.dayChains.count();
+            if (a.portions != b.portions) return a.portions > b.portions;
+            if (a.stops != b.stops) return a.stops < b.stops;
+            return a.energy > b.energy;
+        };
+        {
+            RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
+            ra.setFuelPenalty(scfg.fuelPenalty);
+            ra.setViaTable(viaTbl, viaNS);
+            ra.setMatchCollected(matchMask);
+            ra.setOpponentForecast(forecast);
+            double biasToday = (egDays > 0 && bi.numDays - (dayDone + 1) < egDays)
+                               ? egBias : 1.0;
+            ra.setDayPhaseBias(biasToday);
+            // types desyncs plans from server-side kinds and regressed scores.
+            sched = ra.greedyRollout(states, day, types);
+            auto ev = ra.evalSchedule(day, states, sched, types, w);
+            if (ev.valid) bestEv = ev;
+            finalizeSchedule(sched, plan);
+            submitPlan(plan); // early anchor submission (greedy quality, instant)
+        }
+        {
+            TimeManager tmB;
+            tmB.start(std::chrono::milliseconds(usable * scfg.beamFractionPct / 100));
+            BeamSearch<CoreSimulator> bs(bi.map, grid, rules, bi.cfg, *apToday);
+            bs.weights_ = w;
+            bs.setFuelPenalty(scfg.fuelPenalty);
+            bs.setViaTable(viaTbl, viaNS);
+            bs.setMatchCollected(matchMask);
+            bs.setOpponentForecast(forecast);
+            DayEvaluation ev;
+            Schedule bsched = bs.run(states, day, types, sched, scfg.beamWidth, scfg.beamBranch, tmB, ev);
+            if (ev.valid && (!bestEv.valid || lexBetter(ev, bestEv))) {
+                bestEv = ev; sched = bsched;
+                DayPlan bp; if (finalizeSchedule(sched, bp)) { plan = bp; submitPlan(bp); }
+            }
+        }
+        {
+            // Split the post-beam budget: SA gets 75%, polish 25%. Polish runs
+            // with STRICT lexicographic acceptance (PlanPolisher.lexGreater),
+            // immune to weighted-energy drift; SA stays the broad explorer.
+            long long postBeam = usable - scfg.safetyBufferMs
+                               - usable * scfg.beamFractionPct / 100;
+            long long saMs = postBeam * 3 / 4;
+            TimeManager tmS;
+            tmS.start(std::chrono::milliseconds(saMs));
+            if (bestEv.valid) {
+                Annealer<CoreSimulator> an(bi.map, grid, rules, bi.cfg, *apToday);
+                an.weights_ = w;
+                an.setFuelPenalty(scfg.fuelPenalty);
+                an.setViaTable(viaTbl, viaNS);
+                an.setMatchCollected(matchMask);
+                an.setOpponentForecast(forecast);
+                an.setSeed(0xfeedULL + dayDone);
+                Schedule improved = an.runPortfolio(states, day, types, sched, bestEv,
+                                                    scfg.saStartTemp, scfg.saEndTemp, tmS,
+                                                    scfg.saRestartCount);
+                // adopt the SA result if it is at least as good (guard vs eval drift)
+                RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
+                ra.setFuelPenalty(scfg.fuelPenalty);
+                ra.setViaTable(viaTbl, viaNS);
+                ra.setMatchCollected(matchMask);
+                ra.setOpponentForecast(forecast);
+                DayEvaluation ev2 = ra.evalSchedule(day, states, improved, types, w);
+                if (ev2.valid && (!bestEv.valid || lexBetter(ev2, bestEv))) {
+                    sched = improved; bestEv = ev2;
+                    DayPlan fp; if (finalizeSchedule(sched, fp)) { plan = fp; submitPlan(fp); }
+                }
+                // ---- imports/04: macro-level plan polish (lexicographic) ----
+                // Every candidate is re-scored with the REAL simulator; accept
+                // only on strict lexicographic improvement. Runs on whatever
+                // budget remains after SA.
+                TimeManager tmP;
+                tmP.start(std::chrono::milliseconds(postBeam - saMs));
+                PlanPolisher pp;
+                pp.bind(apToday, &grid, &bi.map, &bi.cfg);
+                Schedule polished = pp.polish(sched, ra, day, states, types, w, tmP);
+                DayEvaluation ev3 = ra.evalSchedule(day, states, polished, types, w);
+                // lexicographic-true comparison against the incumbent
+                if (ev3.valid && lexBetter(ev3, bestEv)) {
+                    sched = polished; bestEv = ev3;
+                    DayPlan gp; if (finalizeSchedule(sched, gp)) { plan = gp; submitPlan(gp); }
+                }
+            }
+        }
+
+        // wait for the server's day clock to advance before re-polling
+        std::this_thread::sleep_for(std::chrono::milliseconds(
+            (long long)(bi.daySeconds0 > 0 ? bi.daySeconds0 * 1000 * 0.8 : 12000)));
+    }
+    printf("[rest] match loop finished\n");
+    return 0;
+}

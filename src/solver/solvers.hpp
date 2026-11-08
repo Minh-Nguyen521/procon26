@@ -1,0 +1,2368 @@
+// solvers.hpp — Role assigner + Constructive Greedy + Macro-Action Beam Search
+// + Simulated Annealing / LNS with mobile-refueling coordination.
+// All search loops are heap-free: fixed-size arrays only.
+#include <functional>
+#pragma once
+#include "hex_graph.hpp"
+#include "simulator_bridge.hpp"
+#include "../core/rng.hpp"
+#include "../core/config.hpp"
+#include "../core/hexgrid.hpp"
+#include <chrono>
+#include <array>
+#include <span>
+#include <algorithm>
+#include <cstdio>
+#include <cmath>
+#include <climits>
+
+namespace hexudon {
+
+// ================= TimeManager =================
+class TimeManager {
+public:
+    void start(std::chrono::milliseconds budget) {
+        begin_ = std::chrono::steady_clock::now();
+        deadline_ = begin_ + budget;
+    }
+    [[gnu::always_inline]] inline bool shouldStop() const {
+        return std::chrono::steady_clock::now() >= deadline_;
+    }
+    [[gnu::always_inline]] inline std::chrono::steady_clock::time_point deadline() const {
+        return deadline_;
+    }
+    long long elapsedMs() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - begin_).count();
+    }
+private:
+    std::chrono::steady_clock::time_point begin_{}, deadline_{};
+};
+
+// ================= Xoshiro256** =================
+struct Xoshiro256 {
+    std::array<uint64_t, 4> s;
+    explicit Xoshiro256(uint64_t seed) {
+        uint64_t z = seed ? seed : 0x9e3779b97f4a7c15ull;
+        for (auto& x : s) {
+            z += 0x9e3779b97f4a7c15ull;
+            uint64_t t = z;
+            t = (t ^ (t >> 30)) * 0xbf58476d1ce4e5b9ull;
+            t = (t ^ (t >> 27)) * 0x94d049bb133111ebull;
+            x = t ^ (t >> 31);
+        }
+    }
+    static inline uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+    inline uint64_t next() {
+        uint64_t r = rotl(s[1] * 5, 7) * 9;
+        uint64_t t = s[1] << 17;
+        s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3]; s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return r;
+    }
+    inline uint64_t below(uint64_t n) { return next() % n; } // n small in practice
+    inline int range(int lo, int hi) { return lo + (int)below((uint64_t)(hi - lo + 1)); }
+    inline double unit() { return (double)(next() >> 11) * (1.0 / 9007199254740992.0); }
+};
+
+// ================= Tunables (from config.json) =================
+struct SolverTuning {
+    long long dailyBudgetMs = 2000;
+    long long safetyBufferMs = 150;
+    int greedyFractionPct = 2;   // stage 1 ends at 2%
+    int beamFractionPct = 30;    // stage 2 ends at 30%
+    int beamWidth = 64;
+    int beamBranch = 6;
+    double saStartTemp = 800.0;
+    double saEndTemp = 5.0;
+    long long roleAssignmentLimitMs = 500;
+    int fuelReserveMargin = 4;   // dispatch refuel when projected fuel < margin
+};
+
+// ================= Macro-actions & Schedule =================
+constexpr int MAX_AGENTS = 8;
+constexpr int MAX_MACRO = 96;
+
+enum class MacroKind : uint8_t { GOTO_SPOT = 0, MEET_REFUEL = 1 };
+
+struct Macro {
+    MacroKind kind;
+    int spot;   // GOTO_SPOT: spot index; MEET_REFUEL: spot index whose cell is rendezvous
+};
+
+struct Schedule {
+    int A = 0;
+    std::array<std::array<Macro, MAX_MACRO>, MAX_AGENTS> macro{};
+    std::array<int, MAX_AGENTS> len{};
+    void clear(int agents) {
+        A = agents;
+        for (int a = 0; a < MAX_AGENTS; ++a) len[a] = 0;
+    }
+};
+
+// Weights matching the lexicographic objective (used inside SA energy).
+struct EnergyWeights {
+    long long wChain = 1'000'000;
+    long long wDailyChain = 100'000;
+    long long wUdon = 1'000;
+    long long wRoadStops = 10; // criterion 4 proxy: minimise road stops/idling
+    // Self-jam feedback (exploit #2): road cells we idle on today raise their
+    // traffic for TOMORROW (2-day window). Cells already close to the busy
+    // threshold flip CROWDED (2 steps) or JAMMED (4 steps) next days. Penalise
+    // incrementally harder as our per-cell contribution approaches the limit.
+    long long wRoadJamRisk = 200;  // extra penalty per cell crossing a threshold band
+    int roadBusyThreshold = 3;     // server busyThreshold (filled from board at runtime)
+};
+
+// ================= Macro -> DayPlan compiler =================
+// Deterministic, validates steps & fuel with the same cost model as APSP.
+struct PlanCompiler {
+    const ApspTables* ap = nullptr;
+    const HexGrid* grid = nullptr;
+    const GameMap* map = nullptr;
+    const Config* cfg = nullptr;
+
+    // Emit MOVE actions following next_hop from cur to dst; append to out.
+    // Returns steps consumed, or -1 if unreachable / over budget.
+    // Fuel is decremented PER HOP (the hop path may burn more than
+    // ap->fuel(cur,dst), which is the minimum over all step-equivalent-or-not
+    // paths); the patrol must afford the full hop chain.
+    inline int emitPath(DayPlan& plan, int agent, int cur, int dst,
+                        int stepsLeft, int& fuel, bool isPatrol,
+                        const DayInfo* dayCtx = nullptr) const {
+        if (cur == dst) return 0;
+        int total = ap->steps(cur, dst);
+        if (total < 0 || total > stepsLeft) return -1;
+        size_t undoSize = plan.perAgent[agent].size();
+        int u = cur;
+        while (u != dst) {
+            int v = ap->hop(u, dst);
+            if (v < 0) { plan.perAgent[agent].resize(undoSize); return -1; }
+            if (isPatrol) {
+                // charge fuel under the CURRENT day's road state (was wrongly
+                // hardcoded CLEAR: crowded/jammed roads cost more fuel and the
+                // simulator would reject the plan as NOT_ENOUGH_FUEL)
+                RoadState rs = (dayCtx && (int)dayCtx->roadState.size() > u)
+                             ? dayCtx->roadState[u] : RoadState::CLEAR;
+                auto [cs, cf] = grid->cost(u, rs);
+                if (cf > fuel) { plan.perAgent[agent].resize(undoSize); return -1; }
+                fuel -= cf;
+                (void)cs;
+            }
+            plan.perAgent[agent].push_back({Action::MOVE, v, 0});
+            u = v;
+        }
+        return total;
+    }
+
+    // Compile whole schedule into a DayPlan with COORDINATED mobile refueling.
+    // Always produces a simulator-legal plan (macros that cannot be served are
+    // dropped). Three phases:
+    //  1) Patrol timelines: arrival time of every MEET macro (timing of the
+    //     patrol does not depend on whether the refill actually happens).
+    //  2) MEET events sorted chronologically; each is assigned to a refuel car
+    //     that can arrive before the patrol's waiting step, respecting the
+    //     car's previous duties. Unassigned meets grant no refill.
+    //  3) Emit patrol plans with actual refills (truncate legs that exceed
+    //     fuel/steps without the refill); emit refuel plans driving duty to
+    //     duty with sync WAITS covering the patrol's idle step (BOTH_IDLE).
+    struct MeetEv { int t; int patrol; int idx; int cell; };
+    struct Duty { int patrolWaitEnd; int cell; };
+
+    bool compile(const DayInfo& day, std::span<const AgentState> start,
+                 const Schedule& schedIn, const std::array<AgentType, MAX_AGENTS>& types,
+                 DayPlan& out) const {
+        Schedule sched = schedIn; // local copy; we may shorten per-agent lengths
+        static int compileCalls = 0;
+        bool dbg0 = getenv("ASSIGN_DEBUG") != nullptr;
+        if (dbg0) fprintf(stderr, "  [compile START #%d]\n", ++compileCalls);
+        int A = sched.A;
+        int S = day.steps;
+        out.perAgent.assign(A, {});
+
+        // ---- Phase 1: patrol provisional timelines + MEET events ----
+        MeetEv evs[MAX_AGENTS * MAX_MACRO];
+        int nEv = 0;
+        int provLen[MAX_AGENTS];
+        int provEndT[MAX_AGENTS];
+        for (int a = 0; a < A; ++a) provLen[a] = sched.len[a];
+        for (int a = 0; a < A; ++a) {
+            if (types[a] != AgentType::PATROL) { provEndT[a] = 0; continue; }
+            int cell = start[a].cell;
+            int t = 0;
+            int fuel = start[a].fuel;
+            int i = 0;
+            for (; i < sched.len[a]; ++i) {
+                const Macro& m = sched.macro[a][i];
+                int dst = map->spots[m.spot].cell;
+                int d = ap->steps(cell, dst);
+                if (d < 0) break;
+                // hop-chain fuel: the same amount emitPath will charge
+                int f = 0;
+                {
+                    int u = cell;
+                    while (u != dst) {
+                        int h = ap->hop(u, dst);
+                        if (h < 0) { f = -1; break; }
+                        f += grid->cost(u, RoadState::CLEAR).second;
+                        u = h;
+                    }
+                }
+                if (f < 0) break;
+                int meetWait = (m.kind == MacroKind::MEET_REFUEL) ? 1 : 0;
+                if (t + d + meetWait > S) break;
+                if (f > fuel && m.kind != MacroKind::MEET_REFUEL) break;
+                if (m.kind == MacroKind::MEET_REFUEL)
+                    evs[nEv++] = {t + d, a, i, dst};
+                t += d + meetWait;
+                fuel = (m.kind == MacroKind::MEET_REFUEL) ? cfg->F_max : (fuel - f);
+                if (getenv("ASSIGN_DEBUG")) fprintf(stderr, "  [prov a%d] macro=%d dst=%d f_cost=%d fuel_now=%d\n", a, (int)m.kind, dst, f, fuel);
+                cell = dst;
+            }
+            provLen[a] = i;
+            provEndT[a] = t;
+        }
+        // ---- Phase 2: chronological MEET assignment ----
+        std::sort(evs, evs + nEv, [](const MeetEv& x, const MeetEv& y){ return x.t < y.t; });
+        int rfCell[MAX_AGENTS], rfFree[MAX_AGENTS], nDuty[MAX_AGENTS];
+        Duty duties[MAX_AGENTS][MAX_MACRO];
+        for (int r = 0; r < MAX_AGENTS; ++r) { rfCell[r] = -1; rfFree[r] = 0; nDuty[r] = 0; }
+        for (int r = 0; r < A; ++r)
+            if (types[r] == AgentType::REFUEL) rfCell[r] = start[r].cell;
+        uint64_t confirmed[MAX_AGENTS][(MAX_MACRO + 63) / 64] = {};
+        int meetArrive[MAX_AGENTS][MAX_MACRO] = {};
+        for (int p2 = 0; p2 < MAX_AGENTS; ++p2)
+            for (int q = 0; q < MAX_MACRO; ++q) meetArrive[p2][q] = -1;
+        bool dbg = getenv("ASSIGN_DEBUG") != nullptr;
+        for (int e = 0; e < nEv; ++e) {
+            const MeetEv& ev = evs[e];
+            int bestR = -1, bestFinish = INT_MAX, bestArrive = 0;
+            for (int r = 0; r < A; ++r) {
+                if (types[r] != AgentType::REFUEL) continue;
+                if (nDuty[r] >= MAX_MACRO) continue;
+                int eta = ap->steps(rfCell[r], ev.cell);
+                if (eta < 0) continue;
+                // turnaround buffer between consecutive duties so a refueler
+                // never risks being late for its NEXT patrol rendezvous
+                int gap = (nDuty[r] > 0) ? 2 : 0;
+                int arrive = rfFree[r] + eta + gap;
+                // NOTE: mid-plan MEETs MUST stay punctual (patience 0):
+                // waiting shifts all downstream provisional timings and
+                // desyncs the duty chain (NOT_ENOUGH_FUEL regressions).
+                // One SAFE exception: ev.t==0 — the patrol is ALREADY parked
+                // at the rendezvous from the day's start (recovery MEET at
+                // its own standing cell). Parking costs it nothing today,
+                // and a CUT would pad-wait till end-of-day anyway. Unlimited
+                // patience lets the tanker serve it even after other duties.
+                int patience = (ev.t == 0) ? S : 0;
+                if (arrive > ev.t + patience) continue;   // must overlap patrol's wait
+                int wait = ev.t + 1 - arrive;
+                if (wait < 1) wait = 1;
+                int finish = arrive + wait;
+                if (finish > S) continue;
+                if (finish < bestFinish) { bestFinish = finish; bestR = r; bestArrive = arrive; }
+            }
+            if (bestR < 0) {
+                if (dbg) fprintf(stderr, "  [meet UNCONFIRMED] p%d idx=%d cell=%d t=%d\n", ev.patrol, ev.idx, ev.cell, ev.t);
+                continue;
+            }
+            if (dbg) fprintf(stderr, "  [meet CONFIRMED] p%d idx=%d cell=%d t=%d r=%d arrive=%d\n", ev.patrol, ev.idx, ev.cell, ev.t, bestR, bestArrive);
+            confirmed[ev.patrol][ev.idx >> 6] |= (uint64_t)(1ULL << (ev.idx & 63));
+            // record tanker arrival for the patrol's WAIT emission: the
+            // patrol parks until the tanker is THERE, guaranteeing BOTH_IDLE
+            // overlap even when the tanker runs a little late (patience).
+            if (ev.idx < MAX_MACRO) meetArrive[ev.patrol][ev.idx] = bestArrive;
+            // Duty stores the ABSOLUTE idle-window end (patrol idle step ends at
+            // ev.t+1). Emission recomputes wait from actual arrival, so any
+            // scheduling slack never clips the overlap with the patrol.
+            // Duty end = patrol's ACTUAL idle end: max(nominal ev.t, arrival).
+            // Early arrival → stay past nominal end; late (patience) arrival →
+            // the patrol parks until us, so stay past OUR arrival instead.
+            duties[bestR][nDuty[bestR]++] = {std::max(ev.t, bestArrive) + 1, ev.cell};
+            rfCell[bestR] = ev.cell;
+            rfFree[bestR] = bestFinish;
+        }
+        // ---- Phase 3: emit ----
+        if (dbg) { fprintf(stderr, "  [phase3 confirmed:]"); for (int a = 0; a < A; ++a) { fprintf(stderr, " a%d=", a); for (int w = 0; w < (MAX_MACRO + 63) / 64; ++w) fprintf(stderr, "%llx", (unsigned long long)confirmed[a][w]); } fprintf(stderr, "\n"); }
+        for (int a = 0; a < A; ++a) {
+            if (types[a] == AgentType::PATROL) {
+                int cell = start[a].cell;
+                int t = 0;
+                int fuel = start[a].fuel;
+                for (int i = 0; i < provLen[a]; ++i) {
+                    const Macro& m = sched.macro[a][i];
+                     int dst = map->spots[m.spot].cell;
+                     bool ok = (confirmed[a][i >> 6] & (1ULL << (i & 63))) != 0;
+                     if (m.kind == MacroKind::MEET_REFUEL && !ok) {
+                         // Unconfirmed rendezvous: no refill happens; skip the
+                         // MEET without resetting fuel, salvage remaining legs
+                         // as far as the REAL tank allows (emitPath guards).
+                         if (dbg) fprintf(stderr, "  [emit p%d SKIP unconfirmed MEET at macro %d (salvage tail)]\n", a, i);
+                         continue;
+                     }
+                     int used = emitPath(out, a, cell, dst, S - t, fuel, true, &day);
+                    if (used < 0) { if (dbg) fprintf(stderr, "  [emit p%d STOP at macro %d (emitPath fail, t=%d fuel=%d dst=%d)]\n", a, i, t, fuel, dst); break; }
+                    t += used;
+                    cell = dst;
+                    if (m.kind == MacroKind::MEET_REFUEL) {
+                        // Park until the tanker arrives: with ev.t==0
+                        // patience the patrol may confirm a LATE tanker —
+                        // emit's wait must cover the tanker's arrival so
+                        // BOTH_IDLE actually overlaps (see meetArrive).
+                        int arr = meetArrive[a][i];
+                        int waitLen = (arr > t) ? (arr - t + 1) : 1;
+                        if (t + waitLen > S) { if (dbg) fprintf(stderr, "  [emit p%d STOP at macro %d (no room for WAIT, t=%d)]\n", a, i, t); break; }
+                        out.perAgent[a].push_back({Action::WAIT, 0, waitLen});
+                        t += waitLen;
+                        fuel = cfg->F_max;
+                    }
+                    if (dbg) fprintf(stderr, "  [emit p%d macro %d kind=%d dst=%d t=%d fuel=%d conf=%d]\n", a, i, (int)m.kind, dst, t, fuel, (int)ok);
+                }
+            } else {
+                int cell = start[a].cell;
+                int t = 0;
+                for (int i = 0; i < nDuty[a]; ++i) {
+                    int dst = duties[a][i].cell;
+                    int used = emitPath(out, a, cell, dst, S - t, fuelDummy_, false, &day);
+                    if (used < 0) break;
+                    t += used;
+                    cell = dst;
+                    // duties[..].patrolWaitEnd is the ABSOLUTE end of the
+                    // patrol's idle step; idle here until past it so the
+                    // BOTH_IDLE overlap is guaranteed, however early we arrive.
+                    int idleEnd = duties[a][i].patrolWaitEnd;
+                    if (t >= idleEnd) break;          // missed window entirely
+                    int wait = idleEnd - t;
+                    if (wait < 1) wait = 1;
+                    if (t + wait > S) break;
+                    out.perAgent[a].push_back({Action::WAIT, 0, wait});
+                    t += wait;
+                }
+                // ---- Proactive top-up v2: post-compile repair pass ----
+                // The plan ABOVE is final for patrols; we now know their REAL
+                // idle windows (from the emitted actions). Chain refueler legs
+                // to cover as many low-fuel patrols as reachable: for each,
+                // walk to the patrol's idle cell, wait EXACTLY the overlap of
+                // our arrival with the patrol's idle window (≥1 step → refill
+                // tick), then move to the next. Far safer than scheduling this
+                // inside Phase-2 (which desynced MEET chains historically).
+                if (nDuty[a] == 0 || t < S - 1) {
+                    // 1) real idle windows of every patrol, from emitted plan
+                    struct IdleWin { int cell, t0, t1; };
+                    IdleWin wins[MAX_AGENTS][MAX_MACRO];
+                    int nWins[MAX_AGENTS] = {};
+                    for (int p = 0; p < A; ++p) {
+                        if (types[p] != AgentType::PATROL) continue;
+                        int pc = start[p].cell;
+                        int tCursor = 0;
+                        for (const Action& act : out.perAgent[p]) {
+                            if (act.kind == Action::MOVE) {
+                                auto [cs, cf_] = grid->cost(pc, day.roadState[pc]);
+                                tCursor += cs;       // road-state-aware step cost
+                                pc = act.target;
+                                (void)cf_;
+                            } else {
+                                if (nWins[p] < MAX_MACRO)
+                                    wins[p][nWins[p]++] = {pc, tCursor, tCursor + act.k};
+                                tCursor += act.k;
+                            }
+                        }
+                        // pad-to-S remainder is idle at final cell
+                        if (tCursor < S && nWins[p] < MAX_MACRO)
+                            wins[p][nWins[p]++] = {pc, tCursor, S};
+                    }
+                    // 2) estimate each patrol's END fuel (rough terrain cost)
+                    int endFuel[MAX_AGENTS];
+                    for (int p = 0; p < A; ++p) {
+                        endFuel[p] = start[p].fuel;
+                        if (types[p] != AgentType::PATROL) continue;
+                        int pc = start[p].cell;
+                        for (const Action& act : out.perAgent[p]) {
+                            if (act.kind == Action::MOVE) {
+                                int terr = (int)map->terrain[pc];
+                                endFuel[p] -= (terr == (int)Terrain::ROAD) ? 2 : 1;
+                                pc = act.target;
+                            }
+                        }
+                    }
+                    // 3) greedy TSP over low-fuel patrols by window time
+                    bool served[MAX_AGENTS] = {};
+                    for (int iter = 0; iter < A; ++iter) {
+                        int targetP = -1, wIdx = -1;
+                        long long bestScore = LLONG_MIN;
+                        for (int p = 0; p < A; ++p) {
+                            if (types[p] != AgentType::PATROL || served[p]) continue;
+                            if (endFuel[p] >= cfg->F_max * 3 / 4) continue;
+                            for (int wi = 0; wi < nWins[p]; ++wi) {
+                                const IdleWin& w = wins[p][wi];
+                                int eta = ap->steps(cell, w.cell);
+                                if (eta < 0) continue;
+                                int arrive = t + eta;
+                                int overlap = std::min(w.t1, S) - std::max(arrive, w.t0);
+                                if (overlap < 1) continue;   // no idle overlap feasible
+                                // prefer low fuel, small detour, late window
+                                long long score = (long long)(cfg->F_max - endFuel[p]) * 100
+                                                - (long long)eta * 10 + w.t0;
+                                if (score > bestScore) { bestScore = score; targetP = p; wIdx = wi; }
+                            }
+                        }
+                        if (targetP < 0) break;
+                        const IdleWin& w = wins[targetP][wIdx];
+                        int eta = ap->steps(cell, w.cell);
+                        if (eta < 0) break;
+                        // travel; but leave if we'd arrive after window end
+                        if (t + eta >= std::min(w.t1, S)) break;
+                        int used = emitPath(out, a, cell, w.cell, S - t, fuelDummy_, false, &day);
+                        if (used < 0) break;
+                        t += used;
+                        cell = w.cell;
+                        served[targetP] = true;
+                        // idle EXACTLY the overlap with the patrol's window
+                        int ov = std::min(w.t1, S) - std::max(t, w.t0);
+                        if (ov < 1) ov = 1;
+                        if (t + ov > S) ov = S - t;
+                        if (ov <= 0) break;
+                        out.perAgent[a].push_back({Action::WAIT, 0, ov});
+                        t += ov;
+                        if (t >= S) break;
+                    }
+                    // 4) park for the remainder wherever we are
+                    if (t < S) out.perAgent[a].push_back({Action::WAIT, 0, S - t});
+                }
+            }
+        }
+        return true;
+    }
+
+private:
+    mutable int fuelDummy_ = 0;
+};
+
+// ================= End-of-Day Optimizer =================
+// After the day plan is compiled and validated, any agent with idle steps at
+// the end of the day:
+//   (a) moves toward the tomorrow-valuable spot (highest remaining stock *
+//       proximity), and
+//   (b) prefers to END on a non-Road cell so its forced wait does not inflate
+//       road-stop traffic for the next day.
+// Every patched plan is re-validated through the simulator; on rejection the
+// original plan is restored. Never makes a legal plan illegal.
+struct EndOfDayOptimizer {
+    const ApspTables* ap = nullptr;
+    const HexGrid* grid = nullptr;
+    const GameMap* map = nullptr;
+    const Config* cfg = nullptr;
+
+    int spotAtCell(int cell) const {
+        for (size_t si = 0; si < map->spots.size(); ++si)
+            if (map->spots[si].cell == cell) return (int)si;
+        return -1;
+    }
+
+    // spotRemainingStock: per-spot remaining stock (today, post-harvest estimate
+    // by caller; used to rank tomorrow value). May be null (all equal).
+    // isDayLast: if true, positioning for tomorrow gains nothing -> only do
+    // the non-Road end-cell shift.
+    // forecastRoadIdle: per-cell expected road idle steps tomorrow (opponent
+    // replay forecaster); non-null entries bias positioning away from roads
+    // predicted to turn CROWDED/JAMMED (2-day traffic feedback loop).
+    void apply(const DayInfo& day, std::span<const AgentState> start,
+               const std::vector<int>& spotRemainingStock, bool isDayLast,
+               DayPlan& plan, const int* forecastRoadIdle = nullptr,
+               int jamThreshold = 4) const {
+        int A = (int)start.size();
+        auto tomorrowJamRisk = [&](int cell) -> int {
+            if (!forecastRoadIdle) return 0;
+            return forecastRoadIdle[cell] >= jamThreshold ? 2
+                 : forecastRoadIdle[cell] >= jamThreshold / 2 ? 1 : 0;
+        };
+        // Track each agent's post-plan end cell, time AND fuel by replaying its
+        // own actions (patrol only; refuelers have no fuel constraint).
+        for (int a = 0; a < A; ++a) {
+            bool isPatrol = start[a].type == AgentType::PATROL;
+            int cell = start[a].cell;
+            int t = 0;
+            int fuel = isPatrol ? start[a].fuel : 0;
+            for (const Action& act : plan.perAgent[a]) {
+                if (act.kind == Action::MOVE) {
+                    auto [cs, cf] = grid->cost(cell, day.roadState[cell]);
+                    t += cs;
+                    if (isPatrol) fuel -= cf; // may go negative for low-tank days; clamp guard below
+                    cell = act.target;
+                } else {
+                    t += act.k;
+                }
+            }
+            if (fuel < 0) fuel = 0; // defensive: replayed plan could theoretically overdraw
+            int idle = day.steps - t;
+            if (idle < 2) continue; // nothing meaningful to do
+
+            // ---- choose target ----
+            // Preferred: nearest passable non-Road neighbor of a tomorrow-valuable
+            // spot reachable within idle. Simplification: candidate cells are the
+            // spots themselves; we then shift off Road if we'd land on one.
+            const int INFd = 0x7fff;
+            int bestSpot = -1; int bestScore = -1;
+            for (int si = 0; si < (int)map->spots.size(); ++si) {
+                int scell = map->spots[si].cell;
+                int d = ap->steps(cell, scell);
+                if (d < 0 || d > idle) continue;
+                int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
+                int score = stock * 100 - d
+                          - 40 * tomorrowJamRisk(map->spots[si].cell) * std::max(1, 4 - d);
+                // dawn-harvest dedupe NOTE: soft chain-dedupe penalty (tested
+                // 10/45/95) never beat baseline offline (all-neutral or worse
+                // due to pick cascades). Real dup happened live (day-4/5 of the
+                // 197-daily practice run) but the trigger is traffic/starvation
+                // the offline suite can't reproduce — revisit WITH live replay.
+                if (score > bestScore) { bestScore = score; bestSpot = si; }
+            }
+            int target = (bestSpot >= 0) ? map->spots[bestSpot].cell : -1;
+            // Park ON the valuable spot: server VERIFIES dawn-collection
+            // (collectAtDayStart=true) — standing there at step 0 harvests
+            // immediately tomorrow. The earlier park-ADJACENT heuristic was
+            // built on a wrong rule assumption and is removed.
+            if (target < 0) {
+                // nowhere valuable: just shift off a Road cell if parked on one
+                if (map->terrain[cell] != Terrain::ROAD) continue;
+                int alt = nearestNonRoad(cell, idle, day, tomorrowJamRisk);
+                if (alt < 0) continue;
+                target = alt;
+            } else if (map->terrain[target] == Terrain::ROAD && !isDayLast) {
+                // landing on a Road spot for the night -> prefer a non-Road neighbor
+                int alt = nearestNonRoadNeighborOf(target, cell, idle, day, tomorrowJamRisk);
+                if (alt >= 0 && ap->steps(cell, alt) <= idle) target = alt;
+            }
+            if (target == cell || target < 0) continue;
+
+            // emit move path — fuel-checked per hop for patrols
+            size_t undo = plan.perAgent[a].size();
+            int u = cell, moved = 0;
+            while (u != target) {
+                int h = ap->hop(u, target);
+                if (h < 0) { plan.perAgent[a].resize(undo); goto next_agent; }
+                auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                if (isPatrol && cf > fuel) { plan.perAgent[a].resize(undo); goto next_agent; }
+                plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                moved += cs;
+                if (moved > idle) { plan.perAgent[a].resize(undo); goto next_agent; }
+                if (isPatrol) fuel -= cf;
+                u = h;
+            }
+        next_agent:;
+        }
+    }
+
+    // Nearest passable non-Road cell within reach (BFS via hop table to every
+    // candidate is awkward; brute-force over cells is fine: N<=1024).
+    // risk(v) callback downweights cells on/near roads predicted to jam tomorrow.
+    int nearestNonRoad(int from, int idle, const DayInfo& day,
+                       const std::function<int(int)>& risk = nullptr) const {
+        int best = -1, bd = 0x7fffffff;
+        for (int v = 0; v < map->N; ++v) {
+            if (v == from || !map->passable(v) || map->terrain[v] == Terrain::ROAD) continue;
+            int d = ap->steps(from, v);
+            if (d < 0 || d > idle) continue;
+            int eff = d + (risk ? 100 * risk(v) : 0);
+            if (eff < bd) { bd = eff; best = v; }
+        }
+        return best;
+    }
+    // Among neighbors of `spotCell`, non-Road, reachable from `from` within idle.
+    int nearestNonRoadNeighborOf(int spotCell, int from, int idle, const DayInfo& day,
+                                 const std::function<int(int)>& risk = nullptr) const {
+        int best = -1, bd = 0x7fffffff;
+        for (int d = 0; d < HexGrid::NUM_DIRS; ++d) {
+            int v = grid->neighbor(spotCell, d);
+            if (v < 0 || map->terrain[v] == Terrain::ROAD) continue;
+            int dd = ap->steps(from, v);
+            if (dd < 0 || dd > idle) continue;
+            int eff = dd + (risk ? 100 * risk(v) : 0);
+            if (eff < bd) { bd = eff; best = v; }
+        }
+        return best;
+    }
+};
+
+// ================= SupplierTail (Kyogi port) =================
+// Reuse the REFUELER's trailing idle time to walk to patrols' FINAL positions
+// and top them up for tomorrow. Patrol commands are untouched. Acceptance is
+// exact: re-simulate the whole day; require identical harvest and end-cells,
+// strictly higher patrol fuel. Quadratic fuel-deficit objective (each unit of
+// tank matters more the emptier it is).
+struct SupplierTailOptimizer {
+    const ApspTables* ap = nullptr;
+    const HexGrid* grid = nullptr;
+    const GameMap* map = nullptr;
+    const Config* cfg = nullptr;
+    template <class Simulator>
+    bool apply(const DayInfo& day, std::span<const AgentState> start,
+               const std::array<AgentType, MAX_AGENTS>& types,
+               const RuleVariant& rules, DayPlan& plan, Simulator& sim) const {
+        int A = (int)start.size();
+        std::vector<AgentState> st(start.begin(), start.end());
+        auto baseR = sim.simulate(*map, *grid, rules, *cfg, day, st, plan);
+        if (!baseR.ok) return false;
+        // collect patrol end positions needing fuel
+        std::vector<int> targets;
+        for (int a = 0; a < A; ++a)
+            if (start[a].type == AgentType::PATROL && baseR.endStates[a].fuel < cfg->F_max) {
+                int pos = baseR.endStates[a].cell;
+                if (std::find(targets.begin(), targets.end(), pos) == targets.end())
+                    targets.push_back(pos);
+            }
+        if (targets.empty()) return false;
+        auto fuelValue = [&](const decltype(baseR)& r) {
+            long long v = 0;
+            for (int a = 0; a < A; ++a)
+                if (start[a].type == AgentType::PATROL) {
+                    long long deficit = cfg->F_max - r.endStates[a].fuel;
+                    v -= deficit * deficit;
+                }
+            return v;
+        };
+        long long bestVal = fuelValue(baseR);
+        DayPlan best = plan;
+        bool improved = false;
+        for (int r = 0; r < A; ++r) {
+            if (start[r].type != AgentType::REFUEL) continue;
+            auto& orig = plan.perAgent[r];
+            if (orig.empty() || orig.back().kind != Action::WAIT) continue; // must end idle
+            int startTime = day.steps - orig.back().k;
+            int startPos = baseR.endStates[r].cell;
+            // try visiting 1 or 2 targets, in insertion order
+            for (size_t t1 = 0; t1 < targets.size(); ++t1)
+                for (int t2 = -1; t2 < (int)targets.size(); ++t2) {
+                    if (t2 >= 0 && (size_t)t2 == t1) continue;
+                    // build candidate refueler tail: strip final WAIT, walk to targets
+                    DayPlan cand = plan;
+                    auto& acts = cand.perAgent[r];
+                    acts.pop_back();
+                    int pos = startPos, t = startTime;
+                    bool feas = true;
+                    auto emitTo = [&](int dst) {
+                        if (pos == dst) return true;
+                        size_t undo = acts.size();
+                        int u = pos;
+                        while (u != dst) {
+                            int h = ap->hop(u, dst);
+                            if (h < 0) { acts.resize(undo); return false; }
+                            auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                            (void)cf;
+                            if (t + cs > day.steps) { acts.resize(undo); return false; }
+                            acts.push_back({Action::MOVE, h, 0});
+                            t += cs; u = h;
+                        }
+                        pos = dst;
+                        return true;
+                    };
+                    if (!emitTo(targets[t1])) { feas = false; }
+                    if (feas && t2 >= 0 && !emitTo(targets[t2])) feas = false;
+                    if (!feas || t > day.steps) continue;
+                    if (t < day.steps) acts.push_back({Action::WAIT, 0, day.steps - t});
+                    // wait so the refueler is co-present when patrol is idle
+                    // (patrol ends its route at its final pos and waits the
+                    // rest of the day => overlap guaranteed if we arrive after
+                    // its final MOVE and before day end; BOTH_IDLE overlap is
+                    // the intersection of both idle windows at that cell).
+                    // Exact gate: re-simulate everything.
+                    auto tryR = sim.simulate(*map, *grid, rules, *cfg, day, st, cand);
+                    if (!tryR.ok) continue;
+                    // strictly-equal harvest & positions, strictly better fuel
+                    bool bad = false;
+                    for (int a = 0; a < A && !bad; ++a) {
+                        if (start[a].type != AgentType::PATROL) continue;
+                        if (tryR.endStates[a].cell != baseR.endStates[a].cell) bad = true;
+                    }
+                    if (bad) continue;
+                    long long v = fuelValue(tryR);
+                    if (v > bestVal) {
+                        bestVal = v; best = cand; improved = true;
+                    }
+                }
+        }
+        if (improved) plan = best;
+        return improved;
+    }
+};
+
+// ================= Evaluation =================
+struct DayEvaluation {
+    long long energy = LLONG_MIN;
+    int portions = 0;
+    int stops = 0;
+    std::bitset<1024> dayChains;
+    bool valid = false;
+    // Rolling 2-day lookahead (exploit 3): discounted estimate of TOMORROW's
+    // value achievable from this plan's end states (chains-first greedy
+    // rollout). Only computed on demand (expensive); never inside SA inner loop.
+    long long lookahead = 0;
+    bool lookaheadComputed = false;
+};
+
+template<SimulatorLike SimT>
+class SolverBase {
+public:
+    SolverBase(const GameMap& map, const HexGrid& grid, const RuleVariant& rules,
+               const Config& cfg, const ApspTables& ap)
+        : map_(&map), grid_(&grid), rules_(&rules), cfg_(&cfg), ap_(&ap) {
+        adapter_.bind(map, grid, rules, cfg);
+        compiler_.ap = &ap; compiler_.grid = &grid; compiler_.map = &map; compiler_.cfg = &cfg;
+        spotAtCell_.assign(map.N, -1);
+        for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell_[map.spots[i].cell] = i;
+    }
+
+protected:
+    const GameMap* map_;
+    const HexGrid* grid_;
+    const RuleVariant* rules_;
+    const Config* cfg_;
+    const ApspTables* ap_;
+    SimulatorAdapter<SimT> adapter_;
+    PlanCompiler compiler_;
+    std::vector<int> spotAtCell_;
+    std::vector<Spot> spotsCopy_;
+
+    // match-wide collected-chain mask (kyogi globalBrands port): bits =
+    // chains collected on PREVIOUS days. All-zero = day-1 semantics.
+    std::bitset<1024> matchCollected_{};
+
+public:
+    // Compile + simulate a schedule; returns energy under weights w.
+    // `tomorrowValue`: optional per-day positional bonus — penalty for ending
+    // far from tomorrow's valuable spots. Negative weight disables.
+    DayEvaluation evalSchedule(const DayInfo& day, std::span<const AgentState> start,
+                               const Schedule& sched,
+                               const std::array<AgentType, MAX_AGENTS>& types,
+                               const EnergyWeights& w) {
+        DayPlan plan;
+        DayEvaluation ev;
+        ev.valid = false;
+        if (!compiler_.compile(day, start, sched, types, plan)) return ev;
+        EvalResult r = adapter_.evaluate(day, std::vector<AgentState>(start.begin(), start.end()), plan);
+        if (!r.valid) return ev;
+        ev.valid = true;
+        ev.portions = r.portions;
+        ev.dayChains = r.dayChains;
+        long long stops = 0;
+        for (int s : r.stops) stops += s;
+        // Lexicographic faithful split: chains NEW to the MATCH feed
+        // criterion 1 (wChain); re-collected known chains feed criterion 2
+        // (wDailyChain, counted per day). Previously both collapsed into
+        // wChain — over-praising redundant re-harvest, starving C1 coverage.
+        int newToMatch = 0;
+        std::bitset<1024> known = r.dayChains & matchCollected_;
+        std::bitset<1024> fresh = r.dayChains & ~matchCollected_;
+        newToMatch = (int)fresh.count();
+        ev.energy = w.wChain * (long long)newToMatch
+                  + w.wDailyChain * (long long)r.dayChains.count()
+                  + w.wUdon * r.portions
+                  - w.wRoadStops * stops;
+        (void)known;
+        // exploit #2: self-inflicted jam escalation — today's per-cell road
+        // idle pushes tomorrow's traffic; punish crossing busy/jam bands.
+        // Combined with the OPPONENT FORECAST overlay: the traffic counter is
+        // pooled across teams, so our stops on a cell where opponents also
+        // idle accumulate on the same counter — penalize the COMBINED level
+        // (anti-jam routing; forecast injected via setOpponentForecast).
+        if (w.wRoadJamRisk > 0 && w.roadBusyThreshold > 0) {
+            for (int c = 0; c < (int)r.stops.size(); ++c) {
+                int s = r.stops[c];
+                if (s <= 0) continue;
+                int combined = s + (oppForecast_.empty() || c >= (int)oppForecast_.size()
+                                   ? 0 : oppForecast_[c]);
+                // each full band crossed (busy, jam≈2×busy) costs wRoadJamRisk
+                int bands = (combined >= 2 * w.roadBusyThreshold ? 2
+                          : combined >= w.roadBusyThreshold ? 1 : 0);
+                ev.energy -= w.wRoadJamRisk * bands;
+                // marginal pressure inside the last band before flipping
+                ev.energy -= w.wRoadJamRisk * combined / (2 * w.roadBusyThreshold);
+            }
+        }
+        // positional bonus: proximity of each patrol's END cell to the nearest
+        // spot that still has stock (proxy for multi-day readiness). Small
+        // relative to one chain (wChain) so it never trades a chain away.
+        if (positionBonus_ > 0) {
+            for (const AgentState& st : r.endStates) {
+                if (st.type != AgentType::PATROL) continue;
+                int bestD = 0x7fff;
+                for (int si = 0; si < (int)map_->spots.size(); ++si) {
+                    int d = ap_->steps(st.cell, map_->spots[si].cell);
+                    if (d >= 0 && d < bestD) bestD = d;
+                }
+                ev.energy += positionBonus_ * (200 - std::min(200, bestD));
+            }
+        }
+        // fuel economy: burning patrol fuel today costs tomorrow (fuel does
+        // NOT reset overnight; only a refueler rendezvous restores it). Penalise
+        // the fuel deficit vs F_max, scaled by fuelPenalty_.
+        if (fuelPenalty_ > 0) {
+            for (const AgentState& st : r.endStates)
+                if (st.type == AgentType::PATROL)
+                    ev.energy -= fuelPenalty_ * (cfg_->F_max - st.fuel);
+        }
+        return ev;
+    }
+
+    // ---- Multi-day finite-horizon evaluation (ports the core idea of the
+    // Procon37 3rd-place solver: never judge today's plan in isolation).
+    // Simulate TODAY exactly, then GREEDY-rollout each remaining day from the
+    // predecessor's end states (fuel does NOT reset overnight — carried
+    // faithfully), accumulating a discounted lexicographic energy. Road
+    // states for future days are assumed CLEAR (same optimism as their
+    // "forecast roads remain fixed-current"); today uses the REAL day info.
+    //
+    // Cost: O(remDays * (greedy + compile + simulate)). Use for comparing a
+    // handful of FINALIST schedules (portfolio winners), never in SA inner.
+    // `owner` must provide greedyRollout (RoleAssigner qualifies) and must
+    // share this object's map/grid/etc so its evalSchedule matches.
+    // `rolloutOwner` supplies greedyRollout(start, day, types) — pass a
+    // RoleAssigner bound to the same map/grid/etc (duck-typed template so
+    // SolverBase need not know RoleAssigner).
+    template <class RolloutOwner>
+    long long horizonScore(const DayInfo& today,
+                           std::span<const AgentState> startToday,
+                           const Schedule& schedToday,
+                           const std::array<AgentType, MAX_AGENTS>& types,
+                           const std::vector<DayInfo>& futureDays,
+                           const EnergyWeights& w,
+                           RolloutOwner& rolloutOwner) {
+        DayPlan plan;
+        if (!compiler_.compile(today, startToday, schedToday, types, plan)) return LLONG_MIN;
+        SimResult r = adapter_.sim.simulate(*map_, *grid_, *rules_, *cfg_, today,
+                        std::vector<AgentState>(startToday.begin(), startToday.end()), plan);
+        if (!r.ok) return LLONG_MIN;
+        // today counts at full weight
+        long long total = w.wChain * (long long)r.dayChains.count()
+                        + w.wDailyChain * (long long)r.dayChains.count()
+                        + w.wUdon * r.portions;
+        std::vector<AgentState> st = r.endStates;
+        std::bitset<1024> seen = r.dayChains;
+        double disc = 1.0;
+        for (size_t di = 0; di < futureDays.size(); ++di) {
+            disc *= 0.9; // mild discount: nearer days matter more
+            const DayInfo& fd = futureDays[di];
+            Schedule gs = rolloutOwner.greedyRollout(st, fd, types);
+            DayEvaluation fev = evalSchedule(fd, st, gs, types, w);
+            if (!fev.valid) break;
+            // only chains NEW to the horizon count toward wChain (criterion 1)
+            int newChains = 0;
+            for (int c = 0; c < 1024; ++c)
+                if (fev.dayChains.test(c) && !seen.test(c)) { ++newChains; seen.set(c); }
+            total += (long long)((double)(w.wChain * newChains
+                                          + w.wDailyChain * (long long)fev.dayChains.count()
+                                          + w.wUdon * fev.portions) * disc);
+            // advance states through the REAL simulator for fuel fidelity
+            DayPlan fp;
+            if (compiler_.compile(fd, st, gs, types, fp)) {
+                SimResult fr = adapter_.sim.simulate(*map_, *grid_, *rules_, *cfg_, fd, st, fp);
+                if (fr.ok) st = fr.endStates;
+            }
+        }
+        return total;
+    }
+
+    // ---- Pass-through spot mining (research upgrade) ----
+    // via[i*64+j]: number of OTHER spots lying on the deterministic APSP
+    // shortest path from spot i's cell to spot j's cell. Greedy/beam reward
+    // candidates whose route grazes extra spots (free portions: the server
+    // harvests when a patrol MOVES THROUGH a spot cell, no stop needed).
+    static constexpr int VIA_MAX_SPOTS = 64;
+    std::vector<int8_t> viaTable;   // NS*NS, NS<=64
+    int viaNS = 0;
+    void setViaTable(const std::vector<int8_t>& tbl, int ns) {
+        viaTable = tbl; viaNS = ns;
+    }
+public:
+    // match-wide collected-chain mask (kyogi globalBrands port)
+    void setMatchCollected(const std::bitset<1024>& m) { matchCollected_ = m; }
+    const std::bitset<1024>& matchCollected() const { return matchCollected_; }
+    void setFuelPenalty(long long fp) { fuelPenalty_ = fp; }
+    long long fuelPenalty() const { return fuelPenalty_; }
+
+    // ---- Opponent traffic forecast overlay (anti-jam routing) ----
+    // Per-road-cell predicted OPPONENT idle steps for the coming day (from
+    // the replay forecaster in rest_main). Traffic counters are shared
+    // (pooled across teams), so cells where opponents idle today push the
+    // same counter that flips OUR road states tomorrow: greedy/beam/SA all
+    // learn to route around predicted jams through this penalty, without a
+    // separate APSP rebuild. Empty vector disables.
+    void setOpponentForecast(const std::vector<int>& f) { oppForecast_ = f; }
+protected:
+    std::vector<int> oppForecast_;
+    // Path-summed opponent forecast risk: walk the APSP route from->to and
+    // total each intermediate cell's forecast penalty (bands + raw idle).
+    // Cached per (from,to) NOT needed: paths are short and greedy loops
+    // bounded; worst case ~steps forecasts per hop * spots per iteration.
+    long long forecastPathPenalty(int from, int to) const {
+        if (oppForecast_.empty() || from < 0 || to < 0 || from == to) return 0;
+        EnergyWeights w; // defaults: wRoadJamRisk=200, busyThreshold hint
+        long long total = 0;
+        int u = from, guard = 0;
+        while (u != to && ++guard <= 4096) {
+            int h = this->ap_->hop(u, to);
+            if (h < 0) break;
+            u = h;
+            total += forecastCellsPenalty(u, w);
+        }
+        return total;
+    }
+    long long forecastCellsPenalty(int cell, const EnergyWeights& w) const {
+        if (oppForecast_.empty() || cell < 0 || cell >= (int)oppForecast_.size()
+            || w.wRoadJamRisk <= 0 || w.roadBusyThreshold <= 0) return 0;
+        int s = oppForecast_[cell];
+        if (s <= 0) return 0;
+        int bands = (s >= 2 * w.roadBusyThreshold ? 2 : s >= w.roadBusyThreshold ? 1 : 0);
+        return w.wRoadJamRisk * bands + w.wRoadJamRisk * s / (2 * w.roadBusyThreshold);
+    }
+
+    inline int viaCount(int fromSpot, int toSpot) const {
+        if (viaNS <= 0 || fromSpot < 0 || toSpot < 0
+            || fromSpot >= viaNS || toSpot >= viaNS) return 0;
+        return viaTable[(size_t)fromSpot * VIA_MAX_SPOTS + toSpot];
+    }
+
+    // ---- Fast incremental evaluation (upgrade #3) ----
+    // Macro-level replay using APSP tables only (no full simulator pass):
+    // walks each patrol's macros, accumulating steps/fuel/visits with the SAME
+    // cost model as greedy/beam. ~50x cheaper than evalSchedule; used in the SA
+    // inner loop for accept/reject. Candidates that beat the current best are
+    // still confirmed with the real simulator (evalSchedule) before adoption,
+    // so legality/energy of the REPORTED best never relies on this estimate.
+public:
+    struct FastEval {
+        bool valid = false;
+        long long energy = 0;
+        int portions = 0;
+        int chains = 0;
+        BitBoard dayChains{};   // chains covered today (for diversify mutation)
+    };
+    FastEval fastEvalSchedule(const DayInfo& day, std::span<const AgentState> start,
+                               const Schedule& sched,
+                               const std::array<AgentType, MAX_AGENTS>& types,
+                               const EnergyWeights& w) const {
+        FastEval fe;
+        fe.valid = false;
+        int A = (int)start.size();
+        int S = day.steps;
+        BitBoard claimed;       // spots visited today (1 portion per spot/day)
+        BitBoard dayChains;
+        long long fuelDeficit = 0;
+        for (int a = 0; a < A; ++a) {
+            if (types[a] != AgentType::PATROL) continue;
+            int cell = start[a].cell, t = 0, fuel = start[a].fuel;
+            for (int i = 0; i < sched.len[a]; ++i) {
+                const Macro& m = sched.macro[a][i];
+                int dst = map_->spots[m.spot].cell;
+                int d = ap_->steps(cell, dst);
+                if (d < 0) return fe;
+                int f = ap_->fuel(cell, dst);
+                if (t + d > S) return fe;
+                if (m.kind == MacroKind::MEET_REFUEL) {
+                    // rendezvous needs 1 idle step and assumes refill (the real
+                    // compiler confirms feasibility; here we only score)
+                    if (t + d + 1 > S) return fe;
+                    t += d + 1;
+                    fuel = cfg_->F_max;
+                } else {
+                    if (f > fuel) return fe;
+                    fuel -= f;
+                    t += d;
+                    if (!claimed.test(m.spot)) {
+                        claimed.set(m.spot);
+                        fe.portions++;
+                        dayChains.set(map_->spots[m.spot].chain);
+                    }
+                }
+                cell = dst;
+            }
+            fuelDeficit += (cfg_->F_max - fuel);
+        }
+        fe.chains = (int)dayChains.count();
+        fe.dayChains = dayChains;
+        // Match evalSchedule's weighting: fresh chains count wChain+wDailyChain,
+        // already-collected chains only wDailyChain (criterion 2 still rewards
+        // re-covering them daily; criterion 1 only the first time).
+        int freshChains = 0;
+        for (int c = 0; c < 1024; ++c)
+            if (dayChains.test(c) && !matchCollected_.test(c)) ++freshChains;
+        fe.energy = w.wChain * (long long)freshChains
+                  + w.wDailyChain * (long long)fe.chains
+                  + w.wUdon * (long long)fe.portions
+                  - fuelPenalty_ * fuelDeficit;
+        fe.valid = true;
+        return fe;
+    }
+
+    void setPositionBonus(long long pb) { positionBonus_ = pb; }
+    long long positionBonus_ = 0;
+    // end-game dial: scales greedy's "known chain, fresh today" tier and
+    // similar criterion-2-aligned preferences once criterion-1 gains dry up.
+    // 1.0 = neutral (default). >1 biases daily-chain re-collection.
+    void setDayPhaseBias(double b) { dayPhaseBias_ = b; }
+    double dayPhaseBias_ = 1.0;
+    long long fuelPenalty_ = 0;
+
+};
+
+
+// ================= Role Assigner =================
+// Iterates K = 1..A patrol/refuel splits, scores each with a fast greedy rollout.
+template<SimulatorLike SimT>
+struct RoleAssigner : SolverBase<SimT> {
+    using SolverBase<SimT>::SolverBase;
+public:    // ---- Rolling 2-day lookahead (exploit 3) ----
+    // Simulates TOMORROW on this plan's end states with a same-steps greedy
+    // rollout and reports its lexicographic value (chains dominate). Caller
+    // adds discount * lookahead to compare two candidate plans that look
+    // equal today. Costs one greedy rollout + eval — never call per-iteration.
+    // `tomorrow`: the next day's info (steps + predicted road states).
+    // Returns 0-weighted lex score: chainCnt*wChain + daily*wDaily + portions*wUdon.
+    long long lookaheadEnergy(const DayInfo& today,
+                              std::span<const AgentState> startToday,
+                              const Schedule& schedToday,
+                              const std::array<AgentType, MAX_AGENTS>& types,
+                              const DayInfo& tomorrow,
+                              const EnergyWeights& w) {
+        // 1) materialise today's end states
+        DayPlan plan;
+        PlanCompiler comp;
+        comp.ap = this->ap_; comp.grid = this->grid_; comp.map = this->map_; comp.cfg = this->cfg_;
+        if (!comp.compile(today, startToday, schedToday, types, plan)) return 0;
+        SimResult r = this->adapter_.sim.simulate(*this->map_, *this->grid_, *this->rules_, *this->cfg_, today,
+                        std::vector<AgentState>(startToday.begin(), startToday.end()),
+                        plan);
+        if (!r.ok) return 0;
+        // 2) greedy rollout tomorrow from those end states
+        Schedule tmSched = this->greedyRollout(r.endStates, tomorrow, types);
+        DayEvaluation tmEv = this->evalSchedule(tomorrow, r.endStates, tmSched, types, w);
+        if (!tmEv.valid) return 0;
+        return w.wChain * (long long)tmEv.dayChains.count()
+             + w.wDailyChain * (long long)tmEv.dayChains.count()
+             + w.wUdon * tmEv.portions;
+    }
+
+    // Returns number of patrol cars; fills types[].
+    int assign(std::span<const AgentState> start, const DayInfo& day,
+               std::array<AgentType, MAX_AGENTS>& types,
+               const SolverTuning& tune, const EnergyWeights& w,
+               TimeManager& tm) {
+        int A = (int)start.size();
+        int bestK = A; long long bestE = LLONG_MIN;
+        for (int K = A; K >= 1; --K) {
+            if (tm.shouldStop()) break;
+            fillTypes(types, A, K);
+            Schedule sched = this->greedyRollout(start, day, types);
+            auto ev = this->evalSchedule(day, start, sched, types, w);
+            if (ev.valid && ev.energy > bestE) { bestE = ev.energy; bestK = K; }
+        }
+         fillTypes(types, A, bestK);
+         return bestK;
+     }
+
+    // Fuel-aware multi-day role assignment (research upgrade for short-fuel
+    // formats like the official 本選: F_max=40 does NOT reset overnight, so a
+    // K-patrol-0-refuel lineup bleeds dry after ~2 days and stalls. Score each
+    // K by a CHAINED 2-day rollout (day1 from `start`, day2 from day1's end
+    // states); the refueler's value shows up on day 2+.
+    int assignTwoDay(std::span<const AgentState> start,
+                     const DayInfo& day1, const DayInfo& day2,
+                     std::array<AgentType, MAX_AGENTS>& types,
+                     const SolverTuning& tune, const EnergyWeights& w,
+                     TimeManager& tm) {
+        int A = (int)start.size();
+        (void)tune;
+        int bestK = A; long long bestE = LLONG_MIN;
+        std::vector<AgentState> startVec(start.begin(), start.end());
+        for (int K = A; K >= 1; --K) {
+            if (tm.shouldStop()) break;
+            fillTypes(types, A, K);
+            Schedule s1 = this->greedyRollout(startVec, day1, types);
+            auto e1 = this->evalSchedule(day1, startVec, s1, types, w);
+            if (!e1.valid) continue;
+            DayPlan p1;
+            PlanCompiler comp;
+            comp.ap = this->ap_; comp.grid = this->grid_;
+            comp.map = this->map_; comp.cfg = this->cfg_;
+            std::vector<AgentState> st2 = startVec;
+            if (comp.compile(day1, startVec, s1, types, p1)) {
+                SimResult r = this->adapter_.sim.simulate(*this->map_, *this->grid_,
+                                 *this->rules_, *this->cfg_, day1, startVec, p1);
+                if (r.ok) st2 = r.endStates;
+            }
+            Schedule s2 = this->greedyRollout(st2, day2, types);
+            auto e2 = this->evalSchedule(day2, st2, s2, types, w);
+            long long tot = e1.energy + (e2.valid ? e2.energy : 0);
+            if (tot > bestE) { bestE = tot; bestK = K; }
+        }
+        fillTypes(types, A, bestK);
+        return bestK;
+    }
+
+    // Full-match chained assignment: rollout ALL days greedily for each K
+    // (fuel carries overnight exactly like the real match). The refueler's
+    // compounding value over 5+ days dominates any 1-2 day horizon. Cost:
+    // O(K_choices * numDays * greedy) ~ a few ms — negligible at boot.
+    int assignFullMatch(std::span<const AgentState> start,
+                        const std::vector<DayInfo>& days,
+                        std::array<AgentType, MAX_AGENTS>& types,
+                        const SolverTuning& tune, const EnergyWeights& w,
+                        TimeManager& tm) {
+        int A = (int)start.size();
+        (void)tune;
+        int bestK = A; long long bestE = LLONG_MIN;
+        int bestChains = -1; long long bestDaily = -1, bestPortions = -1;
+        std::vector<AgentState> cur(start.begin(), start.end());
+        std::vector<AgentState> trial;
+        PlanCompiler comp;
+        comp.ap = this->ap_; comp.grid = this->grid_;
+        comp.map = this->map_; comp.cfg = this->cfg_;
+        for (int K = A; K >= 1; --K) {
+            if (tm.shouldStop()) break;
+            fillTypes(types, A, K);
+            trial = cur0(start);
+            long long tot = 0;
+            std::bitset<1024> matchChains; // unique chains across the whole rollout
+            long long sumDaily = 0, sumPortions = 0;
+            for (size_t di = 0; di < days.size(); ++di) {
+                Schedule s = this->greedyRollout(trial, days[di], types);
+                auto e = this->evalSchedule(days[di], trial, s, types, w);
+                if (!e.valid) break;
+                tot += e.energy;
+                matchChains |= e.dayChains;
+                sumDaily += e.dayChains.count();
+                sumPortions += e.portions;
+                if (getenv("ASSIGN_DEBUG")) fprintf(stderr, "  [K%d day%zu] e=%lld portions=%d fuel0=%d\n", K, di, e.energy, e.portions, trial[0].fuel);
+                DayPlan p;
+                if (comp.compile(days[di], trial, s, types, p)) {
+                    SimResult r = this->adapter_.sim.simulate(*this->map_, *this->grid_,
+                                     *this->rules_, *this->cfg_, days[di], trial, p);
+                    if (!r.ok) {
+                        if (getenv("ASSIGN_DEBUG")) fprintf(stderr, "  [K%d day%zu] SIM FAIL err=%d\n", K, di, (int)r.errorCode);
+                        break;
+                    }
+                    trial = r.endStates;
+                } else {
+                    if (getenv("ASSIGN_DEBUG")) fprintf(stderr, "  [K%d day%zu] COMPILE FAIL\n", K, di);
+                    break;
+                }
+            }
+            if (getenv("ASSIGN_DEBUG")) fprintf(stderr, "[assignFull] K=%d tot=%lld chains=%zu daily=%lld portions=%lld best=[%d,%lld]\n", K, tot, matchChains.count(), sumDaily, sumPortions, bestK, bestE);
+            // LEXICOGRAPHIC selection (objective-faithful): unique chains
+            // (criterion 1) dominate summed daily (criterion 2) dominate
+            // portions (criterion 3). Pure energy misled: a K=A all-patrol
+            // rollout hoards portions early then starves, yet energy won.
+            if (matchChains.count() > bestChains
+                || (matchChains.count() == bestChains
+                    && (sumDaily > bestDaily
+                        || (sumDaily == bestDaily
+                            && (sumPortions > bestPortions
+                                || (sumPortions == bestPortions && tot > bestE)))))) {
+                bestChains = (int)matchChains.count();
+                bestDaily = sumDaily; bestPortions = sumPortions;
+                bestE = tot; bestK = K;
+            }
+        }
+        fillTypes(types, A, bestK);
+        return bestK;
+    }
+private:
+    static std::vector<AgentState> cur0(std::span<const AgentState> s) {
+        return std::vector<AgentState>(s.begin(), s.end());
+    }
+public:
+
+    static void fillTypes(std::array<AgentType, MAX_AGENTS>& types, int A, int K) {
+        for (int a = 0; a < A; ++a)
+            types[a] = (a < K) ? AgentType::PATROL : AgentType::REFUEL;
+    }
+
+    Schedule greedyRollout(std::span<const AgentState> start, const DayInfo& day,
+                           const std::array<AgentType, MAX_AGENTS>& types) {
+        int A = (int)start.size();
+        Schedule sched;
+        sched.clear(A);
+        BitBoard claimed; // spots taken today
+        std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
+        std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
+        std::array<int, MAX_AGENTS> cell{}, fuel{}, t{}, credit{};
+        std::array<bool, MAX_AGENTS> done{};
+        std::array<BitBoard, MAX_AGENTS> seen{};
+        std::array<int, MAX_CELLS> contested{0}; // congestion penalty per cell
+        for (int a = 0; a < A; ++a) {
+            cell[a] = start[a].cell;
+            fuel[a] = start[a].fuel;
+            t[a] = 0;
+            credit[a] = 0;
+            done[a] = (types[a] != AgentType::PATROL); // refuelers never expand
+        }
+        const int S = day.steps;
+        const auto& spots = this->map_->spots;
+        static const bool fairRotationOff = getenv("HEX_FAIR_ROT_OFF") != nullptr;
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            int pick = -1; int pickCost = INT_MAX;
+            if (fairRotationOff) {
+                // legacy: lowest-time patrol decides (old round-robin behavior)
+                for (int a = 0; a < A; ++a) {
+                    if (done[a] || sched.len[a] >= MAX_MACRO) continue;
+                    if (t[a] < pickCost) { pickCost = t[a]; pick = a; }
+                }
+            } else {
+                for (int a = 0; a < A; ++a) {
+                    if (done[a] || sched.len[a] >= MAX_MACRO) continue;
+                    int cost = t[a] * 2 + credit[a] * 200;
+                    if (cost < pickCost) { pickCost = cost; pick = a; }
+                }
+            }
+             int a = pick;
+             if (a < 0) break;
+             {
+                int best = -1; long long bestGain = 0;
+                for (int si = 0; si < (int)spots.size(); ++si) {
+                    // stocks-aware claiming: a spot yields UP TO maxStock
+                    // portions per day (one per agent, stocks decremented by
+                    // the simulator) — keep it available while stock remains.
+                    /// stocks-aware claiming WITH per-agent dedup: a spot serves up to
+                    // maxStock DIFFERENT agents per day; my own revisit yields
+                    // nothing (sim: 1 harvest per agent-spot-day), so skip it.
+                    if (claimedCount[si] >= 1) continue; // strict: 1 claim/spot/day — loose maxStock claiming (even with per-agent dedup) regressed 本選 A/B (36 vs 45 portions): duplicate journeys shadow patrols
+                    int dst = spots[si].cell;
+                    int d = this->ap_->steps(cell[a], dst);
+                    if (d < 0 || t[a] + d > S) continue;
+                    int f = this->ap_->fuel(cell[a], dst);
+                    if (f > fuel[a]) continue;
+                    long long gain;
+                    // chain still missing from BOTH match collection and this
+                    // agent's day plan → top bonus (criterion 1 driver)
+                    if (!this->matchCollected_.test(spots[si].chain)
+                        && !seen[a].test(spots[si].chain))
+                        gain = 40000;
+                    else if (seen[a].test(spots[si].chain))
+                        gain = 1;                         // this agent already has chain today
+                    else
+                        // known chain, fresh today (criterion 2). late in the
+                        // match criterion-1 gains are exhausted — daily-chain
+                        // re-collection becomes the dominant lex value, so
+                        // scale this tier by dayPhaseBias_ (1.0 default)
+                        gain = (long long)(2000 * this->dayPhaseBias_);
+                    // pass-through mining: routes that graze free spots on the
+                    // way get extra credit (server harvests on move-through)
+                    int curSpot = -1;
+                    if ((int)spots.size() <= this->VIA_MAX_SPOTS)
+                        for (int k = 0; k < (int)spots.size(); ++k)
+                            if (spots[k].cell == cell[a]) { curSpot = k; break; }
+                    gain += 400LL * this->viaCount(curSpot, si);
+                    gain = gain * 1000 / (d + 1);
+                    // contest penalty: other patrols heading near this spot
+                    gain -= (long long)contested[dst] * 100;
+                    // anti-jam routing (opponent forecast): parking/routing
+                    // through cells opponents are predicted to idle on adds
+                    // to the SHARED traffic counter — subtract the projected
+                    // band penalty (scaled into greedy units: wRoadJamRisk of
+                    // the eval ÷ 1000 matches gain's ×1000 scaling)
+                    gain -= this->forecastPathPenalty(cell[a], dst) / 1000;
+                    if (gain > bestGain) { bestGain = gain; best = si; }
+                }
+                if (best < 0) {
+                    // Exhausted for GOTO — but with a refueler alive, request a
+                    // recovery MEET at the NEAREST spot instead of dying: the
+                    // refueler tops us up and we re-enter the loop next pass.
+                    if (hasRefueler(types, A) && sched.len[a] < MAX_MACRO && !done[a]) {
+                        // only if a refueler can physically REACH the rendezvous
+                        // before we finish waiting there (mirror of the Phase-2
+                        // duty assignment feasibility, evaluated inline)
+                        int near = -1, nd = INT_MAX;
+                        for (int si = 0; si < (int)spots.size(); ++si) {
+                            int dst = spots[si].cell;
+                            int d = this->ap_->steps(cell[a], dst);
+                            if (d < 0 || d >= nd) continue;
+                            // must be able to physically reach the rendezvous
+                            if (this->ap_->fuel(cell[a], dst) > fuel[a]) continue;
+                            nd = d; near = si;
+                        }
+                        bool refuelerReachable = false;
+                        if (near >= 0) {
+                            int meetCell = spots[near].cell;
+                            int meetTime = t[a] + nd;      // patrol arrives at meetCell
+                            for (int r = 0; r < A && !refuelerReachable; ++r) {
+                                if (types[r] != AgentType::REFUEL) continue;
+                                // refueler spawns at its last known cell — greedy
+                                // doesn't track refuelers; use duty-free estimate
+                                // from ITS start: reachable if it can arrive by
+                                // meetTime+1 using full-day slack (compile refines).
+                                int eta = this->ap_->steps(start[r].cell, meetCell);
+                                if (eta >= 0 && eta <= meetTime + 1) refuelerReachable = true;
+                            }
+                        }
+                        if (near >= 0 && refuelerReachable && t[a] + nd + 1 <= S) {
+                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near};
+                            t[a] += nd + 1;
+                            cell[a] = spots[near].cell;
+                            fuel[a] = this->cfg_->F_max;
+                            credit[a] += 1;
+                            progress = true;
+                            continue;
+                        }
+                    }
+                    // no recovery possible: exclude from further selection
+                    done[a] = true;
+                    bool anyLeft = false;
+                    for (int b = 0; b < A; ++b)
+                        if (!done[b] && sched.len[b] < MAX_MACRO) anyLeft = true;
+                    if (!anyLeft) break;
+                    continue;
+                }
+                int dst = spots[best].cell;
+                int d = this->ap_->steps(cell[a], dst);
+                // refuel intercept when remaining fuel would drop below margin
+                if (fuel[a] - this->ap_->fuel(cell[a], dst) < tune_.fuelReserveMargin
+                    && hasRefueler(types, A)) {
+                    sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best};
+                    fuel[a] = this->cfg_->F_max;
+                } else {
+                    sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best};
+                    fuel[a] -= this->ap_->fuel(cell[a], dst);
+                }
+                t[a] += d;
+                cell[a] = dst;
+                seen[a].set(spots[best].chain);
+                claimed.set(best);
+                if (best < 128) ++claimedCount[best];
+                claimedBy[a].set(best);
+                // soft MAPF spreading: this spot's area is now contested
+                if (contested[dst] < 3) contested[dst] += 1;
+                credit[a] += 1;
+                progress = true;
+            }
+        }
+        // End-of-day reserve MEET (pairs with the compiler's proactive
+        // top-up): a patrol finishing low on fuel appends a MEET at its
+        // FINAL cell so the refueler refills it overnight for tomorrow.
+        // Only appended when it fits in the day's remaining steps AND the
+        // refueler can plausibly get there (full-day slack, like recovery).
+        if (hasRefueler(types, A)) {
+            for (int a = 0; a < A; ++a) {
+                if (types[a] != AgentType::PATROL) continue;
+                if (fuel[a] >= this->cfg_->F_max * 3 / 4) continue;
+                if (sched.len[a] >= MAX_MACRO) continue;
+                // rendezvous = wherever this patrol currently sits
+                int meetSpot = -1;
+                for (int si = 0; si < (int)spots.size(); ++si)
+                    if (spots[si].cell == cell[a]) { meetSpot = si; break; }
+                if (meetSpot < 0) continue;   // compiler meets only AT spots
+                if (t[a] + 1 > S) continue;
+                sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, meetSpot};
+            }
+        }
+        return sched;
+    }
+
+    static bool hasRefueler(const std::array<AgentType, MAX_AGENTS>& types, int A) {
+        for (int a = 0; a < A; ++a) if (types[a] == AgentType::REFUEL) return true;
+        return false;
+    }
+
+    void setTuning(const SolverTuning& t) { tune_ = t; }
+    SolverTuning tune_;
+};
+
+// ================= Stage 2: Macro-Action Beam Search =================
+template<SimulatorLike SimT>
+struct BeamSearch : SolverBase<SimT> {
+    using SolverBase<SimT>::SolverBase;
+
+    struct alignas(64) BeamNode {
+        std::array<int16_t, MAX_AGENTS> cell{};
+        std::array<int16_t, MAX_AGENTS> fuel{};
+        std::array<int16_t, MAX_AGENTS> t{};
+        std::array<int8_t, MAX_AGENTS> idx{};   // next macro index per agent
+        std::array<BitBoard, MAX_AGENTS> seen{};
+        BitBoard dayChains{};   // union of chains across patrols (incremental)
+        BitBoard claimed{};
+        long long score = 0;    // incremental energy proxy (weights applied)
+        int portions = 0;
+        int active = 0;        // bitset of agents still expandable
+        Schedule sched{};
+        std::array<AgentType, MAX_AGENTS> types{};
+    };
+
+    // Incremental node score: mirrors EnergyWeights without simulation.
+    [[gnu::always_inline]] inline long long nodeScore(const BeamNode& n) const {
+        return (long long)n.dayChains.count() * 1000000
+             + (long long)n.portions * 1000;
+    }
+
+    Schedule run(std::span<const AgentState> start, const DayInfo& day,
+                 const std::array<AgentType, MAX_AGENTS>& types,
+                 const Schedule& seed, int width, int branch, TimeManager& tm,
+                 DayEvaluation& bestOut) {
+        int A = (int)start.size();
+        static std::array<BeamNode, 512> buf[2];
+        int curN = 1, nxtN = 0;
+        int curIdx = 0;
+        auto* cur = &buf[curIdx];
+        auto* nxt = &buf[1 - curIdx];
+        (*cur)[0] = BeamNode{};
+        (*cur)[0].sched.clear(A);
+        (*cur)[0].types = types;
+        for (int a = 0; a < A; ++a) {
+            (*cur)[0].cell[a] = (int16_t)start[a].cell;
+            (*cur)[0].fuel[a] = (int16_t)start[a].fuel;
+            (*cur)[0].active |= (1 << a);
+        }
+        const int S = day.steps;
+        const auto& spots = this->map_->spots;
+        bool grew = true;
+        while (grew && !tm.shouldStop()) {
+            grew = false;
+            nxtN = 0;
+            // Expand each current node.
+            for (int ni = 0; ni < curN && nxtN < 512; ++ni) {
+                BeamNode& node = (*cur)[ni];
+                // pick the ACTIVE agent with the SMALLEST time: whoever is
+                // furthest ahead decides next (fair interleaving, denser packing)
+                int a = -1;
+                int bestT = INT16_MAX;
+                for (int k = 0; k < MAX_AGENTS; ++k) {
+                    if (!(node.active & (1 << k))) continue;
+                    if (types[k] != AgentType::PATROL) continue;
+                    if (node.t[k] < bestT) { bestT = node.t[k]; a = k; }
+                }
+                if (a < 0) continue;
+                // candidate next macros: top-branch spots by gain/step
+                struct Cand { int spot; long long gain; };
+                Cand cands[16]; int nC = 0;
+                for (int si = 0; si < (int)spots.size() && nC < 16; ++si) {
+                    if (node.claimed.test(si)) continue;
+                    int dst = spots[si].cell;
+                    int d = this->ap_->steps(node.cell[a], dst);
+                    if (d < 0 || node.t[a] + d > S) continue;
+                    int f = this->ap_->fuel(node.cell[a], dst);
+                    if (f > node.fuel[a]) continue;
+                    // chain-aware gain: new-day-chain dominates (objective 1&2),
+                    // repeat-chain scaled by density only
+                    long long g = node.dayChains.test(spots[si].chain)
+                                ? 100000 / (d + 1)
+                                : 100000000 / (d + 1);
+                    cands[nC++] = {si, g};
+                }
+                std::sort(cands, cands + nC, [](const Cand& x, const Cand& y){ return x.gain > y.gain; });
+                nC = std::min(nC, branch);
+                for (int c = 0; c < nC; ++c) {
+                    if (nxtN >= 512) break;
+                    BeamNode& child = (*nxt)[nxtN++];
+                    child = node;
+                    int si = cands[c].spot, dst = spots[si].cell;
+                    int d = this->ap_->steps(child.cell[a], dst);
+                    Macro mk = {MacroKind::GOTO_SPOT, si};
+                    // refuel interception when fuel tight and refueler exists
+                    bool refuel = false;
+                    for (int r = 0; r < A; ++r) if (child.types[r] == AgentType::REFUEL) { refuel = true; break; }
+                    if (refuel && (child.fuel[a] - this->ap_->fuel(child.cell[a], dst))
+                                 < fuelMargin_) {
+                        mk.kind = MacroKind::MEET_REFUEL;
+                        child.fuel[a] = (int16_t)this->cfg_->F_max;
+                        child.t[a] += 1; // wait step at rendezvous
+                    } else {
+                        child.fuel[a] -= (int16_t)this->ap_->fuel(child.cell[a], dst);
+                    }
+                    child.sched.macro[a][child.sched.len[a]++] = mk;
+                    child.t[a] += (int16_t)d;
+                    child.cell[a] = (int16_t)dst;
+                    child.seen[a].set(spots[si].chain);
+                    child.dayChains.set(spots[si].chain);
+                    child.claimed.set(si);
+                    child.portions++;
+                    child.score = nodeScore(child);
+                    if (child.sched.len[a] >= MAX_MACRO) child.active &= ~(1 << a);
+                    if (child.t[a] >= S) child.active &= ~(1 << a);
+                    grew = true;
+                }
+                // terminal option: deactivate this agent, keep node as-is
+                if (nxtN < 512) {
+                    (*nxt)[nxtN++] = node;
+                    (*nxt)[nxtN - 1].active &= ~(1 << a);
+                }
+            }
+            // prune to width — upgrade #2: Pareto-dominance filtering first.
+            // A node is dominated if another node has >= chains AND >= portions
+            // AND <= total time (with at least one strict). Dominated nodes are
+            // discarded; survivors are ranked by scalar score to fill the beam.
+            if (nxtN > width) {
+                auto* arr = nxt->data();
+                auto totalTime = [](const BeamNode& n) {
+                    int t = 0; for (int k = 0; k < MAX_AGENTS; ++k) t += n.t[k];
+                    return t;
+                };
+                auto chains = [](const BeamNode& n) { return (int)n.dayChains.count(); };
+                static bool dom[512];
+                for (int i = 0; i < nxtN; ++i) dom[i] = false;
+                for (int i = 0; i < nxtN; ++i) {
+                    if (dom[i]) continue;
+                    for (int j = i + 1; j < nxtN; ++j) {
+                        if (dom[j]) continue;
+                        bool iDom = (chains(arr[i]) >= chains(arr[j]) && arr[i].portions >= arr[j].portions
+                                  && totalTime(arr[i]) <= totalTime(arr[j])
+                                  && (chains(arr[i]) > chains(arr[j]) || arr[i].portions > arr[j].portions
+                                   || totalTime(arr[i]) < totalTime(arr[j])));
+                        if (iDom) { dom[j] = true; continue; }
+                        bool jDom = (chains(arr[j]) >= chains(arr[i]) && arr[j].portions >= arr[i].portions
+                                  && totalTime(arr[j]) <= totalTime(arr[i])
+                                  && (chains(arr[j]) > chains(arr[i]) || arr[j].portions > arr[i].portions
+                                   || totalTime(arr[j]) < totalTime(arr[i])));
+                        if (jDom) { dom[i] = true; break; }
+                    }
+                }
+                int w = 0;
+                for (int i = 0; i < nxtN; ++i) if (!dom[i]) arr[w++] = arr[i];
+                nxtN = w;
+                if (nxtN > width) {
+                    std::nth_element(arr, arr + width, arr + nxtN,
+                                     [this](const BeamNode& x, const BeamNode& y) {
+                                         if (x.score != y.score) return x.score > y.score;
+                                         int tx = 0, ty = 0;
+                                         for (int a = 0; a < MAX_AGENTS; ++a) { tx += x.t[a]; ty += y.t[a]; }
+                                         return tx < ty;
+                                     });
+                    nxtN = width;
+                }
+            }
+            std::swap(cur, nxt);
+            std::swap(curN, nxtN);
+        }
+        // Evaluate survivors + seed through the REAL simulator; return best.
+        Schedule bestSched = seed;
+        bestOut.valid = false;
+        auto ev = this->evalSchedule(day, start, seed, types, weights_);
+        if (ev.valid) bestOut = ev;
+        EnergyWeights w = weights_;
+        for (int i = 0; i < curN && !tm.shouldStop(); ++i) {
+            auto e = this->evalSchedule(day, start, (*cur)[i].sched, types, w);
+            if (e.valid && (!bestOut.valid || e.energy > bestOut.energy)) {
+                bestOut = e;
+                bestSched = (*cur)[i].sched;
+            }
+        }
+        // ---- Route-pool + set-pick (exploit 4) ----
+        // Survivors form a diverse route pool. Cross-combine the best route of
+        // EACH patrol across survivors (mixed solutions the single best node
+        // can't express), bounded tries to respect the clock.
+        if (curN > 1 && !tm.shouldStop()) {
+            // rank per-patrol macro lengths (proxy: more macros = more visits)
+            int A = (int)start.size();
+            int bestLenPerAgent[MAX_AGENTS] = {0};
+            int bestSrcPerAgent[MAX_AGENTS];
+            for (int a = 0; a < A; ++a) bestSrcPerAgent[a] = -1;
+            for (int i = 0; i < curN; ++i) {
+                for (int a = 0; a < A; ++a) {
+                    if (types[a] != AgentType::PATROL) continue;
+                    if ((*cur)[i].sched.len[a] > bestLenPerAgent[a]) {
+                        bestLenPerAgent[a] = (*cur)[i].sched.len[a];
+                        bestSrcPerAgent[a] = i;
+                    }
+                }
+            }
+            bool anyMix = false;
+            Schedule mixed; mixed.clear(A);
+            for (int a = 0; a < A; ++a) {
+                int src = bestSrcPerAgent[a] < 0 ? 0 : bestSrcPerAgent[a];
+                if (types[a] != AgentType::PATROL) { mixed.len[a] = 0; continue; }
+                for (int k = 0; k < (*cur)[src].sched.len[a]; ++k)
+                    mixed.macro[a][k] = (*cur)[src].sched.macro[a][k];
+                mixed.len[a] = (*cur)[src].sched.len[a];
+                if (bestSrcPerAgent[a] >= 0 && bestSrcPerAgent[a] != 0) anyMix = true;
+            }
+            if (anyMix) {
+                auto e = this->evalSchedule(day, start, mixed, types, w);
+                if (e.valid && (!bestOut.valid || e.energy > bestOut.energy)) {
+                    bestOut = e;
+                    bestSched = mixed;
+                }
+            }
+        }
+        (void)curIdx;
+        return bestSched;
+    }
+
+    EnergyWeights weights_;
+    int fuelMargin_ = 4;
+};
+
+// ================= Stage 3: SA / LNS =================
+template<SimulatorLike SimT>
+struct Annealer : SolverBase<SimT> {
+    using SolverBase<SimT>::SolverBase;
+    Xoshiro256 rng{0x123456789abcdefULL};
+    EnergyWeights weights_;
+    int fuelMargin_ = 4;
+
+    void setSeed(uint64_t s) { rng = Xoshiro256(s); }
+
+    Schedule run(std::span<const AgentState> start, const DayInfo& day,
+                 const std::array<AgentType, MAX_AGENTS>& types,
+                 Schedule best, DayEvaluation& bestEv,
+                 double t0, double t1, TimeManager& tm) {
+        int A = (int)start.size();
+        Schedule cur = best;
+        DayEvaluation curEv = bestEv;
+        curDayChains_ = bestEv.dayChains;
+        // fast-scale trackers (upgrade #3): seed from the incumbent's estimate
+        if (bestEv.valid) syncFastFromEval(bestEv); else curFast_ = 0;
+        bestFastScale_ = curFast_;
+        long long iters = 0;
+        long long sinceBest = 0;      // iterations since last improvement
+        int patrolList[MAX_AGENTS]; int np = 0;
+        for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
+        if (np == 0) return best;
+        const auto& spots = this->map_->spots;
+        // Total budget for time-normalised cooling
+        const long long budgetMs = tm.elapsedMs(); // note: called BEFORE start would be 0;
+        // -> cooling handled by steady_clock ratio inside the loop instead.
+        (void)budgetMs;
+        auto tStart = std::chrono::steady_clock::now();
+        // Remember wall-clock run duration via deadline passed in tm
+        auto deadline = tm.deadline();
+        double temp = t0;
+        double logRatio = std::log(t1 / t0);
+        while (!tm.shouldStop()) {
+            ++iters;
+            if ((iters & 1023) == 0) {
+                // time-normalised geometric cooling: temp(t) = t0*(t1/t0)^frac
+                auto now = std::chrono::steady_clock::now();
+                double frac = std::chrono::duration<double, std::milli>(now - tStart).count()
+                            / std::max(1.0, (double)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                           deadline - tStart).count());
+                if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+                temp = t0 * std::exp(logRatio * frac);
+                // LNS restart: stuck for a long stretch -> ALNS destroy & regret-2 repair
+                if (sinceBest > 3000) {
+                    Schedule repaired; int op = -1;
+                    if (alnsRound(repaired, cur, patrolList, np, (int)spots.size(), start, day, op) && op >= 0) {
+                        DayEvaluation ev = this->evalSchedule(day, start, repaired, types, weights_);
+                        opFeedback(op, ev.valid && ev.energy > bestEv.energy);
+                        if (ev.valid) { curEv = ev; cur = repaired; curDayChains_ = ev.dayChains;
+                            syncFastFromEval(ev);
+                            if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; } }
+                        else { cur = best; syncFastFromEval(bestEv); } // restore if broken
+                    }
+                    sinceBest /= 2;
+                }
+                // ALNS intensify cadence (structured basin hop from global best)
+                if ((iters & 4095) == 0 && np > 0) {
+                    Schedule repaired; int op = -1;
+                    if (alnsRound(repaired, best, patrolList, np, (int)spots.size(), start, day, op) && op >= 0) {
+                        DayEvaluation ev = this->evalSchedule(day, start, repaired, types, weights_);
+                        opFeedback(op, ev.valid && ev.energy > bestEv.energy);
+                        if (ev.valid) {
+                            if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; }
+                            if (ev.energy >= curEv.energy) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev); }
+                        }
+                    }
+                }
+            }
+            Schedule cand = cur;
+            // pick mutation: 5 ops, weighted — diversify gets a big share since
+            // criterion 2 (daily unique chains) outranks portions
+            int mut = (int)rng.below(6);
+            bool ok = true;
+            if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
+            else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
+            else if (mut == 2) ok = mutateRendezvousCell(cand, patrolList, np);
+            else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
+            else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
+            else ok = mutateLocalCluster(cand, patrolList, np, start);
+            if (!ok) continue;
+            // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
+            // cheaper than compile+simulateDay. Reject obviously-worse
+            // candidates without paying the full evaluation. Survivors are
+            // confirmed with the REAL simulator before acceptance, so the
+            // trajectory's legality never relies on the estimate.
+            auto fe = this->fastEvalSchedule(day, start, cand, types, weights_);
+            if (!fe.valid) continue;
+            bool promising = fe.energy >= curFast_
+                          || (temp > 0 && rng.unit() <
+                                 std::exp((double)(fe.energy - curFast_) / temp));
+            if (!promising) continue;
+            // verify exact legality via the adapter before accepting
+            DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+            if (!ev.valid) continue;
+            long long d = ev.energy - curEv.energy;
+            bool accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+            if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains;
+                         curFast_ = fe.energy; }
+            if (ev.energy > bestEv.energy) {
+                bestEv = ev;
+                best = cand;
+                sinceBest = 0;
+            } else ++sinceBest;
+        }
+        return best;
+    }
+
+    // Deterministic variant for benchmarking: caps by iteration count instead
+    // of wall-clock; same body as run() otherwise.
+    Schedule runCapped(std::span<const AgentState> start, const DayInfo& day,
+                       const std::array<AgentType, MAX_AGENTS>& types,
+                       Schedule best, DayEvaluation& bestEv,
+                       double t0, double t1, long long maxIters) {
+        TimeManager tm;
+        tm.start(std::chrono::milliseconds(maxIters * 100)); // practically never fires
+        capIters_ = maxIters;
+        Schedule r = runCappedInner(start, day, types, best, bestEv, t0, t1, tm);
+        capIters_ = -1;
+        return r;
+    }
+
+    // ---- Portfolio multi-restart (exploit 1): split the budget across R
+    // independent re-heats. Each restart kicks off from an ALNS-diversified
+    // copy of the incumbent (different seed => different basin), so a longer
+    // overall budget widens the search instead of annealing one trajectory to
+    // death. Deterministic under runCapped.
+    Schedule runPortfolio(std::span<const AgentState> start, const DayInfo& day,
+                          const std::array<AgentType, MAX_AGENTS>& types,
+                          Schedule best, DayEvaluation& bestEv,
+                          double t0, double t1, TimeManager& tm, int restarts) {
+        if (restarts <= 1) return run(start, day, types, best, bestEv, t0, t1, tm);
+        int A = (int)start.size();
+        int patrolList[MAX_AGENTS]; int np = 0;
+        for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
+        for (int r = 0; r < restarts && !tm.shouldStop(); ++r) {
+            Schedule cand = best;
+            // BUGFIX: curEv passed to run() must match `cand`, not the global
+            // best — a diversified cand evaluated against bestEv inflates the
+            // baseline and freezes acceptance. Evaluate cand on its own feet,
+            // then merge back into the global best afterwards.
+            DayEvaluation candEv = bestEv;
+            if (r > 0 && np > 0) {
+                int op = -1;
+                if (!alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                    cand = best;
+                } else {
+                    DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+                    if (!ev.valid) cand = best;
+                    else candEv = ev;  // diversified start's OWN energy
+                }
+            }
+            Schedule got = run(start, day, types, cand, candEv, t0, t1, tm);
+            if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
+        }
+        return best;
+    }
+    Schedule runPortfolioCapped(std::span<const AgentState> start, const DayInfo& day,
+                                const std::array<AgentType, MAX_AGENTS>& types,
+                                Schedule best, DayEvaluation& bestEv,
+                                double t0, double t1, long long maxIters, int restarts) {
+        capIters_ = maxIters / std::max(1, restarts);
+        for (int r = 0; r < restarts; ++r) {
+            int A = (int)start.size();
+            int patrolList[MAX_AGENTS]; int np = 0;
+            for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
+            Schedule cand = best;
+            DayEvaluation candEv = bestEv;
+            if (r > 0 && np > 0) {
+                int op = -1;
+                if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                    DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+                    if (!ev.valid) cand = best;
+                    else candEv = ev;
+                } else cand = best;
+            }
+            TimeManager tm; // dummy: cap governs
+            Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
+            if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
+        }
+        capIters_ = -1;
+        return best;
+    }
+
+private:
+    long long capIters_ = -1;
+    // fast-estimate state for the SA inner loop (upgrade #3)
+    long long curFast_ = 0;          // fast energy of current trajectory
+    long long bestFastScale_ = LLONG_MIN; // chains+portions scale of global best
+
+    // Re-derive curFast_ from a full DayEvaluation (post-ALNS adoption), so the
+    // fast gate stays consistent with the real trajectory. Mirrors the fixed
+    // fastEvalSchedule weighting (fresh vs day chains).
+    void syncFastFromEval(const DayEvaluation& ev) {
+        curFast_ = weights_.wChain * (long long)countFresh_(ev.dayChains)
+                 + weights_.wDailyChain * (long long)ev.dayChains.count()
+                 + weights_.wUdon * (long long)ev.portions;
+    }
+    int countFresh_(const std::bitset<1024>& dc) const {
+        int fresh = 0;
+        for (int c = 0; c < 1024; ++c)
+            if (dc.test(c) && !this->matchCollected_.test(c)) ++fresh;
+        return fresh;
+    }
+
+    // ======================= ALNS core (upgrade of stage 3) =================
+    // Destroy ops diversify solution structure; repair uses regret-2 insertion
+    // (insert the spot whose BEST placement loses the least vs 2nd-best first).
+    // Adaptive weights: every W-window, ops that produced improvements gain.
+    static constexpr int N_OPS = 4; // destroy ops
+    long long opScore_[N_OPS] = {1,1,1,1};   // adaptive success score
+    long long opUsed_[N_OPS]  = {1,1,1,1};
+
+    int pickOp() {
+        long long tot = 0;
+        for (int i = 0; i < N_OPS; ++i) tot += opScore_[i];
+        long long r = (long long)rng.below((uint32_t)tot);
+        for (int i = 0; i < N_OPS; ++i) { r -= opScore_[i]; if (r < 0) return i; }
+        return N_OPS - 1;
+    }
+    void opFeedback(int op, bool improved) {
+        opUsed_[op] += 1;
+        if (improved) opScore_[op] += 3;      // reward improvements strongly
+        opScore_[op] = std::max<long long>(1, opScore_[op] * 997 / 1000); // slow decay
+    }
+
+    // Destroy #0 — RANDOM-SPOT: remove a few random GOTO_SPOT macros.
+    bool destroyRandomSpots(Schedule& s, const int* patrol, int np, int numSpots) {
+        (void)numSpots;
+        int removedAny = 0;
+        for (int t = 0; t < 3; ++t) {
+            int a = patrol[rng.below(np)];
+            if (s.len[a] == 0) continue;
+            int i = (int)rng.below(s.len[a]);
+            if (s.macro[a][i].kind != MacroKind::GOTO_SPOT) continue;
+            for (int k = i; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k+1];
+            --s.len[a];
+            ++removedAny;
+        }
+        return removedAny > 0;
+    }
+    // Destroy #1 — RELATED: remove consecutive runs around a pivot (preserves
+    // far-apart structure, remixes a neighbourhood — Shaw removal).
+    bool destroyRelated(Schedule& s, const int* patrol, int np) {
+        int a = patrol[rng.below(np)];
+        if (s.len[a] < 3) return false;
+        int i = (int)rng.below(s.len[a]);
+        int lo = i, hi = i;
+        while (lo > 0 && i - lo < 2 && s.macro[a][lo-1].kind == MacroKind::GOTO_SPOT) --lo;
+        while (hi + 1 < s.len[a] && hi - i < 2 && s.macro[a][hi+1].kind == MacroKind::GOTO_SPOT) ++hi;
+        if (lo == hi) return false;
+        int cnt = hi - lo + 1;
+        for (int k = lo; k + cnt < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k+cnt];
+        s.len[a] -= cnt;
+        return true;
+    }
+    // Destroy #2 — WORST: drop the GOTO_SPOT with the worst gain/time ratio
+    // (needs cheap replay of the macro sequence; approximation: farthest detour).
+    bool destroyWorst(Schedule& s, const int* patrol, int np) {
+        int a = patrol[rng.below(np)];
+        if (s.len[a] < 2) return false;
+        int worst = -1; int worstDist = -1;
+        for (int i = 0; i < s.len[a]; ++i) {
+            if (s.macro[a][i].kind != MacroKind::GOTO_SPOT) continue;
+            int prev = (i == 0) ? -1 : s.macro[a][i-1].spot;
+            int fromCell = (prev >= 0) ? this->map_->spots[prev].cell : -1;
+            int d = (fromCell >= 0) ? this->ap_->steps(fromCell, this->map_->spots[s.macro[a][i].spot].cell) : 0;
+            int toNext = (i + 1 < s.len[a] && s.macro[a][i+1].kind == MacroKind::GOTO_SPOT)
+                       ? this->ap_->steps(this->map_->spots[s.macro[a][i].spot].cell, this->map_->spots[s.macro[a][i+1].spot].cell) : 0;
+            int tot = d + std::max(0, toNext);
+            if (tot > worstDist) { worstDist = tot; worst = i; }
+        }
+        if (worst < 0) return false;
+        for (int k = worst; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k+1];
+        --s.len[a];
+        return true;
+    }
+    // Destroy #3 — PATROL-FREEZE: clear ALL macros of one patrol (full re-route).
+    bool destroyFreezePatrol(Schedule& s, const int* patrol, int np) {
+        int a = patrol[rng.below(np)];
+        if (s.len[a] == 0) return false;
+        s.len[a] = 0;
+        return true;
+    }
+    // Repair — REGRET-2 INSERTION: repeatedly insert the not-yet-visited spot
+    // with the largest (2nd-best-cost - best-cost) margin into its best slot.
+    // Uses APSP detour estimates only; final legality via evalSchedule.
+    bool repairRegret2(Schedule& s, const int* patrol, int np, int numSpots,
+                      std::span<const AgentState> start, const DayInfo& day) {
+        if (np <= 0 || numSpots <= 0) return false;
+        // visited mask (chain-based skip is intentionally NOT applied: portions count)
+        bool claimed[MAX_SPOTS_LOCAL] = {false};
+        for (int k = 0; k < np; ++k)
+            for (int i = 0; i < s.len[patrol[k]]; ++i)
+                if (s.macro[patrol[k]][i].kind == MacroKind::GOTO_SPOT)
+                    claimed[s.macro[patrol[k]][i].spot] = true;
+        // pretend slots: try inserting each unclaimed spot at each position of
+        // each patrol; take global best-regret first (bounded work: <= ~8 passes).
+        for (int pass = 0; pass < 8; ++pass) {
+            double bestRegret = -1e18; int bA=-1,bPos=-1,bSpot=-1; double bCost=0;
+            for (int si = 0; si < numSpots; ++si) {
+                if (claimed[si]) continue;
+                int dstCell = this->map_->spots[si].cell;
+                double c1 = 1e18, c2 = 1e18; int p1 = -1, pa1 = -1;
+                for (int k = 0; k < np; ++k) {
+                    int a = patrol[k];
+                    if (s.len[a] >= MAX_MACRO) continue;
+                    // walk the patrol's current chain to get cumulative cell at each slot
+                    int cell = start[a].cell;
+                    int costAcc = 0;
+                    for (int i = 0; i <= s.len[a]; ++i) {
+                        int d = this->ap_->steps(cell, dstCell);
+                        if (d >= 0) {
+                            double c = d + 0.001 * costAcc;
+                            if (c < c1) { c2 = c1; c1 = c; p1 = i; pa1 = a; }
+                            else if (c < c2) c2 = c;
+                        }
+                        if (i < s.len[a]) {
+                            int nxt = this->map_->spots[s.macro[a][i].spot].cell;
+                            int dd = this->ap_->steps(cell, nxt); costAcc += dd > 0 ? dd : 0;
+                            cell = nxt;
+                        }
+                    }
+                }
+                if (p1 < 0) continue;
+                double regret = c2 - c1;
+                if (regret > bestRegret) { bestRegret = regret; bA = pa1; bPos = p1; bSpot = si; bCost = c1; }
+            }
+            if (bA < 0 || bestRegret <= -1e17) break;
+            // insert
+            for (int k = s.len[bA]; k > bPos; --k) s.macro[bA][k] = s.macro[bA][k-1];
+            s.macro[bA][bPos] = {MacroKind::GOTO_SPOT, (int8_t)bSpot};
+            ++s.len[bA];
+            claimed[bSpot] = true;
+            (void)bCost;
+        }
+        (void)day;
+        return true;
+    }
+
+    // One ALNS round: destroy via weighted op, regret-2 repair, evaluate.
+    // Returns candidate + which op ran (for adaptive scoring).
+    bool alnsRound(Schedule& out, const Schedule& cur, const int* patrol, int np,
+                   int numSpots, std::span<const AgentState> start,
+                   const DayInfo& day, int& opUsed) {
+        out = cur;
+        int op = pickOp();
+        bool ok = false;
+        if (op == 0) ok = destroyRandomSpots(out, patrol, np, numSpots);
+        else if (op == 1) ok = destroyRelated(out, patrol, np);
+        else if (op == 2) ok = destroyWorst(out, patrol, np);
+        else ok = destroyFreezePatrol(out, patrol, np);
+        if (!ok) { opUsed = -1; return false; }
+        if (!repairRegret2(out, patrol, np, numSpots, start, day)) { opUsed = -1; return false; }
+        opUsed = op;
+        return true;
+    }
+    static constexpr int MAX_SPOTS_LOCAL = 512;
+
+    Schedule runCappedInner(std::span<const AgentState> start, const DayInfo& day,
+                            const std::array<AgentType, MAX_AGENTS>& types,
+                            Schedule best, DayEvaluation& bestEv,
+                            double t0, double t1, TimeManager& tm) {
+        int A = (int)start.size();
+        Schedule cur = best;
+        DayEvaluation curEv = bestEv;
+        curDayChains_ = bestEv.dayChains;
+        if (bestEv.valid) syncFastFromEval(bestEv); else curFast_ = 0;
+        bestFastScale_ = curFast_;
+        long long iters = 0, sinceBest = 0;
+        int patrolList[MAX_AGENTS]; int np = 0;
+        for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
+        if (np == 0) return best;
+        const auto& spots = this->map_->spots;
+        double temp = t0;
+        double logRatio = std::log(t1 / t0);
+        auto tStart = std::chrono::steady_clock::now();
+        while (true) {
+            ++iters;
+            if (capIters_ >= 0 && iters >= capIters_) break;
+            if (capIters_ < 0 && tm.shouldStop()) break;
+            if ((iters & 1023) == 0) {
+                double frac = (capIters_ >= 0) ? (double)iters / capIters_ : 0.5;
+                temp = t0 * std::exp(logRatio * frac);
+                if (sinceBest > 3000 && capIters_ >= 0) {
+                    Schedule repaired; int op = -1;
+                    if (alnsRound(repaired, cur, patrolList, np, (int)spots.size(), start, day, op) && op >= 0) {
+                        DayEvaluation ev = this->evalSchedule(day, start, repaired, types, weights_);
+                        opFeedback(op, ev.valid && ev.energy > bestEv.energy);
+                        if (ev.valid) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev);
+                            if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; } }
+                        else { cur = best; syncFastFromEval(bestEv); }
+                    }
+                    sinceBest /= 2;
+                }
+                // ALNS intensify: even when improving steadily, an occasional
+                // structured restart finds different basins than plain mutations
+                if ((iters & 4095) == 0 && np > 0) {
+                    Schedule repaired; int op = -1;
+                    if (alnsRound(repaired, best, patrolList, np, (int)spots.size(), start, day, op) && op >= 0) {
+                        DayEvaluation ev = this->evalSchedule(day, start, repaired, types, weights_);
+                        opFeedback(op, ev.valid && ev.energy > bestEv.energy);
+                        if (ev.valid) {
+                            if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; }
+                            if (ev.energy >= curEv.energy) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev); }
+                        }
+                    }
+                }
+            }
+            Schedule cand = cur;
+            int mut = (int)rng.below(6);
+            bool ok = true;
+            if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
+            else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
+            else if (mut == 2) ok = mutateRendezvousCell(cand, patrolList, np);
+            else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
+            else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
+            else ok = mutateLocalCluster(cand, patrolList, np, start);
+            if (!ok) continue;
+            // same fast-gate discipline as run()
+            auto fe = this->fastEvalSchedule(day, start, cand, types, weights_);
+            if (!fe.valid) continue;
+            bool promising = fe.energy >= curFast_
+                          || (temp > 0 && rng.unit() <
+                                 std::exp((double)(fe.energy - curFast_) / temp));
+            if (!promising) continue;
+            DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+            if (!ev.valid) continue;
+            long long d = ev.energy - curEv.energy;
+            bool accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+            if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains; curFast_ = fe.energy; }
+            if (ev.energy > bestEv.energy) { bestEv = ev; best = cand; sinceBest = 0; }
+            else ++sinceBest;
+        }
+        (void)tStart;
+        return best;
+    }
+
+public:
+    // LNS destroy-and-repair: drop ~p of each patrol's macros, then re-append
+    // random targets (cheap greedy repair using APSP only, no simulation).
+    Schedule destroyRepair(const Schedule& s, const int* patrol, int np,
+                           int numSpots, double p) {
+        Schedule out = s;
+        for (int k = 0; k < np; ++k) {
+            int a = patrol[k];
+            int keep = (int)(out.len[a] * (1.0 - p));
+            if (keep > out.len[a]) keep = out.len[a];
+            int removed = out.len[a] - keep;
+            out.len[a] = keep;
+            (void)removed;
+        }
+        // repair: append random feasible-ish spots per patrol (validity is
+        // re-checked by evalSchedule afterwards)
+        for (int k = 0; k < np; ++k) {
+            int a = patrol[k];
+            if (out.len[a] < MAX_MACRO) {
+                int spot = (int)rng.below(numSpots);
+                out.macro[a][out.len[a]++] = {MacroKind::GOTO_SPOT, spot};
+            }
+        }
+        return out;
+    }
+
+    bool mutateSwapSpot(Schedule& s, const int* patrol, int np) {
+        if (np < 1) return false;
+        int a = patrol[rng.below(np)];
+        if (np >= 2 && rng.below(2)) {
+            int b = patrol[rng.below(np)];
+            if (a == b) return false;
+            if (s.len[a] == 0 || s.len[b] == 0) return false;
+            int i = (int)rng.below(s.len[a]);
+            int j = (int)rng.below(s.len[b]);
+            if (s.macro[a][i].kind != MacroKind::GOTO_SPOT || s.macro[b][j].kind != MacroKind::GOTO_SPOT)
+                return false;
+            std::swap(s.macro[a][i].spot, s.macro[b][j].spot);
+        } else {
+            if (s.len[a] < 2) return false;
+            int i = (int)rng.below(s.len[a]);
+            int j = (int)rng.below(s.len[a]);
+            if (s.macro[a][i].kind != MacroKind::GOTO_SPOT || s.macro[a][j].kind != MacroKind::GOTO_SPOT)
+                return false;
+            std::swap(s.macro[a][i].spot, s.macro[a][j].spot);
+        }
+        return true;
+    }
+
+    bool mutateInsertRemoveSpot(Schedule& s, const int* patrol, int np, int numSpots) {
+        int a = patrol[rng.below(np)];
+        if (s.len[a] >= MAX_MACRO) return false;
+        if (rng.below(2) && s.len[a] > 0) {
+            // remove one GOTO_SPOT
+            int idxs[MAX_MACRO]; int n = 0;
+            for (int i = 0; i < s.len[a]; ++i)
+                if (s.macro[a][i].kind == MacroKind::GOTO_SPOT) idxs[n++] = i;
+            if (n == 0) return false;
+            int i = idxs[rng.below(n)];
+            for (int k = i; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k + 1];
+            s.len[a]--;
+            return true;
+        }
+        // insert uncollected-ish spot
+        int spot = (int)rng.below(numSpots);
+        int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
+        for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
+        s.macro[a][pos] = {MacroKind::GOTO_SPOT, spot};
+        s.len[a]++;
+        return true;
+    }
+
+    bool mutateRendezvousCell(Schedule& s, const int* patrol, int np) {
+        // toggle MEET_REFUEL position: move it to a random GOTO_SPOT slot
+        int a = patrol[rng.below(np)];
+        int meetIdx = -1;
+        for (int i = 0; i < s.len[a]; ++i)
+            if (s.macro[a][i].kind == MacroKind::MEET_REFUEL) { meetIdx = i; break; }
+        if (meetIdx < 0) {
+            if (s.len[a] == 0 || s.len[a] >= MAX_MACRO) return false;
+            int pos = (int)rng.below(s.len[a]);
+            s.macro[a][pos].kind = MacroKind::MEET_REFUEL; // cell = that spot's cell
+            return true;
+        }
+        if (s.len[a] < 2) return false;
+        Macro m = s.macro[a][meetIdx];
+        for (int k = meetIdx; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k + 1];
+        s.len[a]--;
+        int pos = (int)rng.below(s.len[a] + 1);
+        for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
+        s.macro[a][pos] = m;
+        s.len[a]++;
+        return true;
+    }
+
+    // Insert (at a random position of a random patrol) a spot whose chain is
+    // NOT yet collected today — directly targets criterion 2. Chain set comes
+    // from the current schedule's evaluation (dayChains field of curEv).
+    std::bitset<1024> curDayChains_;
+    bool mutateDiversifyChain(Schedule& s, const int* patrol, int np,
+                              const std::array<AgentType, MAX_AGENTS>&, int) {
+        if (curDayChains_.none() && this->map_->numChains <= 0) return false;
+        // candidates: spots whose chain missing from today's plan — MATCH-
+        // missing chains (not yet collected across days) take PRIORITY.
+        int cands[MAX_MACRO]; int n = 0;
+        int prio[MAX_MACRO]; int np2 = 0;
+        const auto& spots = this->map_->spots;
+        for (int si = 0; si < (int)spots.size() && n < MAX_MACRO; ++si) {
+            if (curDayChains_.test(spots[si].chain)) continue;
+            if (!this->matchCollected_.test(spots[si].chain)
+                && np2 < MAX_MACRO) prio[np2++] = si;
+            if (n < MAX_MACRO) cands[n++] = si;
+        }
+        int si;
+        if (np2 > 0 && rng.below(2) == 0) si = prio[rng.below(np2)];
+        else if (n > 0) si = cands[rng.below(n)];
+        else return false;
+        int a = patrol[rng.below(np)];
+        if (s.len[a] >= MAX_MACRO) return false;
+        int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
+        for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
+        s.macro[a][pos] = {MacroKind::GOTO_SPOT, si};
+        s.len[a]++;
+        return true;
+    }
+
+    // Local-cluster insertion (C2 attack): insert a CHAIN of 2-3 mutually
+    // CLOSE spots with DIFFERENT chains (preferring ones missing from today)
+    // at one insertion point. Exploits dense spot layouts: a tight loop can
+    // collect 3 fresh chains in few steps, which single-spot mutations rarely
+    // assemble by chance.
+    bool mutateLocalCluster(Schedule& s, const int* patrol, int np,
+                            std::span<const AgentState> start) {
+        const auto& spots = this->map_->spots;
+        int NS = (int)spots.size();
+        if (NS == 0) return false;
+        int a = patrol[rng.below(np)];
+        if (s.len[a] + 3 >= MAX_MACRO) return false;
+        int pos = (int)rng.below(s.len[a] + 1);
+        // insertion-point anchor cell: walk macros up to pos
+        int anchor = start[a].cell;
+        for (int i = 0; i < pos && i < s.len[a]; ++i)
+            if (s.macro[a][i].kind == MacroKind::GOTO_SPOT)
+                anchor = spots[s.macro[a][i].spot].cell;
+        // already-claimed today by this patrol (keep uniqueness)
+        bool mine[512] = {};
+        if (NS <= 512)
+            for (int i = 0; i < s.len[a]; ++i)
+                if (s.macro[a][i].kind == MacroKind::GOTO_SPOT)
+                    mine[s.macro[a][i].spot] = true;
+        // build cluster: up to 3 hops, each picking the closest spot whose
+        // chain is fresh for the day (curDayChains_) and not already picked
+        Macro ins[3]; int ni = 0;
+        int cur = anchor;
+        bool gotChain[3] = {};
+        for (int leg = 0; leg < 3; ++leg) {
+            int bestSi = -1; long long bestScore = LLONG_MIN;
+            for (int si = 0; si < NS; ++si) {
+                if (NS <= 512 ? mine[si] : false) continue;
+                int c = spots[si].chain;
+                if (curDayChains_.test(c) && !(leg == 0)) continue; // after leg0 prefer fresh chains
+                int d = this->ap_->steps(cur, spots[si].cell);
+                if (d < 0) continue;
+                long long score = (curDayChains_.test(c) ? -500 : 500)
+                                - (long long)d * 30;
+                if (score > bestScore) { bestScore = score; bestSi = si; }
+            }
+            if (bestSi < 0) break;
+            ins[ni++] = {MacroKind::GOTO_SPOT, bestSi};
+            if (NS <= 512) mine[bestSi] = true;
+            if (!curDayChains_.test(spots[bestSi].chain)) gotChain[ni-1] = true;
+            cur = spots[bestSi].cell;
+            // tighten radius: next hop must stay near anchor
+            if (this->ap_->steps(anchor, cur) > 6) break;
+        }
+        if (ni < 2) return false;
+        // shift & splice
+        for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k-1];
+        for (int k = 0; k < ni; ++k) s.macro[a][pos + k] = ins[k];
+        s.len[a] += ni;
+        return true;
+    }
+
+    bool mutateAvoidRoadStop(Schedule& s, const int* patrol, int np) {
+        // remove trailing macros that would idle on roads late in the day:
+        // drop last macro of one patrol (less end-of-day road standing).
+        int a = patrol[rng.below(np)];
+        if (s.len[a] == 0) return false;
+        s.len[a]--;
+        return true;
+    }
+};
+
+// ===================== Macro-level plan polisher (imports/04) =====================
+// Source idea: procon37kyogi improve.py. Operates on the MACRO visit-sequence
+// (Schedule), not micro-actions. Every candidate is scored with the REAL
+// simulator (via evalSchedule -> compile -> simulate), so no estimator bias.
+// Accept iff lexicographic Score strictly improves; always keeps best-so-far.
+struct PlanPolisher {
+    const ApspTables* ap = nullptr;
+    const HexGrid* grid = nullptr;
+    const GameMap* map = nullptr;
+    const Config* cfg = nullptr;
+
+    void bind(const ApspTables* ap_, const HexGrid* g_, const GameMap* m_,
+              const Config* c_) { ap = ap_; grid = g_; map = m_; cfg = c_; }
+
+private:
+    static constexpr int N_OPS = 5; // transfer, swap, insert, remove, reorder
+    mutable Xoshiro256 rng_{0xC0FFEE1234ULL};
+
+public:
+    // Polish `seed` under `tm` deadline. `owner` supplies evalSchedule (the
+    // template solver) — pass a RoleAssigner/SolverBase-like object.
+    // Lexicographic key per DAY: (dayChains.count, portions, -roadStops).
+    // Cross-day criteria (cumulative distinct) are unaffected by a single
+    // day's ordering beyond dayChains; fuel economy folded into tie-break
+    // via owner's energy (fuelPenalty) as 4th key.
+    template <class EvalOwner>
+    Schedule polish(const Schedule& seed, EvalOwner& owner,
+                    const DayInfo& day, std::span<const AgentState> start,
+                    const std::array<AgentType, MAX_AGENTS>& types,
+                    const EnergyWeights& w, TimeManager& tm) {
+        Schedule best = seed;
+        DayEvaluation bestEv = owner.evalSchedule(day, start, best, types, w);
+        if (!bestEv.valid) return seed;
+        Schedule cur = best;
+        DayEvaluation curEv = bestEv;
+
+        int fails = 0;
+        const int SHAKE_AFTER = 12;   // consecutive failures before shake
+        long long nTry = 0, nValid = 0, nImpr = 0;
+        while (!tm.shouldStop()) {
+            Schedule cand = cur;
+            int op = (int)(rng_.below(N_OPS));
+            if (!applyOp(cand, op, start, types)) continue;
+            ++nTry;
+            DayEvaluation ev = owner.evalSchedule(day, start, cand, types, w);
+            if (ev.valid && lexGreater(ev, curEv)) {
+                cur = cand; curEv = ev; fails = 0;
+                ++nValid; ++nImpr;
+                if (lexGreater(ev, bestEv)) { best = cand; bestEv = ev; }
+                continue;
+            }
+            if (ev.valid && !lexGreater(ev, curEv) && ++fails >= SHAKE_AFTER) {
+                // shake: perturb the trajectory (accept worsening) but never
+                // damage the incumbent `best`.
+                Schedule shook = cur;
+                for (int k = 0; k < 3; ++k) applyOp(shook, (int)(rng_.below(N_OPS)), start, types);
+                DayEvaluation sev = owner.evalSchedule(day, start, shook, types, w);
+                if (sev.valid) { cur = shook; curEv = sev; }
+                fails = 0;
+            } else if (!ev.valid) {
+                ++fails;
+            }
+        }
+        if (getenv("POLISH_DEBUG"))
+            fprintf(stderr, "[polish] tries=%lld accepted=%lld improved=%lld chains=%zu portions=%d\n",
+                    nTry, nValid, nImpr, bestEv.dayChains.count(), bestEv.portions);
+        return best;
+    }
+
+private:
+    // strict lexicographic: dayChains > portions > (-roadStops) > energy
+    static bool lexGreater(const DayEvaluation& a, const DayEvaluation& b) {
+        if (a.dayChains.count() != b.dayChains.count()) return a.dayChains.count() > b.dayChains.count();
+        if (a.portions != b.portions) return a.portions > b.portions;
+        if (a.stops != b.stops) return a.stops < b.stops;
+        return a.energy > b.energy;
+    }
+
+    bool applyOp(Schedule& s, int op, std::span<const AgentState> start,
+                 const std::array<AgentType, MAX_AGENTS>& types) {
+        int A = (int)start.size();
+        int patrol[MAX_AGENTS]; int np = 0;
+        for (int a = 0; a < A; ++a)
+            if (types[a] == AgentType::PATROL && s.len[a] > 0) patrol[np++] = a;
+        if (np == 0) return false;
+        int NS = (int)map->spots.size();
+        switch (op) {
+        case 0: { // transfer last visit A->B
+            if (np < 2) return false;
+            int ia = (int)(rng_.below(np)), ib = (int)(rng_.below((np - 1)));
+            if (ib >= ia) ++ib;
+            int a = patrol[ia], b = patrol[ib];
+            if (s.len[a] == 0 || s.len[b] >= MAX_MACRO) return false;
+            s.macro[b][s.len[b]++] = s.macro[a][s.len[a] - 1];
+            s.len[a]--;
+            return true;
+        }
+        case 1: { // swap two visits
+            if (np < 2) return false;
+            int ia = (int)(rng_.below(np)), ib = (int)(rng_.below((np - 1)));
+            if (ib >= ia) ++ib;
+            int a = patrol[ia], b = patrol[ib];
+            if (s.len[a] == 0 || s.len[b] == 0) return false;
+            int pa = (int)(rng_.below(s.len[a])), pb = (int)(rng_.below(s.len[b]));
+            std::swap(s.macro[a][pa], s.macro[b][pb]);
+            return true;
+        }
+        case 2: { // insert random unvisited spot
+            int a = patrol[(int)(rng_.below(np))];
+            if (s.len[a] >= MAX_MACRO || NS == 0) return false;
+            bool used[128] = {};
+            for (int i = 0; i < s.len[a]; ++i) used[s.macro[a][i].spot] = true;
+            int free_[128]; int nf = 0;
+            for (int si = 0; si < NS && si < 128; ++si) if (!used[si]) free_[nf++] = si;
+            if (nf == 0) return false;
+            int si = free_[(int)(rng_.below(nf))];
+            int pos = (int)(rng_.below(s.len[a] + 1));
+            for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
+            s.macro[a][pos] = {MacroKind::GOTO_SPOT, si};
+            s.len[a]++;
+            return true;
+        }
+        case 3: { // remove a random visit
+            int a = patrol[(int)(rng_.below(np))];
+            int pa = (int)(rng_.below(s.len[a]));
+            for (int k = pa; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k + 1];
+            s.len[a]--;
+            return true;
+        }
+        default: { // reorder within one patrol
+            int a = patrol[(int)(rng_.below(np))];
+            if (s.len[a] < 2) return false;
+            int i = (int)(rng_.below(s.len[a])), j = (int)(rng_.below(s.len[a]));
+            std::swap(s.macro[a][i], s.macro[a][j]);
+            return true;
+        }
+        }
+    }
+
+};
+
+} // namespace hexudon

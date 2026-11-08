@@ -1,0 +1,280 @@
+// bench5.cpp — 5-day chained simulation: measures multi-day impact of params.
+// Usage: bench5 <old|new> <iters> <restarts> <fuel_penalty> < input
+#include "solver/config.hpp"
+#include "solver/hex_graph.hpp"
+#include "solver/solvers.hpp"
+#include "solver/simulator_bridge.hpp"
+#include <iostream>
+#include <algorithm>
+#include <optional>
+
+using namespace hexudon;
+
+int main(int argc, char** argv) {
+    std::string MODE = argc > 1 ? argv[1] : "new";
+    long long ITERS  = argc > 2 ? atoll(argv[2]) : 60000;
+    int RESTARTS     = argc > 3 ? atoi(argv[3]) : 4;
+    int FP           = argc > 4 ? atoi(argv[4]) : 10;
+
+    int H, W; std::cin >> H >> W;
+    GameMap map; map.H=H; map.W=W; map.N=H*W;
+    map.terrain.assign(map.N, Terrain::PLAIN);
+    std::string tok;
+    for (int i = 0; i < map.N; ++i) {
+        std::cin >> tok;
+        if (tok=="MOUNTAIN"||tok=="M") map.terrain[i]=Terrain::MOUNTAIN;
+        else if (tok=="POND"||tok=="~") map.terrain[i]=Terrain::POND;
+        else if (tok=="ROAD"||tok=="R") map.terrain[i]=Terrain::ROAD;
+    }
+    int ns; std::cin >> ns;
+    for (int i = 0; i < ns; ++i) { Spot s; std::cin >> s.cell >> s.chain >> s.maxStock; map.spots.push_back(s); }
+    map.numChains=0; for (auto&s:map.spots) map.numChains=std::max(map.numChains,s.chain+1);
+    int A; std::cin >> A;
+    for (int a = 0; a < A; ++a) { int c; std::cin >> c; map.agentStartCells.push_back(c); }
+
+    Config cfg; cfg.F_max=(getenv("BENCH_FMAX")?atoi(getenv("BENCH_FMAX")):203);
+    RuleVariant rules; rules.layout = HexLayout::EVEN_R;
+    HexGrid grid(map, rules.layout);
+    static ApspTables ap;
+    {
+        std::vector<int> dests;
+        for (auto&s:map.spots) dests.push_back(s.cell);
+        for (int c:map.agentStartCells) dests.push_back(c);
+        std::sort(dests.begin(),dests.end());
+        dests.erase(std::unique(dests.begin(),dests.end()),dests.end());
+        DayInfo clr; clr.steps=0; clr.roadState.assign(map.N,RoadState::CLEAR);
+        ap.computeDestinations(grid, clr, dests);
+    }
+
+    std::vector<AgentState> states(A);
+    for (int a = 0; a < A; ++a) states[a] = {map.agentStartCells[a], cfg.F_max, AgentType::PATROL};
+    std::array<AgentType,MAX_AGENTS> types{};
+
+    // pre-read ALL days FIRST so role assignment + horizon know real lengths
+    struct DayEntry { int steps; std::vector<RoadState> road; };
+    std::vector<DayEntry> allDays;
+    {
+        std::string t2;
+        while (std::cin >> t2) {
+            if (t2 != "DAY") continue;
+            int st; std::cin >> st;
+            DayEntry de; de.steps = st; de.road.assign(map.N, RoadState::CLEAR);
+            std::cin >> t2;
+            if (t2 != "NONE") {
+                while (std::cin >> t2 && t2 != "END") {
+                    int idx = std::atoi(t2.c_str()); std::string stt; std::cin >> stt;
+                    RoadState rs = (stt=="JAMMED"||stt=="2")?RoadState::JAMMED
+                                 :(stt=="CROWDED"||stt=="1")?RoadState::CROWDED:RoadState::CLEAR;
+                    if (idx>=0 && idx<map.N) de.road[idx]=rs;
+                }
+            }
+            allDays.push_back(de);
+        }
+    }
+
+    {
+        TimeManager tm; tm.start(std::chrono::milliseconds(200));
+        RoleAssigner<CoreSimulator> ra(map,grid,rules,cfg,ap);
+        int KK = ra.assign(states, DayInfo{}, types, SolverTuning(), EnergyWeights(), tm);
+        if (getenv("FULLMATCH_ASSIGN")) {
+            std::vector<DayInfo> dw;
+            for (const DayEntry& de : allDays) { DayInfo d; d.steps = de.steps; d.roadState.assign(map.N, RoadState::CLEAR); dw.push_back(d); }
+            RoleAssigner<CoreSimulator> raFm(map,grid,rules,cfg,ap);
+            raFm.setFuelPenalty(FP);   // without this the eval ignores fuel bleed
+            TimeManager tm2; tm2.start(std::chrono::milliseconds(5000));
+            KK = raFm.assignFullMatch(states, dw, types, SolverTuning(), EnergyWeights(), tm2);
+            fprintf(stderr, "FULLMATCH K=%d\n", KK);
+        }
+        if (getenv("FORCE_K")) { KK = atoi(getenv("FORCE_K"));
+            RoleAssigner<CoreSimulator>::fillTypes(types, A, KK); }
+        else if (getenv("AUTO_K")) {
+            // verified K formula (day1+day2 sweeps): chain-coverage floor
+            // (~4.5 fresh chains/patrol/day) x fuel ceiling (share of total
+            // demand vs tank with 1.6x nightly-refueler headroom).
+            long long totSteps = 0;
+            for (const DayEntry& de : allDays) totSteps += de.steps;
+            int Kcov = A - (A + 4) / 5;
+            int Kfuel = (int)((totSteps * 3 / 2)
+                        / std::max((long long)1, (long long)cfg.F_max * 8 / 10));
+            Kfuel = std::min(Kfuel, A);
+            int K = std::min(Kcov >= 1 ? Kcov : A, std::max(1, Kfuel));
+            if (A >= 2) K = std::min(K, A - 1);
+            if (K < 1) K = std::max(1, A - 1);
+            RoleAssigner<CoreSimulator>::fillTypes(types, A, K);
+            KK = K;
+            fprintf(stderr, "AUTO_K: chains=%d totSteps=%lld F_max=%d -> K=%d\n",
+                    map.numChains, totSteps, cfg.F_max, K);
+        }
+        fprintf(stderr, "bench5 roles: %d patrol (steps in DayInfo{} = 0)\n", KK);
+        for (int a=0;a<A;++a) states[a].type=types[a];
+    }
+    EnergyWeights w;
+    if (getenv("W_CHAIN")) w.wChain = atoll(getenv("W_CHAIN"));
+    if (getenv("W_DAILY")) w.wDailyChain = atoll(getenv("W_DAILY"));
+    if (getenv("W_UDON")) w.wUdon = atoll(getenv("W_UDON"));
+    // end-game daily-chain targeting: on the last ENDGAME_DAYS days, boost
+    // wDailyChain and/or shrink wUdon so SA/polisher favor daily chain
+    // diversity over raw portions (criterion 2 >> 3). Kept env-gated for A/B.
+    EnergyWeights wBase = w; // non-endgame profile
+    int EG_DAYS = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 0;
+    long long EG_WDAILY = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 0;
+    int EG_UDON_DIV = getenv("ENDGAME_UDON_DIV") ? atoi(getenv("ENDGAME_UDON_DIV")) : 1;
+    double EG_BIAS = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.0;
+    int LA = argc > 5 ? atoi(argv[5]) : 0; // lookahead discount percent (0=off)
+    int HORIZON = getenv("HORIZON") ? atoi(getenv("HORIZON")) : 0; // future days in horizonScore
+    long long totPortions=0, totDailyTypes=0; long long totChMask=0;
+    std::bitset<1024> matchMask; // chains collected so far this MATCH
+    CoreSimulator cs;
+
+    int dayNo=0;
+    for (const DayEntry& de : allDays) {
+        ++dayNo;
+        int steps = de.steps;
+        // per-day weight profile: end-game shift on the tail days
+        int daysLeft = (int)allDays.size() - dayNo; // days after today
+        bool endgame = EG_DAYS > 0 && daysLeft < EG_DAYS;
+        if (endgame) {
+            w = wBase;
+            if (EG_WDAILY > 0) w.wDailyChain = EG_WDAILY;
+            if (EG_UDON_DIV > 1) w.wUdon /= EG_UDON_DIV;
+        } else {
+            w = wBase;
+        }
+        double biasToday = endgame ? EG_BIAS : 1.0;
+         DayInfo day; day.steps=steps; day.roadState=de.road;
+          RoleAssigner<CoreSimulator> ra(map,grid,rules,cfg,ap);
+          ra.setFuelPenalty(FP);
+          ra.setDayPhaseBias(biasToday);
+          if (getenv("MATCH_MASK")) ra.setMatchCollected(matchMask);
+        Schedule sched = ra.greedyRollout(states, day, types);
+        DayEvaluation ev = ra.evalSchedule(day, states, sched, types, w);
+        std::optional<Schedule> beamSched;
+        {
+            TimeManager tmB; tmB.start(std::chrono::milliseconds(300));
+            BeamSearch<CoreSimulator> bs(map,grid,rules,cfg,ap);
+            bs.weights_=w; bs.setFuelPenalty(FP);
+            if (getenv("MATCH_MASK")) bs.setMatchCollected(matchMask);
+            DayEvaluation bev;
+            Schedule bsc = bs.run(states, day, types, sched, 64, 6, tmB, bev);
+            if (bev.valid && (!ev.valid || bev.energy > ev.energy)) { ev=bev; sched=bsc; beamSched = bsc; }
+        }
+        if (ev.valid) {
+            Annealer<CoreSimulator> an(map,grid,rules,cfg,ap);
+            an.weights_=w; an.setFuelPenalty(FP); an.setSeed(777+dayNo);
+            if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
+            if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
+            else sched = an.runPortfolioCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS, RESTARTS);
+        }
+        // multi-day horizon: compare beam-best vs SA-best over the REMAINING
+        // days (today simulated exactly + future greedy rollouts). Picks the
+        // plan whose end-states keep the WHOLE match productive, not just today.
+        if (HORIZON > 0 && beamSched.has_value()
+            && (size_t)dayNo <= allDays.size()) {
+            std::vector<DayInfo> fut;
+            for (int d2 = dayNo; d2 < (int)allDays.size() && d2 < dayNo + HORIZON; ++d2) {
+                DayInfo fd; fd.steps = allDays[d2].steps; fd.roadState = allDays[d2].road;
+                fut.push_back(fd);
+            }
+            long long hsBeam = ra.horizonScore(day, states, *beamSched, types, fut, w, ra);
+            long long hsSA   = ra.horizonScore(day, states, sched, types, fut, w, ra);
+            if (hsBeam > hsSA) {
+                fprintf(stderr, "HORIZON day %d: beam beats SA (%lld vs %lld)\n", dayNo, hsBeam, hsSA);
+                sched = *beamSched;
+            }
+        }
+        // legacy exploit 3 (1-day discounted lookahead), kept for comparison
+        if (LA > 0 && beamSched.has_value()) {
+            DayInfo tomorrow; tomorrow.steps = steps; tomorrow.roadState = day.roadState;
+            long long laBeam = ra.lookaheadEnergy(day, states, *beamSched, types, tomorrow, w);
+            long long laSA   = ra.lookaheadEnergy(day, states, sched, types, tomorrow, w);
+            // discounted comparison: prefer SA best only if it doesn't lose
+            // more than LA% of its lookahead advantage vs beam's
+            if (laBeam > laSA && (laBeam - laSA) > (ev.energy) * LA / 100) {
+                sched = *beamSched;
+            }
+        }
+        // imports/04 plan polish: macro-level moves re-scored with the REAL
+        // simulator; accept-only-if-strictly-better. Gate: POLISH_MS env.
+        if (getenv("POLISH_MS")) {
+            PlanPolisher pp; pp.bind(&ap,&grid,&map,&cfg);
+            TimeManager tmP; tmP.start(std::chrono::milliseconds(atoi(getenv("POLISH_MS"))));
+            sched = pp.polish(sched, ra, day, states, types, w, tmP);
+        }
+        // Kyogi port (joint_neighborhood idea): consider DEFERRING the tail
+        // GOTO_SPOT macros of today — the same chain is usually collectible
+        // tomorrow, and skipping the tail frees fuel/steps that often nets a
+        // better multi-day total. Candidate = today's schedule minus each
+        // patrol's final GOTO_SPOT; judged by horizonScore over remaining days
+        // (dropped chains are re-earnable, position preservation matters).
+        if (getenv("HORDROP") && beamSched.has_value() && (size_t)dayNo <= allDays.size()) {
+            std::vector<DayInfo> fut;
+            for (int d2 = dayNo; d2 < (int)allDays.size() && d2 < dayNo + 2; ++d2) {
+                DayInfo fd; fd.steps = allDays[d2].steps; fd.roadState = allDays[d2].road;
+                fut.push_back(fd);
+            }
+            Schedule drop = sched;
+            int dropped = 0;
+            for (int a = 0; a < A; ++a) {
+                if (types[a] != AgentType::PATROL) continue;
+                // find LAST goto macro; schedule order = travel order
+                for (int i = drop.len[a] - 1; i >= 0; --i)
+                    if (drop.macro[a][i].kind == MacroKind::GOTO_SPOT) {
+                        for (int k = i; k + 1 < drop.len[a]; ++k) drop.macro[a][k] = drop.macro[a][k+1];
+                        drop.len[a]--; ++dropped; break;
+                    }
+            }
+            if (dropped > 0) {
+                // energy of the DROPPED day may fall, but horizon (today +
+                // future rollouts) may rise thanks to fuel/position savings
+                long long hsDrop = ra.horizonScore(day, states, drop, types, fut, w, ra);
+                long long hsKeep = ra.horizonScore(day, states, sched, types, fut, w, ra);
+                DayEvaluation evD = ra.evalSchedule(day, states, drop, types, w);
+                if (hsDrop > hsKeep && evD.valid) {
+                    fprintf(stderr, "HORDROP day %d: dropping %d tail macros (hs %lld > %lld)\n",
+                            dayNo, dropped, hsDrop, hsKeep);
+                    sched = drop;
+                }
+            }
+        }
+        fprintf(stderr, "day %d states:", dayNo);
+        for (int a=0;a<A;++a) fprintf(stderr," (%d,f%d)", states[a].cell, states[a].fuel);
+        fprintf(stderr, "\n");        PlanCompiler comp;
+        comp.ap=&ap; comp.grid=&grid; comp.map=&map; comp.cfg=&cfg;
+        DayPlan plan;
+        if (comp.compile(day, states, sched, types, plan)) {
+            // EOD positioning (mirrors production finalizeSchedule): park
+            // patrols advantageously for tomorrow — adjacent to good spots.
+            {
+                DayPlan patched = plan;
+                EndOfDayOptimizer eod;
+                eod.ap=&ap; eod.grid=&grid; eod.map=&map; eod.cfg=&cfg;
+                std::vector<int> stock(map.spots.size());
+                for (size_t si = 0; si < map.spots.size(); ++si)
+                    stock[si] = map.spots[si].maxStock;
+                if (!getenv("NO_EOD"))                 eod.apply(day, states, stock, dayNo >= (int)allDays.size(), patched);
+                if (cs.simulate(map, grid, rules, cfg, day, states, patched).ok) plan = patched;
+            }
+            if (getenv("SUPPLIER_TAIL")) {
+                // Kyogi SupplierTail port: refueler's trailing idle -> walk to
+                // patrol end-cells and top them up for tomorrow. Exact-gated.
+                SupplierTailOptimizer sto;
+                sto.ap=&ap; sto.grid=&grid; sto.map=&map; sto.cfg=&cfg;
+                if (sto.apply(day, states, types, rules, plan, cs))
+                    fprintf(stderr, "  SUPPLIER_TAIL: refuel top-up accepted day %d\n", dayNo);
+            }
+            SimResult r = cs.simulate(map, grid, rules, cfg, day, states, plan);
+            if (r.ok) {
+                totPortions += r.portions;
+                totDailyTypes += r.dayChains.count();
+                fprintf(stderr, "  -> day %d result: portions=%d daily=%zu\n",
+                        dayNo, r.portions, r.dayChains.count());
+                for (int c=0;c<64;++c) if (r.dayChains.test(c)) totChMask |= 1LL<<c;
+                for (int c=0;c<1024;++c) if (r.dayChains.test(c)) matchMask.set(c);
+                for (int a=0;a<A;++a) states[a]=r.endStates[a];
+            }
+        }
+    }
+    printf("%s FP=%d portions=%lld dailyTypes=%lld uniqueTypes=%lld\n",
+           MODE.c_str(), FP, totPortions, totDailyTypes, __builtin_popcountll(totChMask));
+    return 0;
+}

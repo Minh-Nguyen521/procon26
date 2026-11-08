@@ -1,0 +1,14 @@
+# secrets
+.env
+
+# build artifacts
+build/
+build-cmake/
+.ruff_cache/
+
+# macOS
+.DS_Store
+
+# problem data (large binaries)
+*.pdf
+test_games/

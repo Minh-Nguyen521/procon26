@@ -465,17 +465,30 @@ struct EndOfDayOptimizer {
     // the non-Road end-cell shift.
     // forecastRoadIdle: per-cell expected road idle steps tomorrow (opponent
     // replay forecaster); non-null entries bias positioning away from roads
-    // predicted to turn CROWDED/JAMMED (2-day traffic feedback loop).
-    void apply(const DayInfo& day, std::span<const AgentState> start,
-               const std::vector<int>& spotRemainingStock, bool isDayLast,
-               DayPlan& plan, const int* forecastRoadIdle = nullptr,
-               int jamThreshold = 4) const {
+        // predicted to turn CROWDED/JAMMED (2-day traffic feedback loop).
+        void apply(const DayInfo& day, std::span<const AgentState> start,
+                   const std::vector<int>& spotRemainingStock, bool isDayLast,
+                   DayPlan& plan, const int* forecastRoadIdle = nullptr,
+                   int jamThreshold = 4) const {
         int A = (int)start.size();
         auto tomorrowJamRisk = [&](int cell) -> int {
             if (!forecastRoadIdle) return 0;
             return forecastRoadIdle[cell] >= jamThreshold ? 2
                  : forecastRoadIdle[cell] >= jamThreshold / 2 ? 1 : 0;
         };
+        // Precompute each REFUELER's projected end cell (from the incumbent
+        // plan) — a low-tank patrol should park where a tanker can actually
+        // reach it tonight (SupplierTail) instead of parking at the best dawn
+        // spot across the map and starving next morning (live day-5 incident
+        // recurred twice: agent ends at fuel=8 far from the lone refueler).
+        std::vector<int> refuelerEndCell(A, -1);
+        for (int r = 0; r < A; ++r) {
+            if (start[r].type != AgentType::REFUEL) continue;
+            int c = start[r].cell;
+            for (const Action& act : plan.perAgent[r])
+                if (act.kind == Action::MOVE) c = act.target;
+            refuelerEndCell[r] = c;
+        }
         // Track each agent's post-plan end cell, time AND fuel by replaying its
         // own actions (patrol only; refuelers have no fuel constraint).
         for (int a = 0; a < A; ++a) {
@@ -503,6 +516,22 @@ struct EndOfDayOptimizer {
             // spots themselves; we then shift off Road if we'd land on one.
             const int INFd = 0x7fff;
             int bestSpot = -1; int bestScore = -1;
+            // low-tank patrols: strongly prefer reachable-by-tanker parking.
+            // SupplierTail can reach ~any cell within the refueler's trailing
+            // idle; approximate that radius by the LOWEST idle among refuelers
+            // (conservative), else skip the safety shaping.
+            bool starved = isPatrol && fuel < cfg->F_max / 4;
+            int tankerReach = -1;
+            if (starved)
+                for (int r = 0; r < A; ++r)
+                    if (refuelerEndCell[r] >= 0) {
+                        int rt = 0;
+                        for (const Action& act : plan.perAgent[r]) {
+                            if (act.kind == Action::MOVE) rt += 2;
+                            else rt += act.k;
+                        }
+                        tankerReach = std::max(tankerReach, day.steps - rt);
+                    }
             for (int si = 0; si < (int)map->spots.size(); ++si) {
                 int scell = map->spots[si].cell;
                 int d = ap->steps(cell, scell);
@@ -510,6 +539,16 @@ struct EndOfDayOptimizer {
                 int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
                 int score = stock * 100 - d
                           - 40 * tomorrowJamRisk(map->spots[si].cell) * std::max(1, 4 - d);
+                if (starved && tankerReach >= 0) {
+                    // penalty grows with distance BEYOND the tanker's reach:
+                    // parking there risks another dawn-starved dead day.
+                    for (int r = 0; r < A; ++r) {
+                        if (refuelerEndCell[r] < 0) continue;
+                        int dr = ap->steps(refuelerEndCell[r], scell);
+                        if (dr < 0) dr = 999;
+                        if (dr > tankerReach) score -= (dr - tankerReach) * 30;
+                    }
+                }
                 // dawn-harvest dedupe NOTE: soft chain-dedupe penalty (tested
                 // 10/45/95) never beat baseline offline (all-neutral or worse
                 // due to pick cascades). Real dup happened live (day-4/5 of the
@@ -1187,8 +1226,8 @@ public:
         std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
         std::array<int, MAX_AGENTS> cell{}, fuel{}, t{}, credit{};
         std::array<bool, MAX_AGENTS> done{};
-        std::array<BitBoard, MAX_AGENTS> seen{};
-        std::array<int, MAX_CELLS> contested{0}; // congestion penalty per cell
+         std::array<BitBoard, MAX_AGENTS> seen{};
+         std::array<int, MAX_CELLS> contested{0}; // congestion penalty per cell
         for (int a = 0; a < A; ++a) {
             cell[a] = start[a].cell;
             fuel[a] = start[a].fuel;
@@ -1245,7 +1284,14 @@ public:
                         // known chain, fresh today (criterion 2). late in the
                         // match criterion-1 gains are exhausted — daily-chain
                         // re-collection becomes the dominant lex value, so
-                        // scale this tier by dayPhaseBias_ (1.0 default)
+                        // scale this tier by dayPhaseBias_ (1.0 default).
+                        // A/B NOTE: asahikawa's coop_daily_brand port (zero
+                        // tier-2 for chains another patrol already plans to
+                        // touch today: tried gains 1/300/800) won +1 daily on
+                        // the rich practice map but LOST 3-6 daily on SF2/
+                        // FINAL (pick-order cascades outweigh diversification
+                        // when fuel binds). Reverted; revisit as a beam-level
+                        // tie-break, not a greedy gate.
                         gain = (long long)(2000 * this->dayPhaseBias_);
                     // pass-through mining: routes that graze free spots on the
                     // way get extra credit (server harvests on move-through)
@@ -1316,8 +1362,17 @@ public:
                 }
                 int dst = spots[best].cell;
                 int d = this->ap_->steps(cell[a], dst);
-                // refuel intercept when remaining fuel would drop below margin
-                if (fuel[a] - this->ap_->fuel(cell[a], dst) < tune_.fuelReserveMargin
+                // refuel intercept when remaining fuel would drop below margin.
+                // Scaled margin ONLY for large tanks: absolute 4 is tuned for
+                // F40-100 maps (raising it there cost -26 suite daily — tankers
+                // drown in early-MEET duties). On F>=200 matches (practice
+                // F468), a margin of 4 fires only when already deep-starved
+                // (live day-5 death: patrol drained 15->8 across three legs,
+                // never dipping under 4). 8% of tank keeps requests timely.
+                int effMargin = this->tune_.fuelReserveMargin;
+                if (this->cfg_->F_max >= 200)
+                    effMargin = std::max(effMargin, this->cfg_->F_max / 12);
+                if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin
                     && hasRefueler(types, A)) {
                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best};
                     fuel[a] = this->cfg_->F_max;

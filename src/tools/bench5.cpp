@@ -33,6 +33,13 @@ int main(int argc, char** argv) {
     for (int a = 0; a < A; ++a) { int c; std::cin >> c; map.agentStartCells.push_back(c); }
 
     Config cfg; cfg.F_max=(getenv("BENCH_FMAX")?atoi(getenv("BENCH_FMAX")):203);
+    // optional trailing token: "<Fmax>". Past A/B runs silently assumed F=203,
+    // which badly mis-set AUTO_K on the F40/80/100 quadrants; converters now
+    // emit it. Read failure (old-format input) keeps the default.
+    if (!getenv("BENCH_FMAX")) {
+        long long fpeek;
+        if (std::cin >> fpeek && fpeek >= 1 && fpeek <= 10000) cfg.F_max = (int)fpeek;
+    }
     RuleVariant rules; rules.layout = HexLayout::EVEN_R;
     HexGrid grid(map, rules.layout);
     static ApspTables ap;
@@ -94,6 +101,7 @@ int main(int argc, char** argv) {
             long long totSteps = 0;
             for (const DayEntry& de : allDays) totSteps += de.steps;
             int Kcov = A - (A + 4) / 5;
+            if (A >= 6) Kcov = std::min(Kcov, 4); // measured: A7 optimum is 4
             int Kfuel = (int)((totSteps * 3 / 2)
                         / std::max((long long)1, (long long)cfg.F_max * 8 / 10));
             Kfuel = std::min(Kfuel, A);

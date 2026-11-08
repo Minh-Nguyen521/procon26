@@ -222,11 +222,12 @@ int main() {
         // K-floor (chain coverage): each patrol reliably sustains ~4.5 fresh
         // chains/day across tested formats (day1/day2 本選 sweeps); fewer
         // patrols than ceil(chains/4.5) forfeit full-type coverage or rely
-        // on cross-day retry. Measured optima: A4/12ch -> 3, A5/18ch -> 4,
-        // A7/25ch -> 5.
-        // Empirical K table (day1+day2 full sweeps, lex-best): A4->3, A5->4,
-        // A7->5 — matches K = A - ceil(A/5) (1-2 refuelers by team size).
+        // on cross-day retry.
+        // Empirical K table (Fmax-correct day-2 sweeps, lex-best): A4->3,
+        // A5->4, A7->4 (K=5 loses 6 daily on FINAL — 3 refuelers beat 2 when
+        // fleets grow: more redundant rendezvous coverage).
         int Kcov = Apre - (Apre + 4) / 5;
+        if (Apre >= 6) Kcov = std::min(Kcov, 4); // measured: A7 optimum is 4
         int Kfuel = (int)(((long long)totalSteps * 3 / 2)
                           / std::max((long long)1, (long long)bi.cfg.F_max * 8 / 10));
         Kfuel = std::min(Kfuel, Apre);

@@ -741,6 +741,110 @@ struct SupplierTailOptimizer {
     }
 };
 
+// ================= PatrolTailHarvest =================
+// Second-pass sweep: patrols that finish their macro route EARLY stand idle
+// for the remainder of the day (final WAIT). Server rules harvest on
+// move-through, so walking past nearby spots with leftover steps collects
+// free portions with zero plan risk. Mirrors SupplierTail's structure: strip
+// the final WAIT, greedy-append the best 1-2 extra spot visits that fit in
+// the idle window, accept iff the real simulator says portions strictly
+// improve (chains unchanged — patrol already covered its chains).
+struct PatrolTailHarvest {
+    const ApspTables* ap = nullptr;
+    const HexGrid* grid = nullptr;
+    const GameMap* map = nullptr;
+    const Config* cfg = nullptr;
+    template <class Simulator>
+    bool apply(const DayInfo& day, std::span<const AgentState> start,
+               const std::array<AgentType, MAX_AGENTS>& types,
+               const RuleVariant& rules, DayPlan& plan, Simulator& sim) const {
+        int A = (int)start.size();
+        std::vector<AgentState> st(start.begin(), start.end());
+        auto baseR = sim.simulate(*map, *grid, rules, *cfg, day, st, plan);
+        if (!baseR.ok) return false;
+        long long bestP = baseR.portions;
+        DayPlan best = plan;
+        bool improved = false;
+        std::vector<int> harvestedSpots;
+        for (const auto& h : baseR.harvest) harvestedSpots.push_back(h.spot);
+        for (int a = 0; a < A; ++a) {
+            if (start[a].type != AgentType::PATROL) continue;
+            // Derive the patrol's trailing IDLE window from the simulated
+            // timeline, not from a trailing WAIT action: the plan compiler
+            // leaves patrols with a bare MOVE tail (only refuelers get a
+            // padded WAIT), so the old WAIT-check never fired.
+            int tEnd = 0, pos = baseR.endStates[a].cell;
+            for (const auto& seg : baseR.timelines[a])
+                tEnd = std::max(tEnd, seg.t1);
+            int idleT = day.steps - tEnd;
+            if (idleT < 4) continue; // need >=4 idle steps to detour
+            int t = tEnd;
+            // candidate extra visits: nearest unharvested-by-this-agent spots
+            // reachable within the idle window (approx: steps dist, cost 2/cell plain)
+            std::vector<std::pair<int,int>> cand; // (spot idx, steps)
+            for (int si = 0; si < (int)map->spots.size(); ++si) {
+                int dst = map->spots[si].cell;
+                if (dst == pos) continue;
+                bool got = false;
+                for (int hh : harvestedSpots)
+                    if (hh == si && false) { }
+                // per-agent dedup via baseR.harvest entries for THIS agent
+                bool mineAlready = false;
+                for (const auto& h : baseR.harvest)
+                    if (h.agent == a && h.spot == si) { mineAlready = true; break; }
+                if (mineAlready) continue;
+                int d = ap->steps(pos, dst);
+                if (d < 0 || d * 2 > idleT) continue; // rough worst-case cost
+                cand.push_back({si, d});
+            }
+            std::sort(cand.begin(), cand.end(),
+                      [](auto& x, auto& y){ return x.second < y.second; });
+            if (cand.empty()) continue;
+            // try 1 then 2 chained extra visits
+            for (int nv = 1; nv <= 2 && nv <= (int)cand.size(); ++nv) {
+                DayPlan dp = plan;
+                auto& acts = dp.perAgent[a];
+                // trim trailing WAITs only (patrols normally end with a bare
+                // MOVE and the simulator idles them to day end — nothing to
+                // strip in that case; detour appends right after the MOVE).
+                while (!acts.empty() && acts.back().kind == Action::WAIT)
+                    acts.pop_back();
+                int p2 = pos, t2 = t; bool feas = true;
+                for (int k = 0; k < nv && feas; ++k) {
+                    int dst = map->spots[cand[k].first].cell;
+                    while (p2 != dst) {
+                        int h = ap->hop(p2, dst);
+                        if (h < 0) { feas = false; break; }
+                        auto [cs, cf] = grid->cost(p2, day.roadState[p2]);
+                        (void)cf;
+                        if (t2 + cs > day.steps) { feas = false; break; }
+                        acts.push_back({Action::MOVE, h, 0});
+                        t2 += cs; p2 = h;
+                    }
+                }
+                if (!feas) continue;
+                if (t2 < day.steps) acts.push_back({Action::WAIT, 0, day.steps - t2});
+                // NOTE: moving changes NOTHING for fuel validity if the
+                // patrol had spare fuel; moving also never breaks chain
+                // coverage (we only ADD visits). Re-simulate to be safe.
+                auto tryR = sim.simulate(*map, *grid, rules, *cfg, day, st, dp);
+                if (!tryR.ok) continue;
+                if (tryR.portions > bestP
+                    && tryR.dayChains.count() >= baseR.dayChains.count()) {
+                    bestP = tryR.portions; best = dp; improved = true;
+                    plan = dp; baseR = tryR; // adopt greedily per patrol
+                    harvestedSpots.clear();
+                    for (const auto& h : tryR.harvest) harvestedSpots.push_back(h.spot);
+                    break;
+                }
+            }
+        }
+        if (improved) { plan = best; }
+        (void)types;
+        return improved;
+    }
+};
+
 // ================= Evaluation =================
 struct DayEvaluation {
     long long energy = LLONG_MIN;

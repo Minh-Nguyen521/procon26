@@ -306,6 +306,18 @@ int main(int argc, char** argv) {
         if (comp.compile(day, states, sched, types, plan)) {
             // EOD positioning (mirrors production finalizeSchedule): park
             // patrols advantageously for tomorrow — adjacent to good spots.
+            if (getenv("PATROL_TAIL")) {
+                // PatrolTailHarvest: patrols idle at day's end sweep nearby
+                // unharvested spots — server harvests on move-through, so
+                // trailing idle converts to free portions at zero chain risk.
+                // Runs BEFORE EndOfDayOptimizer: the compiler pads the day
+                // with a trailing WAIT, and EOD strips it for re-parking —
+                // running after EOD sees a MOVE-tailed plan and never fires.
+                PatrolTailHarvest pth;
+                pth.ap=&ap; pth.grid=&grid; pth.map=&map; pth.cfg=&cfg;
+                if (pth.apply(day, states, types, rules, plan, cs))
+                    fprintf(stderr, "  PATROL_TAIL: extra harvest accepted day %d\n", dayNo);
+            }
             {
                 DayPlan patched = plan;
                 EndOfDayOptimizer eod;

@@ -135,7 +135,15 @@ int main(int argc, char** argv) {
             long long totSteps = 0;
             for (const DayEntry& de : allDays) totSteps += de.steps;
             int Kcov = A - (A + 4) / 5;
-            if (A >= 6) Kcov = std::min(Kcov, 4); // measured: A7 optimum is 4
+            // A7: K=5 wins when patrol demand is moderate (FINAL +5 daily,
+            // gen lf_02 +26 / lf_11 +48 portions) but LOSES when fuel is
+            // razor-tight (lf_01 F=47: 149->146 daily at K=5) — very tight
+            // boards want the extra refueler for rendezvous redundancy.
+            // Boundary: >2.5 tanks of demand per patrol -> stay at 4.
+            if (A >= 6) Kcov = std::min(Kcov, 5);
+            if (A >= 6 && (long long)totSteps * 3 / 2 / std::max(1, Kcov)
+                          > (long long)cfg.F_max * 5 / 2)
+                Kcov = std::min(Kcov, 4);
             int Kfuel = (int)((totSteps * 3 / 2)
                         / std::max((long long)1, (long long)cfg.F_max * 8 / 10));
             Kfuel = std::min(Kfuel, A);

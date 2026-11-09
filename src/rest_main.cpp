@@ -293,7 +293,14 @@ int main() {
         // A5->4, A7->4 (K=5 loses 6 daily on FINAL — 3 refuelers beat 2 when
         // fleets grow: more redundant rendezvous coverage).
         int Kcov = Apre - (Apre + 4) / 5;
-        if (Apre >= 6) Kcov = std::min(Kcov, 4); // measured: A7 optimum is 4
+        // A7: K=5 wins at moderate fuel (FINAL +5 daily, gen lf_02/lf_11 +26
+        // to +48 portions) but loses when razor-tight (lf_01 F=47: -3 daily
+        // at K=5 — extra refueler buys rendezvous redundancy). Boundary:
+        // demand/patrol > 2.5 tanks -> stay 4, else 5.
+        if (Apre >= 6) Kcov = std::min(Kcov, 5);
+        if (Apre >= 6 && (long long)totalSteps * 3 / 2 / std::max(1, Kcov)
+                          > (long long)bi.cfg.F_max * 5 / 2)
+            Kcov = std::min(Kcov, 4);
         int Kfuel = (int)(((long long)totalSteps * 3 / 2)
                           / std::max((long long)1, (long long)bi.cfg.F_max * 8 / 10));
         Kfuel = std::min(Kfuel, Apre);

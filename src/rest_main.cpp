@@ -297,6 +297,12 @@ int main() {
         int Kfuel = (int)(((long long)totalSteps * 3 / 2)
                           / std::max((long long)1, (long long)bi.cfg.F_max * 8 / 10));
         Kfuel = std::min(Kfuel, Apre);
+        // Fuel-rich boards: the Kfuel floor of 1 shrank K below the coverage
+        // optimum (h2h gen_000 F=771: K=1 chosen while asahikawa ran K=2 and
+        // roughly doubled servings). When one patrol's whole-match demand
+        // fits one tank, refuelers are dead weight — trust the coverage split.
+        long long perPatrolDemand = totalSteps * 3 / 2 / std::max(1, Kcov);
+        if (perPatrolDemand <= (long long)bi.cfg.F_max) Kfuel = Kcov;
         int Kpre = std::min(Kcov >= 1 ? Kcov : Apre, std::max(1, Kfuel));
         if (Apre >= 2) Kpre = std::min(Kpre, Apre - 1); // always keep >=1 refueler
         if (Kpre < 1) Kpre = std::max(1, Apre - 1);

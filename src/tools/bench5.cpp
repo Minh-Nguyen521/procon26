@@ -53,6 +53,40 @@ int main(int argc, char** argv) {
         ap.computeDestinations(grid, clr, dests);
     }
 
+    // ---- Pass-through via-table: mirror rest_main's wiring. Its absence
+    // silently disabled pass-through mining in every offline A/B while
+    // production used it — h2h on generated maps under-scored us on
+    // portions precisely where spot-grazing matters most.
+    std::vector<int8_t> viaTbl;
+    int viaNS = (int)map.spots.size();
+    if (viaNS <= 64) {
+        viaTbl.assign((size_t)viaNS * 64, 0);
+        auto spotAt = [&](int cell) {
+            for (int i = 0; i < viaNS; ++i)
+                if (map.spots[i].cell == cell) return i;
+            return -1;
+        };
+        for (int i = 0; i < viaNS; ++i) {
+            for (int j = 0; j < viaNS; ++j) {
+                if (i == j) continue;
+                int u = map.spots[i].cell, v = map.spots[j].cell;
+                if (ap.steps(u, v) < 0) continue;
+                int cnt = 0;
+                while (u != v) {
+                    int h = ap.hop(u, v);
+                    if (h < 0) break;
+                    u = h;
+                    if (u == v) break;
+                    int k = spotAt(u);
+                    if (k >= 0 && k != i && k != j) ++cnt;
+                }
+                viaTbl[(size_t)i * 64 + j] = (int8_t)std::min(cnt, 100);
+            }
+        }
+    } else {
+        viaNS = 0;
+    }
+
     std::vector<AgentState> states(A);
     for (int a = 0; a < A; ++a) states[a] = {map.agentStartCells[a], cfg.F_max, AgentType::PATROL};
     std::array<AgentType,MAX_AGENTS> types{};
@@ -105,6 +139,13 @@ int main(int argc, char** argv) {
             int Kfuel = (int)((totSteps * 3 / 2)
                         / std::max((long long)1, (long long)cfg.F_max * 8 / 10));
             Kfuel = std::min(Kfuel, A);
+            // Fuel-rich boards (whole-match demand well under one tank per
+            // patrol): refuelers are dead weight — the Kfuel floor of 1 was
+            // shrinking K below the COVERAGE optimum (h2h gen_000: F=771
+            // chose K=1 while asahikawa ran K=2 and doubled our servings).
+            // When one patrol's demand fits in one tank, trust Kcov.
+            long long perPatrolDemand = totSteps * 3 / 2 / std::max(1, Kcov);
+            if (perPatrolDemand <= (long long)cfg.F_max) Kfuel = Kcov;
             int K = std::min(Kcov >= 1 ? Kcov : A, std::max(1, Kfuel));
             if (A >= 2) K = std::min(K, A - 1);
             if (K < 1) K = std::max(1, A - 1);
@@ -153,6 +194,7 @@ int main(int argc, char** argv) {
           RoleAssigner<CoreSimulator> ra(map,grid,rules,cfg,ap);
           ra.setFuelPenalty(FP);
           ra.setDayPhaseBias(biasToday);
+          ra.setViaTable(viaTbl, viaNS);
           if (getenv("MATCH_MASK")) ra.setMatchCollected(matchMask);
         Schedule sched = ra.greedyRollout(states, day, types);
         DayEvaluation ev = ra.evalSchedule(day, states, sched, types, w);
@@ -164,7 +206,7 @@ int main(int argc, char** argv) {
             int beamMs = getenv("BEAM_MS") ? atoi(getenv("BEAM_MS")) : 300;
             TimeManager tmB; tmB.start(std::chrono::milliseconds(beamMs));
             BeamSearch<CoreSimulator> bs(map,grid,rules,cfg,ap);
-            bs.weights_=w; bs.setFuelPenalty(FP);
+            bs.weights_=w; bs.setFuelPenalty(FP); bs.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) bs.setMatchCollected(matchMask);
             DayEvaluation bev;
             Schedule bsc = bs.run(states, day, types, sched, 64, 6, tmB, bev);
@@ -172,7 +214,7 @@ int main(int argc, char** argv) {
         }
         if (ev.valid) {
             Annealer<CoreSimulator> an(map,grid,rules,cfg,ap);
-            an.weights_=w; an.setFuelPenalty(FP); an.setSeed(777+dayNo);
+            an.weights_=w; an.setFuelPenalty(FP); an.setSeed(777+dayNo); an.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
             if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
             else sched = an.runPortfolioCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS, RESTARTS);

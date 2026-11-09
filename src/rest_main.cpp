@@ -677,6 +677,18 @@ int main() {
         // clamp the improve pipeline to the day's remaining window
         // (API-derived deadline): never spend budget past the day edge.
         long long usable = scfg.dailyBudgetMs - scfg.safetyBufferMs;
+        // absolute steady-clock instant when the day window closes: pipelined
+        // TimeManagers get END-BY deadlines (not durations), so re-clamping
+        // happens live as the pipeline progresses — if the window ends, all
+        // remaining phases stop immediately instead of finishing pointless
+        // work on a day the server has already advanced past.
+        std::chrono::steady_clock::time_point windowEnd =
+            dayDeadline > 0
+                ? std::chrono::steady_clock::now()
+                      + std::chrono::milliseconds(
+                            (long long)std::max(0.0, (dayDeadline - time(nullptr)) * 1000.0)
+                            - scfg.safetyBufferMs)
+                : std::chrono::steady_clock::time_point::max();
         if (dayDeadline > 0) {
             double remainMs = (dayDeadline - time(nullptr)) * 1000.0
                               - scfg.safetyBufferMs;
@@ -824,8 +836,14 @@ int main() {
             }
         }
         {
+            // beam: nominal slice of the budget, but hard-stopped at the day
+            // window's end (endBy, not start(duration)) — see windowEnd above.
             TimeManager tmB;
-            tmB.start(std::chrono::milliseconds(usable * scfg.beamFractionPct / 100));
+            {
+                auto beamEnd = std::chrono::steady_clock::now()
+                    + std::chrono::milliseconds(usable * scfg.beamFractionPct / 100);
+                tmB.endBy(std::min(windowEnd, beamEnd));
+            }
             BeamSearch<CoreSimulator> bs(bi.map, grid, rules, bi.cfg, *apToday);
             bs.weights_ = w;
             bs.setFuelPenalty(scfg.fuelPenalty);
@@ -847,7 +865,11 @@ int main() {
                                - usable * scfg.beamFractionPct / 100;
             long long saMs = postBeam * 3 / 4;
             TimeManager tmS;
-            tmS.start(std::chrono::milliseconds(saMs));
+            {
+                auto saEnd = std::chrono::steady_clock::now()
+                    + std::chrono::milliseconds(saMs);
+                tmS.endBy(std::min(windowEnd, saEnd));
+            }
             if (bestEv.valid) {
                 Annealer<CoreSimulator> an(bi.map, grid, rules, bi.cfg, *apToday);
                 an.weights_ = w;
@@ -875,7 +897,11 @@ int main() {
                 // only on strict lexicographic improvement. Runs on whatever
                 // budget remains after SA.
                 TimeManager tmP;
-                tmP.start(std::chrono::milliseconds(postBeam - saMs));
+                {
+                    auto pEnd = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(postBeam - saMs);
+                    tmP.endBy(std::min(windowEnd, pEnd));
+                }
                 PlanPolisher pp;
                 pp.bind(apToday, &grid, &bi.map, &bi.cfg);
                 Schedule polished = pp.polish(sched, ra, day, states, types, w, tmP);
@@ -887,6 +913,12 @@ int main() {
                 }
             }
         }
+
+        // Day pipeline COMPLETE for this day: mark it done so the poll loop
+        // waits for the server's day counter to advance instead of re-solving
+        // the same day from scratch (live 58924333 wasted 3 full pipelines
+        // re-processing day 0 while the server was still on it).
+        submittedDay = dayDone;
 
         // wait for the server's day clock to advance before re-polling.
         // SHORT poll (not 0.8*daySeconds): the long blind sleep was measured

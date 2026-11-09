@@ -25,6 +25,13 @@ public:
         begin_ = std::chrono::steady_clock::now();
         deadline_ = begin_ + budget;
     }
+    // absolute-deadline variant: stop at a fixed instant regardless of when
+    // we began — lets a pipeline share ONE live end-of-window clock so that
+    // when the day rolls over, every in-flight phase stops immediately.
+    void endBy(std::chrono::steady_clock::time_point end) {
+        begin_ = std::chrono::steady_clock::now();
+        deadline_ = std::max(end, begin_);
+    }
     [[gnu::always_inline]] inline bool shouldStop() const {
         return std::chrono::steady_clock::now() >= deadline_;
     }

@@ -63,6 +63,14 @@ inline std::vector<long long> intArray(const std::string& s, const std::string& 
         if (e2 == c) break;
         out.push_back(v);
         c = e2;
+        // tolerate FLOAT literals ("45.0"): strtoll stops at '.', which used
+        // to abort the WHOLE array on element 2 (live boards ship daySeconds
+        // as floats -> schedule truncated to 1 day, match cap short by days,
+        // per-day deadlines all defaulted to sentinel). Skip the fraction.
+        if (c < end && *c == '.') {
+            ++c;
+            while (c < end && *c >= '0' && *c <= '9') ++c;
+        }
     }
     return out;
 }

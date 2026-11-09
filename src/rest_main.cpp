@@ -798,9 +798,15 @@ int main() {
             }
         }
 
-        // wait for the server's day clock to advance before re-polling
-        std::this_thread::sleep_for(std::chrono::milliseconds(
-            (long long)(bi.daySeconds0 > 0 ? bi.daySeconds0 * 1000 * 0.8 : 12000)));
+        // wait for the server's day clock to advance before re-polling.
+        // SHORT poll (not 0.8*daySeconds): the long blind sleep was measured
+        // from OUR finish time, not the day boundary, so each day drifted a
+        // few seconds later — after the 15s improve pipeline ran past the day
+        // edge (409 on day-6 resubmit), the next 24s sleep blew straight
+        // through day 7's 30s window and days 7-9 were never anchored
+        // (2dd1ab59: submits=8, rank #1 but 3 lost days). The loop already
+        // no-ops on `serverDay == submittedDay`, so a cheap 2s re-poll is safe.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
     }
     printf("[rest] match loop finished\n");
     return 0;

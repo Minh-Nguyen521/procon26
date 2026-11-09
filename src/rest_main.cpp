@@ -415,6 +415,7 @@ int main() {
             continue;
         }
         dayDone = (int)serverDay;
+        printf("[rest] processing day %d\n", dayDone);
         // per-day end-game profile: recompute weights for this day phase
         {
             int daysLeft = bi.numDays - (dayDone + 1);
@@ -426,18 +427,13 @@ int main() {
                        dayDone + 1, bi.numDays, w.wDailyChain, egBias);
             }
         }
-        // exploit #1: opponent road-idle forecaster (replay of finished days).
-        // Cheap (~1 request/day); harmless for single-player games (returns zeros).
-        static std::vector<int> forecast;
-        forecast.assign(bi.map.N, 0);
-        if (dayDone > 0) {
-            forecast = forecastOpponentRoadIdle(api, gameId, bi.map, bi.map.agentStartCells);
-            int risky = 0;
-            for (int v = 0; v < bi.map.N; ++v)
-                if (forecast[v] > 0) ++risky;
-            if (risky > 0)
-                printf("[rest] day %d forecast: %d opponent-parked road cells\n", dayDone, risky);
-        }
+         // exploit #1: opponent road-idle forecaster (replay of finished days).
+         // DEFERRED to after the anchor submit: on 48-team live servers the
+         // replay GET grows to 5-15s (593KB+), and fetching it before the
+         // anchor let entire days slip past the 30s window (lost-day chase in
+         // the 1addebd7 rematch). Zero forecast for the greedy anchor is fine.
+         static std::vector<int> forecast;
+         forecast.assign(bi.map.N, 0);
         // status
         // /day carries no step count; trust /state's steps_today, else daySteps[day].
         long long steps = -1;
@@ -724,6 +720,18 @@ int main() {
             if (ev.valid) bestEv = ev;
             finalizeSchedule(sched, plan);
             submitPlan(plan); // early anchor submission (greedy quality, instant)
+        }
+        {
+            // forecast arrives HERE (after anchor, before beam/SA improve):
+            // the beam/SA/EOD all consume it, and the anchor is already safe.
+            if (dayDone > 0) {
+                forecast = forecastOpponentRoadIdle(api, gameId, bi.map, bi.map.agentStartCells);
+                int risky = 0;
+                for (int v = 0; v < bi.map.N; ++v)
+                    if (forecast[v] > 0) ++risky;
+                if (risky > 0)
+                    printf("[rest] day %d forecast: %d opponent-parked road cells\n", dayDone, risky);
+            }
         }
         {
             TimeManager tmB;

@@ -107,6 +107,14 @@ mkdir -p /tmp/asa_runs /tmp/asa_runs
 # 1) adapter (background, killed on exit)
 python3 "$HERE/scripts/proxy_adapter.py" "$GAME_ID" "$PORT" &
 PROXY_PID=$!
+# wait until the adapter actually LISTENS (measured ~200ms, but cold python
+# starts can exceed 1s). Solvers launched before the socket existed crashed
+# instantly (visible as '[1] segmentation fault' on the script) because we
+# ran them with --setting-wait-s 0 — no retry budget.
+for _ in $(seq 1 50); do
+  nc -z 127.0.0.1 "$PORT" 2>/dev/null && break
+  sleep 0.1
+done
 # Kill BOTH on exit, and DIE with the solver: plain `kill $PROXY_PID` in the
 # trap fired when the OUTER script got a signal (Ctrl-C/SIGTERM/HUP) while
 # the solver was still computing — the proxy died mid-request, the solver's
@@ -114,9 +122,10 @@ PROXY_PID=$!
 # `set -m` puts the solver in its own process group; the negative PIDs kill
 # the whole tree, and we never orphan either side.
 set -m
-trap 'kill -- -$$ $PROXY_PID 2>/dev/null; kill -- -$ASA_PGID 2>/dev/null' EXIT INT TERM HUP
+trap 'kill $PROXY_PID 2>/dev/null; kill -- -$ASA_PGID 2>/dev/null' EXIT INT TERM HUP
 "$ASA" \
   --host 127.0.0.1 --port "$PORT" \
+  --setting-wait-s 5 \
   --token dummy \
   --lns-budget-ms "$LNS_MS" \
   --terminal-budget-ms "$TERM_MS" \

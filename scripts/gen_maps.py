@@ -35,60 +35,149 @@ def neighbors(r, c, H, W):
             yield rr, cc
 
 
-def gen_problem(rng, size=None, fuel_mode=None):
-    H = W = size or rng.choice([16, 16, 24, 24, 32])
+def gen_problem(rng, size=None, fuel_mode=None, edge_case=None):
+    # EDGE CASES (explicit stress axes; when None -> the classic random mix)
+    # - tiny: 10x10, A2-3 — small boards, cramped clusters
+    # - huge: 40x40, A7 — long hauls, sparse coverage
+    # - wallmaze: 45% walls — corridor routing, connectivity fragile
+    # - watery: 35% ponds — APSP detours forced
+    # - mountainous: 40% mountains — slow steps, 3-cost cells
+    # - clustered: spots drawn in k tight clusters — high pass-through odds
+    # - stocklow: all stocks=1 — strict 1-serve/spot/day
+    # - one_brand_each: 1 spot per chain, many chains — coverage-dominated
+    # - fewdays: 3 days, long steps — endgame positioning matters
+    # - longdays: 12 days short steps — repeat-harvest economics
+    ec = edge_case or (rng.choice(ECASES) if rng.random() < 0.55 else None)
+    # SPEC: boards are 8x8 .. 32x32. Clamp every axis here — an earlier
+    # 40x40 'huge' variant segfaulted the solver (buffers sized 1024 cells).
+    H = W = size or {
+        None: rng.choice([16, 16, 24, 24, 32]),
+        "tiny": 10,
+        "huge": 32,
+        "wallmaze": rng.choice([24, 32]),
+        "watery": rng.choice([16, 24]),
+        "mountainous": rng.choice([16, 24]),
+        "clustered": rng.choice([24, 32]),
+        "stocklow": rng.choice([16, 24]),
+        "one_brand_each": rng.choice([16, 24, 32]),
+        "fewdays": rng.choice([24, 32]),
+        "longdays": rng.choice([16, 24]),
+    }.get(ec)
+    H = max(8, min(32, H))
+    W = max(8, min(32, W))
     n_cells = H * W
+
+    tw = {
+        None: [45, 25, 20, 10],
+        "wallmaze": [45, 15, 15, 25],
+        "watery": [40, 20, 35, 5],
+        "mountainous": [30, 40, 25, 5],
+    }.get(ec, [45, 25, 20, 10])
     cells = [
-        [rng.choices([0, 1, 2, 3], weights=[45, 25, 20, 10])[0] for _ in range(W)]
-        for _ in range(H)
+        [rng.choices([0, 1, 2, 3], weights=tw)[0] for _ in range(W)] for _ in range(H)
     ]
 
-    # spot geometry scales with board; brands slightly fewer than spots/2
-    n_spots = max(8, (H * W) // 20 + rng.randint(-3, 3))
+    if ec in ("tiny", "huge"):
+        A = 3 if ec == "tiny" else 7
+        n_spots = 6 if ec == "tiny" else max(10, n_cells // 26)
+    elif ec == "one_brand_each":
+        A = rng.randint(4, 6)
+        n_spots = A * rng.randint(2, 4)  # chains == spots count
+    else:
+        A = min(7, max(3, n_spots_base := 0 or rng.randint(3, 7)))
+        n_spots = max(8, (H * W) // 20 + rng.randint(-3, 3))
+
+    if ec == "clustered":
+        # draw k clusters; each cluster = 3-5 spots near a center
+        n_spots = max(9, A * rng.randint(2, 3))
     n_brands = max(4, n_spots // 2)
+    if ec == "one_brand_each":
+        n_brands = n_spots  # 1 chain per spot
+
     free = [(r, c) for r in range(H) for c in range(W) if cells[r][c] != 3]
     rng.shuffle(free)
-    spot_pos = free[:n_spots]
+
+    spot_pos = []
+    if ec == "clustered":
+        centers = free[: n_spots // 3]
+        ci = 0
+        pool = list(free)
+        rng.shuffle(pool)
+        while len(spot_pos) < n_spots:
+            cr, cc = pool[ci % len(pool)]
+            ci += 1
+            near = [
+                (cr + dr, cc + dc)
+                for dr in (-1, 0, 1)
+                for dc in (-2, -1, 0, 1, 2)
+                if 0 <= cr + dr < H
+                and 0 <= cc + dc < W
+                and cells[cr + dr][cc + dc] != 3
+                and (cr + dr) * W + (cc + dc) not in {r * W + c for r, c in spot_pos}
+            ]
+            rng.shuffle(near)
+            for r, c in near[:3]:
+                if len(spot_pos) < n_spots:
+                    spot_pos.append((r, c))
+    else:
+        spot_pos = free[:n_spots]
+
     spots = []
     for i, (r, c) in enumerate(spot_pos):
+        stocks = 1 if ec == "stocklow" else rng.randint(1, 4)
         spots.append(
             {
-                "brand": i % n_brands,
+                "brand": i % n_brands if ec != "one_brand_each" else i,
                 "pos": r * W + c,
-                "stocks": rng.randint(1, 4),
+                "stocks": stocks,
             }
         )
     taken = {r * W + c for r, c in spot_pos}
 
-    # agents on walkable non-spot cells
-    A = min(7, max(3, n_spots // 4 + rng.randint(-1, 1)))
+    # agents on walkable non-spot cells (prefer separated starts)
     starts = []
-    for r, c in free:
+    if ec in ("tiny", "huge", "one_brand_each"):
+        A = A  # fixed above
+    step = max(1, len(free) // max(1, A * 3))
+    i0 = 0
+    while len(starts) < A and i0 < len(free):
+        r, c = free[i0]
+        i0 += step
         p = r * W + c
-        if p not in taken and p not in starts and len(starts) < A:
-            # spread: accept with prob to avoid clumping in shuffled head
+        if p not in taken and p not in starts:
             starts.append(p)
-    if len(starts) < A:
-        for r in range(H):
-            for c in range(W):
-                p = r * W + c
-                if cells[r][c] != 3 and p not in taken and p not in starts:
-                    starts.append(p)
-                    if len(starts) >= A:
-                        break
-            if len(starts) >= A:
-                break
+    for r in range(H):
+        for c in range(W):
+            p = r * W + c
+            if (
+                cells[r][c] != 3
+                and p not in taken
+                and p not in starts
+                and len(starts) < A
+            ):
+                starts.append(p)
 
-    days = rng.randint(5, 10)
-    # step counts grow with board size; keep some variance per day
-    base = max(32, (H + W) + rng.randint(-8, 16))
-    daySteps = [max(24, base + rng.randint(-12, 20)) for _ in range(days)]
+    if ec == "fewdays":
+        days = 3
+        base = max(60, (H + W) + rng.randint(10, 40))
+        daySteps = [max(48, base + rng.randint(-10, 30)) for _ in range(days)]
+    elif ec == "longdays":
+        days = 12
+        base = max(24, (H + W) // 2)
+        daySteps = [max(20, base + rng.randint(-6, 10)) for _ in range(days)]
+    else:
+        days = rng.randint(5, 10)
+        base = max(32, (H + W) + rng.randint(-8, 16))
+        daySteps = [max(24, base + rng.randint(-12, 20)) for _ in range(days)]
     total_steps = sum(daySteps)
 
-    # fuel modes: tight forces refuel planning; rich lets all-patrol shine
     demand_est = total_steps * 3 // 2  # ~1.5/step
     if fuel_mode is None:
         fuel_mode = rng.choice(["tight", "normal", "rich"])
+        if ec in ("tiny",):
+            fuel_mode = rng.choice(["normal", "rich"])
+        if ec == "huge":
+            fuel_mode = rng.choice(["tight", "normal"])
     if fuel_mode == "tight":
         fuelLimits = max(20, demand_est // (2 * A))
     elif fuel_mode == "rich":
@@ -101,14 +190,30 @@ def gen_problem(rng, size=None, fuel_mode=None):
         "agentStarts": starts,
         "fuelLimits": fuelLimits,
         "daySteps": daySteps,
-        "daySeconds": [30] * days,
+        # per-day wall window 30-45s (server live games observed in this band)
+        "daySeconds": [rng.randint(30, 45) for _ in range(days)],
         "busyThreshold": rng.randint(1, 4),
         "jammedThreshold": rng.randint(busyX := 2, busyX + 6),
         "width": W,
         "height": H,
         "cells": cells,
         "_fuelMode": fuel_mode,
+        "_edge": ec or "",
     }
+
+
+ECASES = [
+    "tiny",
+    "huge",
+    "wallmaze",
+    "watery",
+    "mountainous",
+    "clustered",
+    "stocklow",
+    "one_brand_each",
+    "fewdays",
+    "longdays",
+]
 
 
 def to_official(prob):
@@ -175,10 +280,12 @@ def main():
         if not connectivity_ok(prob):
             continue
         mode = prob.pop("_fuelMode")
+        ec = prob.pop("_edge", "")
+        ecTag = f"_ec-{ec}" if ec else ""
         doc = {"problem": prob, "teams": {"82": {"id": 82, "name": "gen"}}}
         fn = os.path.join(
             args.out,
-            f"gen_{made:03d}_{prob['height']}x{prob['width']}_A{len(prob['agentStarts'])}_F{prob['fuelLimits']}_{mode}.json",
+            f"gen_{made:03d}_{prob['height']}x{prob['width']}_A{len(prob['agentStarts'])}_F{prob['fuelLimits']}_{mode}{ecTag}.json",
         )
         json.dump(doc, open(fn, "w"))
         # official-shape twin for archive opponents (--play-game-json)

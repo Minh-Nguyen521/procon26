@@ -10,11 +10,19 @@
 
 namespace hexudon {
 
+// Grid capacity: spec max board is 32x32 = 1024 cells (min 8x8). Earlier a
+// generated OUT-OF-SPEC 40x40 map segfaulted here; the fix belongs in the
+// map GENERATOR (clamped to 8..32), not in these buffers — 2048^2 tables
+// would cost 25MB for boards that cannot legally occur.
 constexpr int MAX_CELLS = 1024;
 
-// Flat bitboard: 1024 bits = 16 x uint64_t words.
+// BitBoard word count follows (spots/chains bitsets live WELL below 1024,
+// but keep the two in sync so a future bump doesn't half-work).
+constexpr int BB_WORDS = 16; // 1024 bits
+
+// Flat bitboard: 1024 bits = 16 x uint64_t words (BB_WORDS).
 struct BitBoard {
-    std::array<uint64_t, 16> w{};
+    std::array<uint64_t, BB_WORDS> w{};
     inline void set(int i) noexcept      { w[i >> 6] |= (1ull << (i & 63)); }
     inline void reset(int i) noexcept    { w[i >> 6] &= ~(1ull << (i & 63)); }
     inline bool test(int i) const noexcept { return (w[i >> 6] >> (i & 63)) & 1; }
@@ -28,7 +36,7 @@ struct BitBoard {
         return c;
     }
     inline void orWith(const BitBoard& o) noexcept {
-        for (int i = 0; i < 16; ++i) w[i] |= o.w[i];
+        for (int i = 0; i < BB_WORDS; ++i) w[i] |= o.w[i];
     }
     inline void clear() noexcept { w.fill(0); }
 };

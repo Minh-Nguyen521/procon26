@@ -208,6 +208,10 @@ int main() {
 
     // wall-clock cap in SECONDS; 0 = unlimited (play to the end)
     std::atomic<long long> timeLimitSec{0};
+    // per-day DEADLINE schedule (epoch seconds), straight from the API:
+    // dayBound[d] = moment day d's window closes. The client refuses to
+    // START solving a day whose window is already gone and skips ahead.
+    std::vector<double> dayBound;
 
     BoardInfo bi;
     if (!fetchBoard(api, gameId, bi)) {
@@ -224,6 +228,13 @@ int main() {
     // (practice boards lack startsAt -> falls back to playing to the end).
     double matchEndEpoch = 0;
     if (bi.startsAt > 0 && !bi.daySeconds.empty()) {
+        // build the per-day deadline schedule from the API clock
+        double cursor = bi.startsAt + bi.selectionTimeLimit;
+        dayBound.resize(bi.numDays);
+        for (int d = 0; d < bi.numDays && d < (int)bi.daySeconds.size(); ++d) {
+            cursor += bi.daySeconds[d];
+            dayBound[d] = cursor;
+        }
         double tot = bi.selectionTimeLimit;
         for (double s : bi.daySeconds) tot += s;
         matchEndEpoch = bi.startsAt + tot;
@@ -468,7 +479,17 @@ int main() {
             continue;
         }
         dayDone = (int)serverDay;
-        printf("[rest] processing day %d\n", dayDone);
+        // per-day deadline gate (API-derived): skip a day whose window has
+        // already closed — no point solving+409'ing; resync to the live day.
+        double dayDeadline = (dayDone < (int)dayBound.size()) ? dayBound[dayDone] : 0;
+        double slackSec = dayDeadline > 0 ? dayDeadline - time(nullptr) : 1e9;
+        if (slackSec <= 1.0) {
+            printf("[rest] day %d window already closed (%.0fs overdue) — skipping\n",
+                   dayDone, -slackSec);
+            submittedDay = dayDone; // don't retry this day; wait for the next
+            continue;
+        }
+        printf("[rest] processing day %d (%.0fs left in window)\n", dayDone, slackSec);
         // per-day end-game profile: recompute weights for this day phase
         {
             int daysLeft = bi.numDays - (dayDone + 1);
@@ -650,7 +671,20 @@ int main() {
             apToday = &apDaily;
         }
 
+        // clamp the improve pipeline to the day's remaining window
+        // (API-derived deadline): never spend budget past the day edge.
         long long usable = scfg.dailyBudgetMs - scfg.safetyBufferMs;
+        if (dayDeadline > 0) {
+            double remainMs = (dayDeadline - time(nullptr)) * 1000.0
+                              - scfg.safetyBufferMs;
+            long long capped = (long long)remainMs;
+            if (capped < usable) {
+                if (capped <= 0) capped = 1;
+                usable = capped;
+                printf("[rest] day %d budget clamped to %.1fs (window remainder)\n",
+                       dayDone, usable / 1000.0);
+            }
+        }
         auto submitPlan = [&](const DayPlan& plan) -> bool {
         std::string body = "{\"game_id\":\"" + gameId + "\",\"day\":" + std::to_string(dayDone) + ",\"actions\":[";
         for (int a = 0; a < A; ++a) {

@@ -227,7 +227,10 @@ int main() {
     // exits cleanly a bit after that even if the server still says running
     // (practice boards lack startsAt -> falls back to playing to the end).
     double matchEndEpoch = 0;
-    if (bi.startsAt > 0 && !bi.daySeconds.empty()) {
+    // NOTE: practice boards carry a STALE startsAt (the match clock isn't
+    // reset with practice/reset — self-paced), so applying the window there
+    // made the client exit instantly ("already elapsed"). Live boards only.
+    if (bi.startsAt > 0 && !bi.daySeconds.empty() && !bi.isPractice) {
         // build the per-day deadline schedule from the API clock
         double cursor = bi.startsAt + bi.selectionTimeLimit;
         dayBound.resize(bi.numDays);

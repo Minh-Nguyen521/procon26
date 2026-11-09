@@ -157,8 +157,12 @@ int main(int argc, char** argv) {
         Schedule sched = ra.greedyRollout(states, day, types);
         DayEvaluation ev = ra.evalSchedule(day, states, sched, types, w);
         std::optional<Schedule> beamSched;
-        {
-            TimeManager tmB; tmB.start(std::chrono::milliseconds(300));
+         {
+            // beam budget knob: BEAM_MS (fixed ms, default 300). The SA
+            // phase consumes the ITERATION budget independently, so this
+            // ratio is what A/Bs the anchor->beam->SA split.
+            int beamMs = getenv("BEAM_MS") ? atoi(getenv("BEAM_MS")) : 300;
+            TimeManager tmB; tmB.start(std::chrono::milliseconds(beamMs));
             BeamSearch<CoreSimulator> bs(map,grid,rules,cfg,ap);
             bs.weights_=w; bs.setFuelPenalty(FP);
             if (getenv("MATCH_MASK")) bs.setMatchCollected(matchMask);

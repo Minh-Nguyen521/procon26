@@ -17,6 +17,7 @@
 #include "solver/solvers.hpp"
 #include "solver/config.hpp"
 #include "solver/simulator_bridge.hpp"
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -31,6 +32,9 @@ struct BoardInfo {
     Config cfg;
     std::vector<int> daySteps;
     double daySeconds0 = 0; // first day duration (fallback polling rhythm)
+    std::vector<double> daySeconds; // full per-day schedule (API-provided)
+    double startsAt = 0;     // match start, epoch seconds (API-provided)
+    double selectionTimeLimit = 0; // agent-selection window seconds
     int numDays = 0;
     bool isPractice = false;
 };
@@ -105,6 +109,12 @@ bool fetchBoard(RestClient& api, const std::string& gameId, BoardInfo& bi) {
     }
     auto secs = mj::intArray(b, "daySeconds");
     if (!secs.empty()) bi.daySeconds0 = (double)secs[0];
+    // full per-day duration schedule + match start (epoch seconds): lets the
+    // client derive when the match ENDS (per-game time limit straight from
+    // the API, nothing hardcoded). Also: selection window length.
+    bi.daySeconds.assign(secs.begin(), secs.end());
+    bi.startsAt = mj::fnum(b, "startsAt", 0.0);
+    bi.selectionTimeLimit = mj::fnum(b, "agent_selection_time_limit", 0.0);
     bi.numDays = (int)bi.daySteps.size();
     bi.isPractice = b.find("\"is_practice\":true") != std::string::npos;
     return !m.agentStartCells.empty() && bi.numDays > 0;
@@ -196,6 +206,9 @@ int main() {
     }
     RestClient api(base, token);
 
+    // wall-clock cap in SECONDS; 0 = unlimited (play to the end)
+    std::atomic<long long> timeLimitSec{0};
+
     BoardInfo bi;
     if (!fetchBoard(api, gameId, bi)) {
         fprintf(stderr, "[rest] could not load board — aborting\n");
@@ -204,6 +217,45 @@ int main() {
     printf("[rest] board: %dx%d, %zu spots, %d chains, %d days, F_max=%d, agents=%zu\n",
            bi.map.H, bi.map.W, bi.map.spots.size(), bi.map.numChains,
            bi.numDays, bi.cfg.F_max, bi.map.agentStartCells.size());
+
+    // ---- per-game wall-clock limit, derived FROM THE API (nothing hardcoded):
+    // match end = startsAt + selection window + sum(daySeconds). The client
+    // exits cleanly a bit after that even if the server still says running
+    // (practice boards lack startsAt -> falls back to playing to the end).
+    double matchEndEpoch = 0;
+    if (bi.startsAt > 0 && !bi.daySeconds.empty()) {
+        double tot = bi.selectionTimeLimit;
+        for (double s : bi.daySeconds) tot += s;
+        matchEndEpoch = bi.startsAt + tot;
+        long long remain = (long long)(matchEndEpoch - time(nullptr)) + 5;
+        printf("[rest] match window: ends in %llds (API-derived)\n", remain);
+        if (remain < 0) remain = 0;
+        // optional override: shrink ONLY (never extend beyond the real match)
+        long long cap = remain;
+        if (const char* tl = std::getenv("HEXUDON_TIME_LIMIT")) {
+            if (atoll(tl) > 0 && atoll(tl) < cap) cap = atoll(tl);
+        }
+        if (cap < 3) { // match already over; bail after one poll cycle
+            printf("[rest] API-derived match window already elapsed — exiting\n");
+            return 0;
+        }
+        timeLimitSec.store(cap);
+    } else if (const char* tl = std::getenv("HEXUDON_TIME_LIMIT")) {
+        if (atoll(tl) > 0) timeLimitSec.store(atoll(tl));
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    auto limitHit = [&]() {
+        auto lim = timeLimitSec.load();
+        if (lim <= 0) return false;
+        auto el = std::chrono::duration_cast<std::chrono::seconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+        if (el >= lim) {
+            printf("[rest] time limit (%llds) reached (elapsed %llds) — exiting\n",
+                   lim, (long long)el);
+            return true;
+        }
+        return false;
+    };
 
     int preSelectedK = -1; // set when the fast POST succeeded
     // ---- FAST agent-type submission (startup-race fix, live lesson
@@ -375,6 +427,7 @@ int main() {
     int dayDone = 0;
     int submittedDay = -1;
     while (dayDone < bi.numDays) {
+        if (limitHit()) return 0;
         // current-day info (409 while in agent-selection window -> wait)
         HttpResponse r = api.get("/api/game/day?game_id=" + gameId);
         if (r.status == 409) {

@@ -249,12 +249,21 @@ struct PlanCompiler {
                 // NOTE: mid-plan MEETs MUST stay punctual (patience 0):
                 // waiting shifts all downstream provisional timings and
                 // desyncs the duty chain (NOT_ENOUGH_FUEL regressions).
-                // One SAFE exception: ev.t==0 — the patrol is ALREADY parked
-                // at the rendezvous from the day's start (recovery MEET at
-                // its own standing cell). Parking costs it nothing today,
-                // and a CUT would pad-wait till end-of-day anyway. Unlimited
-                // patience lets the tanker serve it even after other duties.
-                int patience = (ev.t == 0) ? S : 0;
+                // SAFE exceptions with unlimited patience:
+                //  - ev.t==0 — patrol already parked at the rendezvous.
+                //  - LAST MEET macro of a patrol (nothing after it today):
+                //    if denied, the patrol's entire TOMORROW is at risk
+                //    (live incident x2: end-of-day fuel 8 -> dead next day).
+                //    Letting the tanker arrive any time before day-end costs
+                //    only tonight's dawn-park position, worth far less than
+                //    a starved dead day. Guard: not the patrol's first meet
+                //    of the day only when a later meet exists (checked via
+                //    macro scan below).
+                int pat = ev.patrol;
+                bool isLastMeet = true;
+                for (int q = ev.idx + 1; q < sched.len[pat]; ++q)
+                    if (sched.macro[pat][q].kind == MacroKind::MEET_REFUEL) { isLastMeet = false; break; }
+                int patience = (ev.t == 0 || isLastMeet) ? S : 0;
                 if (arrive > ev.t + patience) continue;   // must overlap patrol's wait
                 int wait = ev.t + 1 - arrive;
                 if (wait < 1) wait = 1;

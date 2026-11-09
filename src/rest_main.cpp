@@ -472,6 +472,39 @@ int main() {
                 fuel = mj::intArray(d, "fuel");
             }
             if ((int)pos.size() == A) {
+                // server-authoritative kinds (joined mid-match or missed the
+                // selection window): /day returns each agent's locked kind —
+                // if it disagrees with our model, the model is wrong (fuel
+                // semantics differ by role) and every plan 409s. Sync.
+                {
+                    size_t ob2 = d.find('[', pa);
+                    std::vector<long long> kinds;
+                    size_t i = ob2;
+                    while (true) {
+                        size_t eo2 = d.find('{', i);
+                        if (eo2 == std::string::npos) break;
+                        size_t cbx = d.find(']', ob2);
+                        if (eo2 > cbx) break;
+                        size_t ec2 = d.find('}', eo2);
+                        kinds.push_back(mj::num(d.substr(eo2, ec2 - eo2 + 1), "kind", -1));
+                        i = ec2 + 1;
+                    }
+                    if ((int)kinds.size() == A) {
+                        bool mismatch = false;
+                        for (int a = 0; a < A; ++a) {
+                            AgentType sv = (kinds[a] == 1) ? AgentType::REFUEL : AgentType::PATROL;
+                            if (sv != types[a]) mismatch = true;
+                        }
+                        if (mismatch) {
+                            for (int a = 0; a < A; ++a) {
+                                types[a] = (kinds[a] == 1) ? AgentType::REFUEL : AgentType::PATROL;
+                                states[a].type = types[a];
+                            }
+                            printf("[rest] kinds SYNCED from server day-state (%lld patrols)\n",
+                                   std::count(kinds.begin(), kinds.end(), 0));
+                        }
+                    }
+                }
                 for (int a = 0; a < A; ++a) states[a].cell = (int)pos[a];
                 for (int a = 0; a < A; ++a)
                     if (types[a] == AgentType::PATROL && fuel[a] >= 0)
@@ -602,7 +635,20 @@ int main() {
             body += "]";
             if (a + 1 < A) body += ",";
         }
-        body += "]}";
+         body += "]}";
+            // Day-gate: if the server already advanced past our day (we solved
+            // slowly / joined a running match), submitting is guaranteed 409 —
+            // detect it, report, and let the outer loop resync to the live day.
+            {
+                HttpResponse gs = api.get("/api/game/state?game_id=" + gameId);
+                long long sd = -1;
+                if (gs.ok2xx()) sd = mj::num(gs.body, "day", -1);
+                if (sd >= 0 && (int)sd > dayDone) {
+                    printf("[rest] day %d submit SKIPPED — server already at day %lld\n",
+                           dayDone, sd);
+                    return false;
+                }
+            }
             HttpResponse sr = api.post(actionsEp, body);
             printf("[rest] day %d submit: HTTP %ld %s\n", dayDone, sr.status, sr.body.substr(0, 200).c_str());
             bool ok = sr.ok2xx() || sr.body.find("\"ok\"") != std::string::npos;

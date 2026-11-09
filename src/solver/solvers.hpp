@@ -1358,6 +1358,8 @@ public:
         const int S = day.steps;
         const auto& spots = this->map_->spots;
         static const bool fairRotationOff = getenv("HEX_FAIR_ROT_OFF") != nullptr;
+        static const long long seenGain = getenv("SEEN_GAIN")
+            ? atoll(getenv("SEEN_GAIN")) : 1;
         bool progress = true;
         while (progress) {
             progress = false;
@@ -1399,7 +1401,11 @@ public:
                         && !seen[a].test(spots[si].chain))
                         gain = 40000;
                     else if (seen[a].test(spots[si].chain))
-                        gain = 1;                         // this agent already has chain today
+                        // this agent already has chain today — pure PORTIONS
+                        // tier. 1 made revisits nearly free to skip, leaving
+                        // stock on the board (h2h: 1660 vs asa 2043 portions
+                        // on fuel-tight). Env: SEEN_GAIN tunes it (0=legacy).
+                        gain = seenGain;
                     else
                         // known chain, fresh today (criterion 2). late in the
                         // match criterion-1 gains are exhausted — daily-chain

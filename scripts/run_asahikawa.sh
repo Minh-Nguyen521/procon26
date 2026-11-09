@@ -50,28 +50,47 @@ PY
 # empty POST and feed the answer to the proxy via N_AGENTS.
 if [ -z "${N_AGENTS:-}" ]; then
   N_AGENTS=$(python3 - "$GAME_ID" "$HERE_ABS/.env" <<'PY'
-import json, sys, urllib.request
+import json, sys, urllib.request, urllib.error
 gid, envf = sys.argv[1], sys.argv[2]
 tok = ""
 for line in open(envf):
     if line.startswith("HEXUDON_TOKEN="):
         tok = line.strip().split("=", 1)[1]
-req = urllib.request.Request(
-    "https://hexudon.hairbui76.id.vn/api/game/agent-types",
-    data=json.dumps({"game_id": gid, "types": []}).encode(),
-    method="POST",
-    headers={"Authorization": "Bearer " + tok,
-             "Content-Type": "application/json", "User-Agent": "curl/8.4.0"})
+hdrs = {"Authorization": "Bearer " + tok,
+        "Content-Type": "application/json", "User-Agent": "curl/8.4.0"}
+# primary probe: sacrificial empty POST -> "expected N agent types"
 try:
+    req = urllib.request.Request(
+        "https://hexudon.hairbui76.id.vn/api/game/agent-types",
+        data=json.dumps({"game_id": gid, "types": []}).encode(),
+        method="POST", headers=hdrs)
     with urllib.request.urlopen(req, timeout=10) as r:
         pass
-    print("")  # accepted?! means window closed and types ignored; count unknown
+    raise RuntimeError("unexpected-ok")
 except urllib.error.HTTPError as e:
     msg = e.read().decode()[:200]
     try:
-        print(int(json.loads(msg)["detail"].split("expected")[1].split()[0]))
+        print(int(json.loads(msg)["detail"].split("expected")[1].split()[0])); sys.exit(0)
     except Exception:
-        print("")
+        pass
+except Exception:
+    pass
+# fallback: mid-game / selection CLOSED -> /state carries every team's agents
+try:
+    req2 = urllib.request.Request(
+        "https://hexudon.hairbui76.id.vn/api/game/state?game_id=" + gid,
+        headers=hdrs)
+    d = json.load(urllib.request.urlopen(req2, timeout=10))
+    teams = d.get("teams") or {}
+    for tid in ("81", "82"):
+        ags = (teams.get(tid) or {}).get("agents") or []
+        if ags:
+            print(len(ags)); sys.exit(0)
+    any_team = next(iter(teams.values()), {})
+    ags = any_team.get("agents") or []
+    print(len(ags) if ags else "")
+except Exception:
+    print("")
 PY
 )
   export N_AGENTS

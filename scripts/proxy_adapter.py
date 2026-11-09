@@ -68,6 +68,7 @@ def build_setting():
         return int(x) if x is not None else 0
 
     _state["daySeconds"] = (b.get("daySeconds") or [30])[0]
+    _state["is_practice"] = bool(b.get("is_practice", False))
     import time as _t
 
     return {
@@ -76,6 +77,11 @@ def build_setting():
         "startsAt": int(_t.time()),
         "daySeconds": [_int(x) for x in b.get("daySeconds", [])],
         "daySteps": [_int(x) for x in b.get("daySteps", [])],
+        # ^ AS-IS: official clients translate day 0-based -> internal 1-based
+        # themselves (official_state_to_internal), then index daySteps[d-1].
+        # A dummy row here DOUBLE-shifted: day-1 planned with day-0 steps
+        # (228 vs 123 -> 409). Server practice days are SELF-PACED (advance
+        # right after a day's submit), which keeps clients in lockstep.
         "map": b["map"],
         "spots": b["spots"],
         "fuelLimits": b["fuelLimits"],
@@ -129,18 +135,44 @@ class H(BaseHTTPRequestHandler):
                 return
             if isinstance(d.get("agents"), list) and d["agents"]:
                 _state["n_agents"] = len(d["agents"])
-            # upstream practice server reports a stale/fixed endsAt (epoch
-            # from game creation, months in the past) — strict clients treat
-            # that as "day already over" and refuse to plan. Synthesize a
-            # per-day FIXED deadline (clients budget off endsAt; a rolling
-            # value lets them drift and submit into the next day).
-            import time as _t
+            # OFFICIAL protocol numbers days 1-based; hexudon is 0-based.
+            # The asahikawa client derives steps via daySteps[day-1] with day
+            # taken VERBATIM from this payload, so shifting `day` here worked
+            # — but racing (client saw next day before server advanced) mixed
+            # views. Instead we keep `day` as-is and prepend a dummy step
+            # count to daySteps in /setting, making 1-based indexing land on
+            # the right row. (day 0 stays 0-based; daySteps[0] is a dummy.)
+            if d.get("day") is not None:
+                _state["srv_day"] = d["day"]
+            # INJECT the authoritative per-day step count: /api/game/day does
+            # not carry one (only a countdown endsAt), and official-protocol
+            # clients (asahikawa) plan off the `steps` field — without it they
+            # index daySteps[] by their own day counter and end up ONE DAY OFF
+            # (409: "plan uses 228 steps, must use exactly 123").
+            sts, sd = up(
+                "GET", f"/api/game/state?game_id={urllib.parse.quote(GAME_ID)}"
+            )
+            if sts == 200 and sd.get("steps_today") is not None:
+                d["steps"] = sd["steps_today"]
+            # upstream /day carries a COUNTDOWN ("endsAt": 60.0 = seconds left
+            # in this day window) — but official clients interpret endsAt as
+            # an EPOCH INSTANT and refuse to plan when it's in the past.
+            # Translate: now + countdown. Derived from the server's real
+            # clock, so clients neither drift into the next day nor stall
+            # (old synthetic fixed +30s desynced when the flip ran late).
+            ds_cd = d.get("endsAt")
+            if isinstance(ds_cd, (int, float)) and 0 < ds_cd < 1e6:
+                import time as _t
 
-            ds = _state.get("daySeconds") or 30
-            key = ("ends", d.get("day"))
-            if _state.get(key) is None:
-                _state[key] = int(_t.time()) + int(ds)
-            d["endsAt"] = _state[key]
+                d["endsAt"] = int(_t.time()) + int(ds_cd)
+            else:
+                import time as _t
+
+                ds = _state.get("daySeconds") or 30
+                key = ("ends", d.get("day"))
+                if _state.get(key) is None:
+                    _state[key] = int(_t.time()) + int(ds)
+                d["endsAt"] = _state[key]
             self._reply(200, d)
         else:
             self._reply(404, {"detail": "no such path"})
@@ -155,6 +187,15 @@ class H(BaseHTTPRequestHandler):
             inner = json.loads(body)
             payload = json.dumps({"game_id": GAME_ID, "types": inner})
             st, r = up("POST", "/api/game/agent-types", payload)
+            # AUTO-LEARN agent count from the server's own validation error:
+            # "expected N agent types, got M" — the board API never discloses
+            # N, and map-size heuristics lie (32x32 games run 4 or 7 agents).
+            msg = str(r.get("detail", ""))
+            if st == 400 and "expected" in msg and "got" in msg:
+                try:
+                    _state["n_agents"] = int(msg.split("expected")[1].split()[0])
+                except Exception:
+                    pass
             self._reply(200 if st == 200 else map_code(st), r)
         elif path == "/":
             # body: [[actions]] -> need day: read current day first
@@ -162,10 +203,16 @@ class H(BaseHTTPRequestHandler):
             if st != 200:
                 self._reply(map_code(st), d)
                 return
-            day = d.get("day")
+            # opponent sent 1-based day; translate back to server 0-based
+            day = _state.get("srv_day")
+            if day is None:
+                day = d.get("day")
+            # LIVE games submit via /api/game/actions; only practice ones use
+            # the self-paced /api/game/practice/actions (hardcoding practice
+            # 409'd every submit on live games: "not a practice game").
+            ep = "practice/actions" if _state.get("is_practice") else "actions"
             inner = json.loads(body)
             payload = json.dumps({"game_id": GAME_ID, "day": day, "actions": inner})
-            ep = "practice/actions" if ":82" in GAME_ID or True else "actions"
             st, r = up("POST", f"/api/game/{ep}", payload)
             if st != 200:
                 print(

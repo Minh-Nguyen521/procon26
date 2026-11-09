@@ -78,22 +78,30 @@ PY
 fi
 echo "=== asahikawa bridge: game=$GAME_ID port=$PORT day=${DAY_SEC}s agents=${N_AGENTS:-(unknown)} ==="
 
+# asahikawa budget knobs scaled to the day window: terminal select ~40%,
+# LNS ~17% — their fixed costs (kinds eval + DBS playout, ~8-20s observed)
+# don't obey these knobs, so leave room for them too.
+LNS_MS=$(( DAY_SEC * 1000 / 6 ))
+TERM_MS=$(( DAY_SEC * 1000 * 2 / 5 ))
+mkdir -p /tmp/asa_runs /tmp/asa_runs
+
 # 1) adapter (background, killed on exit)
 python3 "$HERE/scripts/proxy_adapter.py" "$GAME_ID" "$PORT" &
 PROXY_PID=$!
-trap 'kill $PROXY_PID 2>/dev/null || true' EXIT
-sleep 1
-
-# 2) asahikawa client, aimed at the adapter with its budget knobs tuned
-#    for the shrunk window: terminal select 30s default -> ~40% of the day,
-#    LNS budget likewise scaled.
-LNS_MS=$(( DAY_SEC * 1000 / 6 ))
-TERM_MS=$(( DAY_SEC * 1000 * 2 / 5 ))
-mkdir -p /tmp/asa_runs
+# Kill BOTH on exit, and DIE with the solver: plain `kill $PROXY_PID` in the
+# trap fired when the OUTER script got a signal (Ctrl-C/SIGTERM/HUP) while
+# the solver was still computing — the proxy died mid-request, the solver's
+# next poll hung, and matches stalled at day 2 with CPU still allocated.
+# `set -m` puts the solver in its own process group; the negative PIDs kill
+# the whole tree, and we never orphan either side.
+set -m
+trap 'kill -- -$$ $PROXY_PID 2>/dev/null; kill -- -$ASA_PGID 2>/dev/null' EXIT INT TERM HUP
 "$ASA" \
   --host 127.0.0.1 --port "$PORT" \
   --token dummy \
   --lns-budget-ms "$LNS_MS" \
   --terminal-budget-ms "$TERM_MS" \
   --out-dir "/tmp/asa_runs/${GAME_ID//:/_}-$(date +%s)" \
-  2>&1 | tee "/tmp/asa_${GAME_ID//:/_}.log"
+  > "/tmp/asa_${GAME_ID//:/_}.log" 2>&1 &
+ASA_PGID=$!
+wait "$ASA_PGID"

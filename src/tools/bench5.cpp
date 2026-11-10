@@ -135,12 +135,24 @@ int main(int argc, char** argv) {
             long long totSteps = 0;
             for (const DayEntry& de : allDays) totSteps += de.steps;
             int Kcov = A - (A + 4) / 5;
+            // A6 sweep (melee seed777 000/002/006/045): K5 >= K4 on 4/5
+            // boards (only 033 mildly preferred K4, -3) — default to 5.
+            if (A == 6) Kcov = 5;
             // A7: K=5 wins when patrol demand is moderate (FINAL +5 daily,
             // gen lf_02 +26 / lf_11 +48 portions) but LOSES when fuel is
             // razor-tight (lf_01 F=47: 149->146 daily at K=5) — very tight
             // boards want the extra refueler for rendezvous redundancy.
             // Boundary: >2.5 tanks of demand per patrol -> stay at 4.
             if (A >= 6) Kcov = std::min(Kcov, 5);
+            // near-zero-refuel: whole-match demand per patrol at K=A-1 fits
+            // in one tank -> go all-but-one patrol. Melee seed777 A7-rich
+            // sweep: 037 K6 431 vs K5 381, 021 K6 343 vs K5 298 portions.
+            // Tight A6 (045 F39) shows K6 catastrophic (95 vs 160) — the
+            // one-tank guard excludes exactly those boards.
+            if (A >= 6
+                && (long long)totSteps * 3 / 2 / std::max(1, A - 1)
+                       <= (long long)cfg.F_max)
+                Kcov = A - 1;
             if (A >= 6 && (long long)totSteps * 3 / 2 / std::max(1, Kcov)
                           > (long long)cfg.F_max * 5 / 2)
                 Kcov = std::min(Kcov, 4);

@@ -293,11 +293,22 @@ int main() {
         // A5->4, A7->4 (K=5 loses 6 daily on FINAL — 3 refuelers beat 2 when
         // fleets grow: more redundant rendezvous coverage).
         int Kcov = Apre - (Apre + 4) / 5;
+        // A6 sweep (melee seed777 000/002/006/045): K5 >= K4 on 4/5 boards —
+        // default to 5.
+        if (Apre == 6) Kcov = 5;
         // A7: K=5 wins at moderate fuel (FINAL +5 daily, gen lf_02/lf_11 +26
         // to +48 portions) but loses when razor-tight (lf_01 F=47: -3 daily
         // at K=5 — extra refueler buys rendezvous redundancy). Boundary:
         // demand/patrol > 2.5 tanks -> stay 4, else 5.
         if (Apre >= 6) Kcov = std::min(Kcov, 5);
+        // near-zero-refuel: whole-match demand per patrol at K=A-1 fits in
+        // one tank -> all-but-one patrol. A7-rich sweep: 037 K6 431 vs K5
+        // 381, 021 K6 343 vs 298 portions; tight-A6 045 shows K6 catastrophic
+        // (95 vs 160) — the one-tank guard excludes exactly those.
+        if (Apre >= 6
+            && (long long)totalSteps * 3 / 2 / std::max(1, Apre - 1)
+                   <= (long long)bi.cfg.F_max)
+            Kcov = Apre - 1;
         if (Apre >= 6 && (long long)totalSteps * 3 / 2 / std::max(1, Kcov)
                           > (long long)bi.cfg.F_max * 5 / 2)
             Kcov = std::min(Kcov, 4);

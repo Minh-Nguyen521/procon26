@@ -45,12 +45,14 @@ int main() {
     // JSON blob: the ENTIRE rest of the stream (single write, no inner newlines)
     std::string blob((std::istreambuf_iterator<char>(std::cin)),
                       std::istreambuf_iterator<char>());
-    size_t jpos = blob.find("{\"kinds\"");
+    size_t jpos = blob.find("{\"actions_by_day\"");
+    if (jpos == std::string::npos) jpos = blob.find("{\"kinds\"");
     if (jpos == std::string::npos) { fprintf(stderr,"no JSON (blob len %zu)\n", blob.size()); return 1; }
     // parse days: nested arrays of ints (depth1=day, depth2=agent, depth3=action)
     std::vector<std::vector<std::vector<int>>> byDay;
     {
-        size_t kd = blob.find("\"days\":", jpos);
+        size_t kd = blob.find("\"actions_by_day\":", jpos);
+        if (kd == std::string::npos) kd = blob.find("\"days\":", jpos);
         size_t p = blob.find('[', kd);
         int depth = 0;
         std::vector<int> nums;
@@ -144,8 +146,11 @@ int main() {
                     if (nxt < 0) { continue; } // blocked by border: sim rejects whole plan... clamp: stay
                     plan.perAgent[a].push_back({Action::MOVE, nxt, 0});
                     cur = nxt;
-                } else if (raw < 0) {
-                    plan.perAgent[a].push_back({Action::WAIT, 0, -raw});
+                } else if (raw == 6 || raw == 7 || raw < 0) {
+                    // 6/7: stay-in-place markers in asa encoding (wait);
+                    // negatives are explicit WAIT(k). All WAIT actions are
+                    // scrubbed by the server anyway — skip.
+                    continue;
                 }
             }
         }

@@ -66,13 +66,54 @@ def run_asa(map_file):
             text=True,
             timeout=900,
         )
+        blob = None
         for line in reversed(r.stdout.strip().splitlines()):
             if line.startswith("{") and "actions_by_day" in line:
-                d = json.loads(line)
-                v = d["submitted_visited_spot_ids_by_day"]
-                n = sum(sum(len(x) for x in day.values()) for day in v)
-                return ("ASA", "-", "-", n)  # visits upper bound
-        return ("ASA", "FAIL", 0, 0)
+                blob = line
+                break
+        if blob is None:
+            return ("ASA", "FAIL:noblob", 0, 0)
+        # Server-rule replay through OUR CoreSimulator: real portions, and a
+        # validity flag when the plan breaks under official cost rules.
+        # Falls back to visit-count upper bound only if replay can't run.
+        try:
+            rp_in = (
+                subprocess.run(
+                    ["python3", f"{HERE}/conv_replay.py", map_file],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                + blob
+            )
+            rr = subprocess.run(
+                [f"{ROOT}/build-cmake/replay_foreign"],
+                input=rp_in,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            tot = [l for l in rr.stdout.splitlines() if l.startswith("TOTAL")]
+            ndays = len([l for l in rr.stdout.splitlines() if l.startswith("day ")])
+            valid_days = len(
+                [
+                    l
+                    for l in rr.stdout.splitlines()
+                    if "INVALID" not in l and l.startswith("day ")
+                ]
+            )
+            if tot:
+                tp = int(tot[0].split("portions=")[1].split()[0])
+                td = int(tot[0].split("daily=")[1].split()[0])
+                if valid_days == ndays and ndays > 0:
+                    return ("ASA", "r", td, tp)
+                return ("ASA", f"rINV{valid_days}/{ndays}", td, tp)
+        except Exception:
+            pass
+        d = json.loads(blob)
+        v = d["submitted_visited_spot_ids_by_day"]
+        n = sum(sum(len(x) for x in day.values()) for day in v)
+        return ("ASA", "-", "-", n)  # visits upper bound
     except Exception as e:
         return ("ASA", f"FAIL:{str(e)[:40]}", 0, 0)
 
@@ -82,8 +123,10 @@ def run_okinawa(map_file, seconds=8.0):
     # okinawa's contract: every Spot must sit on a PLAIN cell (their one-day
     # validator). Generated maps freely use road/mountain spots — those are
     # legal hexudon boards but UNSUPPORTED by this opponent; report, not crash.
-    bad = any(prob["cells"][s["pos"] // prob["width"]][s["pos"] % prob["width"]] != 0
-              for s in prob["spots"])
+    bad = any(
+        prob["cells"][s["pos"] // prob["width"]][s["pos"] % prob["width"]] != 0
+        for s in prob["spots"]
+    )
     if bad:
         return ("OKI", "UNSUP:spots-on-non-plain", 0, 0)
     W, H = prob["width"], prob["height"]

@@ -115,11 +115,14 @@ int main() {
     // (even row): {0,-1},{+1,-1},{+1,0},{+1,+1},{0,+1},{-1,0}
     int theirOdd[6][2]={{-1,-1},{0,-1},{1,0},{0,1},{-1,1},{-1,0}};
     int theirEven[6][2]={{0,-1},{1,-1},{1,0},{1,1},{0,1},{-1,0}};
+    // parity probe (dirtest, EVEN_R 2x5): our row0 UL=(dr-1,dc-1) == their
+    // ODD-table UL, and our row1 UL=(dr-1,dc0) == their EVEN-table UL — the
+    // two layouts pick opposite stagger parities. Map their even<->our odd.
     int map2ours[2][6];
     for (int par=0; par<2; ++par) {
         auto off = ourOffset(par==0?0:1); // row 0 = even, row 1 = odd
         for (int d=0; d<6; ++d) {
-            const int* td = (par==1)? theirOdd[d] : theirEven[d];
+            const int* td = (par==0)? theirOdd[d] : theirEven[d];
             int found=-1;
             for (int od=0; od<6; ++od)
                 if (off[od].first==td[1] && off[od].second==td[0]) { found=od; break; }
@@ -146,11 +149,13 @@ int main() {
                     if (nxt < 0) { continue; } // blocked by border: sim rejects whole plan... clamp: stay
                     plan.perAgent[a].push_back({Action::MOVE, nxt, 0});
                     cur = nxt;
-                } else if (raw == 6 || raw == 7 || raw < 0) {
-                    // 6/7: stay-in-place markers in asa encoding (wait);
-                    // negatives are explicit WAIT(k). All WAIT actions are
-                    // scrubbed by the server anyway — skip.
-                    continue;
+                } else if (raw == 6 || raw == 7) {
+                    // stay-marker: WAIT(1) — MUST be preserved: the patrol/refueler
+                    // co-location windows are planned around these idles. Dropping
+                    // them starves patrols of mid-route refills.
+                    plan.perAgent[a].push_back({Action::WAIT, 0, 1});
+                } else if (raw < 0) {
+                    plan.perAgent[a].push_back({Action::WAIT, 0, -raw});
                 }
             }
         }

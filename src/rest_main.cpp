@@ -327,6 +327,17 @@ int main() {
     SolverConfig scfg; {
         std::ifstream f("config.json");
         if (f) { std::stringstream ss; ss << f.rdbuf(); scfg = loadSolverConfig(ss.str()); }
+        // env override for PRACTICE runs: the server accepts only ONE
+        // submission per day there, so a short solve+single-submit beats the
+        // competition-grade improve pipeline. Live behavior untouched
+        // unless the env var is explicitly set.
+        if (const char* db = std::getenv("HEX_DAILY_BUDGET_MS")) {
+            if (atoll(db) > 0) {
+                scfg.dailyBudgetMs = atoll(db);
+                printf("[rest] HEX_DAILY_BUDGET_MS=%lld override\n",
+                       (long long)scfg.dailyBudgetMs);
+            }
+        }
     }
     rules.layout = scfg.offsetType;
     HexGrid grid(bi.map, rules.layout);

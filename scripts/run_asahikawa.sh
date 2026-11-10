@@ -123,13 +123,51 @@ done
 # the whole tree, and we never orphan either side.
 set -m
 trap 'kill $PROXY_PID 2>/dev/null; kill -- -$ASA_PGID 2>/dev/null' EXIT INT TERM HUP
+ASA_OUT="/tmp/asa_runs/${GAME_ID//:/_}-$(date +%s)"
+printf '%s' "$ASA_OUT" > "/tmp/asa_last_dir_${GAME_ID//:/_}"
 "$ASA" \
   --host 127.0.0.1 --port "$PORT" \
   --setting-wait-s 5 \
   --token dummy \
   --lns-budget-ms "$LNS_MS" \
   --terminal-budget-ms "$TERM_MS" \
-  --out-dir "/tmp/asa_runs/${GAME_ID//:/_}-$(date +%s)" \
+  --out-dir "$ASA_OUT" \
   > "/tmp/asa_${GAME_ID//:/_}.log" 2>&1 &
 ASA_PGID=$!
 wait "$ASA_PGID"
+
+# ---- post-run report straight to the terminal (nothing to copy) ----
+echo ""
+echo "=================== RUN FINISHED ==================="
+echo "run dir   : $ASA_OUT"
+echo "full log  : /tmp/asa_${GAME_ID//:/_}.log"
+echo "--- server result (submitted teams) ---"
+python3 - "$GAME_ID" "$HERE_ABS/.env" <<'PY'
+import json, sys, urllib.request
+gid, envf = sys.argv[1], sys.argv[2]
+tok = ""
+for line in open(envf):
+    if line.startswith("HEXUDON_TOKEN="):
+        tok = line.strip().split("=", 1)[1]
+req = urllib.request.Request(
+    "https://hexudon.hairbui76.id.vn/api/game/result?game_id=" + gid,
+    headers={"Authorization": "Bearer " + tok, "User-Agent": "curl/8.4.0"})
+try:
+    d = json.load(urllib.request.urlopen(req, timeout=10))
+    det = d.get("detail", {})
+    ranked = [t for t in d.get("ranking", [])
+              if (det.get(t, {}).get("days_submitted") or 0) > 0
+              or (det.get(t, {}).get("total_servings") or 0) > 0]
+    if not ranked:
+        print("(no submitted teams recorded — game may still be running or was reset)")
+    for i, t in enumerate(ranked):
+        x = det.get(t, {})
+        print(f"#{i+1} team {t}: types={x.get('distinct_types')} "
+              f"daily={x.get('cumulative_daily_types')} servings={x.get('total_servings')} "
+              f"resp={x.get('cumulative_response_time')}s missed_sel={x.get('missed_selection')}")
+except Exception as e:
+    print(f"(result unavailable: {e})")
+PY
+echo "--- solver summary ---"
+grep '\[SUMMARY\]' "/tmp/asa_${GAME_ID//:/_}.log" | tail -1 || echo "(no summary line — solver may have died early)"
+echo "===================================================="

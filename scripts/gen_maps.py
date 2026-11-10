@@ -35,7 +35,7 @@ def neighbors(r, c, H, W):
             yield rr, cc
 
 
-def gen_problem(rng, size=None, fuel_mode=None, edge_case=None):
+def gen_problem(rng, size=None, fuel_mode=None, edge_case=None, plain_only=False):
     # EDGE CASES (explicit stress axes; when None -> the classic random mix)
     # - tiny: 10x10, A2-3 — small boards, cramped clusters
     # - huge: 40x40, A7 — long hauls, sparse coverage
@@ -90,11 +90,22 @@ def gen_problem(rng, size=None, fuel_mode=None, edge_case=None):
     if ec == "clustered":
         # draw k clusters; each cluster = 3-5 spots near a center
         n_spots = max(9, A * rng.randint(2, 3))
+    # OFFICIAL CONSTRAINT (kyogi json_input.hpp + procon37 validator):
+    # spot count in [A, max(W,H)]; stocks per spot <= A; daySteps in
+    # [W+H, (W+H)*4]; fuelLimits in [daySteps[0], daySteps[0]*3].
+    # The old free-form generator produced boards the real server never
+    # sends — keep edge cases but clamp to the legal envelope.
+    n_spots = min(n_spots, max(H, W))
     n_brands = max(4, n_spots // 2)
     if ec == "one_brand_each":
         n_brands = n_spots  # 1 chain per spot
 
-    free = [(r, c) for r in range(H) for c in range(W) if cells[r][c] != 3]
+    free = [
+        (r, c)
+        for r in range(H)
+        for c in range(W)
+        if (cells[r][c] != 3) and (not plain_only or cells[r][c] == 0)
+    ]
     rng.shuffle(free)
 
     spot_pos = []
@@ -124,7 +135,11 @@ def gen_problem(rng, size=None, fuel_mode=None, edge_case=None):
 
     spots = []
     for i, (r, c) in enumerate(spot_pos):
-        stocks = 1 if ec == "stocklow" else rng.randint(1, 4)
+        stocks = (
+            1
+            if ec == "stocklow"
+            else rng.randint(1, min(4, A))  # spec: stocks <= agentCount
+        )
         spots.append(
             {
                 "brand": i % n_brands if ec != "one_brand_each" else i,
@@ -169,6 +184,9 @@ def gen_problem(rng, size=None, fuel_mode=None, edge_case=None):
         days = rng.randint(5, 10)
         base = max(32, (H + W) + rng.randint(-8, 16))
         daySteps = [max(24, base + rng.randint(-12, 20)) for _ in range(days)]
+    # spec envelope: daySteps in [W+H, (W+H)*4]
+    spec_lo, spec_hi = H + W, (H + W) * 4
+    daySteps = [min(max(s, spec_lo), spec_hi) for s in daySteps]
     total_steps = sum(daySteps)
 
     demand_est = total_steps * 3 // 2  # ~1.5/step
@@ -184,6 +202,8 @@ def gen_problem(rng, size=None, fuel_mode=None, edge_case=None):
         fuelLimits = demand_est  # K=A barely fits; refuel mostly optional
     else:
         fuelLimits = max(30, demand_est // A)
+    # spec envelope: fuelLimits in [daySteps[0], daySteps[0]*3]
+    fuelLimits = min(max(fuelLimits, daySteps[0]), daySteps[0] * 3)
 
     return {
         "spots": spots,
@@ -269,13 +289,18 @@ def main():
     ap.add_argument("--n", type=int, default=30)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="/tmp/genmaps")
+    ap.add_argument(
+        "--plain-spots",
+        action="store_true",
+        help="spots and agent starts only on PLAIN cells (kyogi/okinawa-compatible)",
+    )
     args = ap.parse_args()
     rng = random.Random(args.seed)
     os.makedirs(args.out, exist_ok=True)
     made = 0
     i = 0
     while made < args.n:
-        prob = gen_problem(rng)
+        prob = gen_problem(rng, plain_only=args.plain_spots)
         i += 1
         if not connectivity_ok(prob):
             continue

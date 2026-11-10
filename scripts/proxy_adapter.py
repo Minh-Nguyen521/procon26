@@ -53,6 +53,47 @@ def build_setting():
         return None
     # agent count: practice-server reality is queried from state teams first,
     # else N_AGENTS hint env, else map-size heuristic
+    if not _state["n_agents"]:
+        # /api/game/config's "agents" field carries the real fleet size
+        # (same endpoint our own solver uses for agentStartCells).
+        try:
+            st2, s2 = up(
+                "GET", f"/api/game/config?game_id={urllib.parse.quote(GAME_ID)}"
+            )
+            if st2 == 200 and isinstance(s2.get("agents"), list):
+                _state["n_agents"] = len(s2["agents"])
+        except Exception:
+            pass
+    if not _state["n_agents"]:
+        # /state teams.<tid>.agents[] (populated once kinds are submitted)
+        try:
+            st2, s2 = up(
+                "GET", f"/api/game/state?game_id={urllib.parse.quote(GAME_ID)}"
+            )
+            if st2 == 200:
+                for t, tm in (s2.get("teams") or {}).items():
+                    ags = tm.get("agents")
+                    if isinstance(ags, list) and ags:
+                        _state["n_agents"] = len(ags)
+                        break
+        except Exception:
+            pass
+    if not _state["n_agents"]:
+        # last resort: probe with a 1-element junk POST — the server's
+        # validation error leaks "expected N agent types, got 1". Harmless
+        # (rejected) during the kind-selection window only; guarded below.
+        try:
+            st2, s2 = up(
+                "POST",
+                "/api/game/agent-types",
+                json.dumps({"game_id": GAME_ID, "types": [0]}),
+            )
+            if st2 == 400 and "expected" in str(s2.get("detail", "")):
+                _state["n_agents"] = int(
+                    str(s2["detail"]).split("expected")[1].split()[0]
+                )
+        except Exception:
+            pass
     n = _state["n_agents"]
     if not n:
         hint = os.environ.get("N_AGENTS")
@@ -72,9 +113,12 @@ def build_setting():
     import time as _t
 
     return {
-        # near-future startsAt: clients wait for this to open the kind window,
-        # but a big offset eats into the (30s) daily window of the real match
-        "startsAt": int(_t.time()),
+        # startsAt 60s in the future: official clients compute the kind
+        # deadline as min(recv+sizeLimit, startsAt) — startsAt=now made
+        # remaining NEGATIVE for them (o-udon logged remainingMs=-756 and
+        # skipped selection). +60s gives a usable window without eating
+        # the self-paced practice day clock.
+        "startsAt": int(_t.time()) + int(os.environ.get("PROXY_START_IN_S", "60")),
         "daySeconds": [_int(x) for x in b.get("daySeconds", [])],
         "daySteps": [_int(x) for x in b.get("daySteps", [])],
         # ^ AS-IS: official clients translate day 0-based -> internal 1-based
@@ -191,9 +235,26 @@ class H(BaseHTTPRequestHandler):
             # "expected N agent types, got M" — the board API never discloses
             # N, and map-size heuristics lie (32x32 games run 4 or 7 agents).
             msg = str(r.get("detail", ""))
+            if st == 400 and "selection is closed" in msg:
+                # kinds already locked (usually OUR earlier truncated POST, or
+                # the window elapsed) — not an error for the guest client: it
+                # proceeds with whatever kinds it chose (server-side ours stand).
+                self._reply(200, {"ok": True, "note": "selection already closed"})
+                return
             if st == 400 and "expected" in msg and "got" in msg:
                 try:
                     _state["n_agents"] = int(msg.split("expected")[1].split()[0])
+                except Exception:
+                    pass
+                # RETRY with the correct length: pad with patrols / truncate.
+                # Map-size heuristics guess 7 on 32x32 games that run 4 —
+                # guests otherwise fall back to all-patrol and wreck the game.
+                try:
+                    N = _state["n_agents"]
+                    if len(inner) != N:
+                        fixed = (inner + [0] * N)[:N]
+                        payload = json.dumps({"game_id": GAME_ID, "types": fixed})
+                        st, r = up("POST", "/api/game/agent-types", payload)
                 except Exception:
                     pass
             self._reply(200 if st == 200 else map_code(st), r)

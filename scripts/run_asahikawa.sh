@@ -155,16 +155,23 @@ req = urllib.request.Request(
 try:
     d = json.load(urllib.request.urlopen(req, timeout=10))
     det = d.get("detail", {})
-    ranked = [t for t in d.get("ranking", [])
+    rk = d.get("ranking", [])
+    active = [t for t in rk
               if (det.get(t, {}).get("days_submitted") or 0) > 0
               or (det.get(t, {}).get("total_servings") or 0) > 0]
-    if not ranked:
+    if not active:
         print("(no submitted teams recorded — game may still be running or was reset)")
-    for i, t in enumerate(ranked):
+    print("=== RESULT ===")
+    for i, t in enumerate(active):
         x = det.get(t, {})
-        print(f"#{i+1} team {t}: types={x.get('distinct_types')} "
-              f"daily={x.get('cumulative_daily_types')} servings={x.get('total_servings')} "
-              f"resp={x.get('cumulative_response_time')}s missed_sel={x.get('missed_selection')}")
+        print(f"RANK: #{i+1} / {len(rk)}  (team {t})")
+        print(f"types      = {x.get('distinct_types')}")
+        print(f"dailyTypes = {x.get('cumulative_daily_types')}")
+        print(f"servings   = {x.get('total_servings')}")
+        print(f"respTime   = {x.get('cumulative_response_time')}")
+        print(f"missedSel  = {x.get('missed_selection')}")
+        print(f"submits    = {x.get('days_submitted')}")
+    print(f"active teams: {len(active)} / {len(rk)}")
 except Exception as e:
     print(f"(result unavailable: {e})")
 PY

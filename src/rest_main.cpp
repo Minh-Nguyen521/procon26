@@ -18,6 +18,7 @@
 #include "solver/config.hpp"
 #include "solver/simulator_bridge.hpp"
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -162,11 +163,52 @@ std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& ga
     // teams: [ {team_id, frames: [ {step, agents:[{cell,...}] } ] } ]
     for (const std::string& team : mj::objectsInArray(lastDay, "teams")) {
         std::string tid = mj::str(team, "team_id");
-        // identify ourselves: explicit env override first (Env.get so the
-        // .env file works even when cwd-relative getenv misses), else
-        // positional match of the frame-0 agent cells against OUR start cells.
-        std::string envTidStr = Env::instance().get("HEXUDON_TEAM_ID");
-        const char* envTid = envTidStr.empty() ? nullptr : envTidStr.c_str();
+        // identify ourselves: decode the JWT id claim from HEXUDON_TOKEN
+        // (payload {"id":N} == our team id, e.g. 82 "CTU 2" — verified live
+        // vs /api/game/state team key), explicit env override as escape hatch,
+        // else positional match of the frame-0 agent cells vs OUR start cells.
+        std::string tidSelf;
+        {
+            const char* tok = std::getenv("HEXUDON_TOKEN");
+            if (!tok) tidSelf = Env::instance().get("HEXUDON_TEAM_ID");
+            if (tok && tidSelf.empty()) {
+                // JWT: header.payload.signature — base64url-decode payload,
+                // pull "id":N. No crypto check needed (we merely label our
+                // own team; the server validated the token already).
+                const char* dot1 = strchr(tok, '.');
+                if (dot1 && dot1 > tok) {
+                    const char* dot2 = strchr(dot1 + 1, '.');
+                    size_t plen = dot2 ? (size_t)(dot2 - dot1 - 1) : strlen(dot1 + 1);
+                    std::string pl(dot1 + 1, plen);
+                    // map urlsafe alphabet -> std base64, pad
+                    for (char& ch : pl) {
+                        if (ch == '-') ch = '+';
+                        else if (ch == '_') ch = '/';
+                    }
+                    pl += std::string((4 - pl.size() % 4) % 4, '=');
+                    static const char TBL[] =
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    auto b6 = [&](char ch) -> int {
+                        const char* q = strchr(TBL, ch);
+                        return q ? (int)(q - TBL) : -1;
+                    };
+                    std::string decoded;
+                    int acc = 0, bits = 0;
+                    for (char ch : pl) {
+                        int v = b6(ch);
+                        if (v < 0) break;
+                        acc = (acc << 6) | v; bits += 6;
+                        if (bits >= 8) { bits -= 8; decoded.push_back((char)((acc >> bits) & 0xFF)); }
+                    }
+                    size_t ip = decoded.find("\"id\"");
+                    if (ip != std::string::npos) {
+                        size_t cs = decoded.find(':', ip + 4);
+                        if (cs != std::string::npos) tidSelf = decoded.substr(cs + 1, 10).substr(0, decoded.substr(cs + 1).find_first_not_of("0123456789"));
+                    }
+                }
+            }
+        }
+        const char* envTid = tidSelf.empty() ? nullptr : tidSelf.c_str();
         bool isOwn = envTid && tid == envTid;
         if (!isOwn) {
             auto frames = mj::objectsInArray(team, "frames");

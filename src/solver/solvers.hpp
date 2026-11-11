@@ -1144,8 +1144,8 @@ public:
                     // earn a unit from the same spot up to maxStock; per-agent
                     // dedup via perAgentSeen. Falls back to strict 1/spot/day
                     // with MULTI_CLAIM_OFF to mirror greedyRollout's gate.
-                    const int cap = getenv("MULTI_CLAIM")
-                        ? (int)map_->spots[m.spot].maxStock : 1;
+                    const int cap = getenv("MULTI_CLAIM_OFF")
+                        ? 1 : (int)map_->spots[m.spot].maxStock;
                     if (claimedCnt[m.spot] < cap
                         && !(perAgentSeen[a].test(m.spot))) {
                         claimedCnt[m.spot]++;
@@ -1442,7 +1442,21 @@ public:
                     // our 325 on the same stock-4 practice board). Per-agent
                     // dedup is enforced by claimedBy below; MULTI_CLAIM_OFF
                     // restores the old strict behavior.
-                    if (claimedCount[si] >= 1) continue; // greedy stays strict: duplicate journeys shadow patrols (A/B fixture: multi-greedy 401 vs strict 460)
+                    // Greedy multi-claim tier 2: AFTER all chains covered, a
+                    // patrol can top-up at a rich spot another patrol already
+                    // claimed (spot serves up to maxStock agents/day). Full
+                    // multi-greedy regressed (401 vs 460: dup journeys shadow
+                    // chain-first work), so this only fires on PORTIONS-tier
+                    // gains (seenGain branch) where chain work is exhausted,
+                    // and only while stock remains: claimedCount < maxStock.
+                    int curClaims = claimedCount[si];
+                    if (curClaims >= 1) {
+                        // allow dup only when MY chain is already collected
+                        // today (pure portions top-up, zero chain opportunity
+                        // cost) AND the spot still has stock for me.
+                        if (!seen[a].test(spots[si].chain)) continue;
+                        if (curClaims >= (int)spots[si].maxStock) continue;
+                    }
                     int dst = spots[si].cell;
                     int d = this->ap_->steps(cell[a], dst);
                     if (d < 0 || t[a] + d > S) continue;

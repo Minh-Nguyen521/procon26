@@ -119,14 +119,19 @@ int main() {
     // ODD-table UL, and our row1 UL=(dr-1,dc0) == their EVEN-table UL — the
     // two layouts pick opposite stagger parities. Map their even<->our odd.
     int map2ours[2][6];
-    for (int par=0; par<2; ++par) {
-        auto off = ourOffset(par==0?0:1); // row 0 = even, row 1 = odd
-        for (int d=0; d<6; ++d) {
-            const int* td = (par==0)? theirOdd[d] : theirEven[d];
-            int found=-1;
-            for (int od=0; od<6; ++od)
-                if (off[od].first==td[1] && off[od].second==td[0]) { found=od; break; }
-            map2ours[par][d]=found;
+    {
+        // KYOGI_FLIP=1: try the non-flipped assignment (assumes foreign
+        // layout matches ours). Default stays flipped (asa convention).
+        bool flip = !(getenv("KYOGI_FLIP") && atoi(getenv("KYOGI_FLIP")) == 1);
+        for (int par=0; par<2; ++par) {
+            auto off = ourOffset(par==0?0:1); // row 0 = even, row 1 = odd
+            for (int d=0; d<6; ++d) {
+                const int* td = ((par==0) == flip) ? theirOdd[d] : theirEven[d];
+                int found=-1;
+                for (int od=0; od<6; ++od)
+                    if (off[od].first==td[1] && off[od].second==td[0]) { found=od; break; }
+                map2ours[par][d]=found;
+            }
         }
     }
 

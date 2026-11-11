@@ -131,6 +131,13 @@ inline SolverConfig loadSolverConfig(const std::string& jsonText) {
     if (j.get("sa_restarts", ll)) c.saRestartCount = (int)ll;
     if (j.getStr("offset_type", s)) c.offsetType = (s == "ODD_R") ? HexLayout::ODD_R : HexLayout::EVEN_R;
     if (j.getStr("io_mode", s)) c.ioMode = (s == "REST_HTTP") ? SolverConfig::IoMode::REST_HTTP : SolverConfig::IoMode::STDIO;
+    // env overrides (bench/sweep ergonomics): W_UDON, W_DAILY_CHAIN, W_CHAIN,
+    // POSITION_BONUS, SA_RESTARTS, SEEN_GAIN — highest precedence.
+    if (const char* e = getenv("W_UDON")) c.wUdon = atoll(e);
+    if (const char* e = getenv("W_DAILY_CHAIN")) c.wDailyChain = atoll(e);
+    if (const char* e = getenv("W_CHAIN")) c.wChain = atoll(e);
+    if (const char* e = getenv("POSITION_BONUS")) c.positionBonus = atoll(e);
+    if (const char* e = getenv("SA_RESTARTS")) c.saRestartCount = atoi(e);
     return c;
 }
 

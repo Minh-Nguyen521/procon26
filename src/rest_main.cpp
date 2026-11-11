@@ -162,9 +162,11 @@ std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& ga
     // teams: [ {team_id, frames: [ {step, agents:[{cell,...}] } ] } ]
     for (const std::string& team : mj::objectsInArray(lastDay, "teams")) {
         std::string tid = mj::str(team, "team_id");
-        // identify ourselves: explicit env override first, else positional
-        // match of the frame-0 agent cells against OUR start cells.
-        const char* envTid = std::getenv("HEXUDON_TEAM_ID");
+        // identify ourselves: explicit env override first (Env.get so the
+        // .env file works even when cwd-relative getenv misses), else
+        // positional match of the frame-0 agent cells against OUR start cells.
+        std::string envTidStr = Env::instance().get("HEXUDON_TEAM_ID");
+        const char* envTid = envTidStr.empty() ? nullptr : envTidStr.c_str();
         bool isOwn = envTid && tid == envTid;
         if (!isOwn) {
             auto frames = mj::objectsInArray(team, "frames");
@@ -182,6 +184,9 @@ std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& ga
             }
         }
         if (isOwn) continue; // our own team — skip, we already account for ourselves
+        if (getenv("FORECAST_DEBUG"))
+            fprintf(stderr, "[fc-dbg] team %s counted as OPPONENT (env_tid=%s)\n",
+                    tid.c_str(), envTid ? envTid : "(unset)");
         for (const std::string& frame : mj::objectsInArray(team, "frames")) {
             for (const std::string& ag : mj::objectsInArray(frame, "agents")) {
                 int cell = (int)mj::num(ag, "cell", -1);

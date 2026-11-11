@@ -95,6 +95,10 @@ enum class MacroKind : uint8_t { GOTO_SPOT = 0, MEET_REFUEL = 1 };
 struct Macro {
     MacroKind kind;
     int spot;   // GOTO_SPOT: spot index; MEET_REFUEL: spot index whose cell is rendezvous
+    int cell;   // MEET_REFUEL station override: -1 => use spots[spot].cell.
+                // Station-style port (o-udon op7): rendezvous freed from spot
+                // cells so SA can slide the tanker meeting point onto the
+                // patrol's natural trajectory instead of a costly detour.
 };
 
 struct Schedule {
@@ -201,7 +205,8 @@ struct PlanCompiler {
             int i = 0;
             for (; i < sched.len[a]; ++i) {
                 const Macro& m = sched.macro[a][i];
-                int dst = map->spots[m.spot].cell;
+                int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
+                              ? m.cell : map->spots[m.spot].cell;
                 int d = ap->steps(cell, dst);
                 if (d < 0) break;
                 // hop-chain fuel: the same amount emitPath will charge
@@ -307,7 +312,8 @@ struct PlanCompiler {
                 int fuel = start[a].fuel;
                 for (int i = 0; i < provLen[a]; ++i) {
                     const Macro& m = sched.macro[a][i];
-                     int dst = map->spots[m.spot].cell;
+                     int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
+                                   ? m.cell : map->spots[m.spot].cell;
                      bool ok = (confirmed[a][i >> 6] & (1ULL << (i & 63))) != 0;
                      if (m.kind == MacroKind::MEET_REFUEL && !ok) {
                          // Unconfirmed rendezvous: no refill happens; skip the
@@ -1112,7 +1118,8 @@ public:
             int cell = start[a].cell, t = 0, fuel = start[a].fuel;
             for (int i = 0; i < sched.len[a]; ++i) {
                 const Macro& m = sched.macro[a][i];
-                int dst = map_->spots[m.spot].cell;
+                int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
+                              ? m.cell : map_->spots[m.spot].cell;
                 int d = ap_->steps(cell, dst);
                 if (d < 0) return fe;
                 int f = ap_->fuel(cell, dst);
@@ -1469,7 +1476,7 @@ public:
                             }
                         }
                         if (near >= 0 && refuelerReachable && t[a] + nd + 1 <= S) {
-                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near};
+                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
                             t[a] += nd + 1;
                             cell[a] = spots[near].cell;
                             fuel[a] = this->cfg_->F_max;
@@ -1500,10 +1507,10 @@ public:
                     effMargin = std::max(effMargin, this->cfg_->F_max / 12);
                 if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin
                     && hasRefueler(types, A)) {
-                    sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best};
+                    sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
                     fuel[a] = this->cfg_->F_max;
                 } else {
-                    sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best};
+                    sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best, -1};
                     fuel[a] -= this->ap_->fuel(cell[a], dst);
                 }
                 t[a] += d;
@@ -1534,7 +1541,7 @@ public:
                     if (spots[si].cell == cell[a]) { meetSpot = si; break; }
                 if (meetSpot < 0) continue;   // compiler meets only AT spots
                 if (t[a] + 1 > S) continue;
-                sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, meetSpot};
+                sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, meetSpot, -1};
             }
         }
         return sched;
@@ -1637,7 +1644,7 @@ struct BeamSearch : SolverBase<SimT> {
                     child = node;
                     int si = cands[c].spot, dst = spots[si].cell;
                     int d = this->ap_->steps(child.cell[a], dst);
-                    Macro mk = {MacroKind::GOTO_SPOT, si};
+                    Macro mk = {MacroKind::GOTO_SPOT, si, -1};
                     // refuel interception when fuel tight and refueler exists
                     bool refuel = false;
                     for (int r = 0; r < A; ++r) if (child.types[r] == AgentType::REFUEL) { refuel = true; break; }
@@ -1846,13 +1853,14 @@ struct Annealer : SolverBase<SimT> {
             Schedule cand = cur;
             // pick mutation: 5 ops, weighted — diversify gets a big share since
             // criterion 2 (daily unique chains) outranks portions
-            int mut = (int)rng.below(6);
+            int mut = (int)rng.below(7);
             bool ok = true;
             if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
             else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
             else if (mut == 2) ok = mutateRendezvousCell(cand, patrolList, np);
             else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
             else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
+            else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
             else ok = mutateLocalCluster(cand, patrolList, np, start);
             if (!ok) continue;
             // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
@@ -2105,7 +2113,7 @@ private:
             if (bA < 0 || bestRegret <= -1e17) break;
             // insert
             for (int k = s.len[bA]; k > bPos; --k) s.macro[bA][k] = s.macro[bA][k-1];
-            s.macro[bA][bPos] = {MacroKind::GOTO_SPOT, (int8_t)bSpot};
+            s.macro[bA][bPos] = {MacroKind::GOTO_SPOT, (int8_t)bSpot, -1};
             ++s.len[bA];
             claimed[bSpot] = true;
             (void)bCost;
@@ -2184,13 +2192,14 @@ private:
                 }
             }
             Schedule cand = cur;
-            int mut = (int)rng.below(6);
+            int mut = (int)rng.below(7);
             bool ok = true;
             if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
             else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
             else if (mut == 2) ok = mutateRendezvousCell(cand, patrolList, np);
             else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
             else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
+            else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
             else ok = mutateLocalCluster(cand, patrolList, np, start);
             if (!ok) continue;
             // same fast-gate discipline as run()
@@ -2232,7 +2241,7 @@ public:
             int a = patrol[k];
             if (out.len[a] < MAX_MACRO) {
                 int spot = (int)rng.below(numSpots);
-                out.macro[a][out.len[a]++] = {MacroKind::GOTO_SPOT, spot};
+                out.macro[a][out.len[a]++] = {MacroKind::GOTO_SPOT, spot, -1};
             }
         }
         return out;
@@ -2279,7 +2288,7 @@ public:
         int spot = (int)rng.below(numSpots);
         int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
         for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
-        s.macro[a][pos] = {MacroKind::GOTO_SPOT, spot};
+        s.macro[a][pos] = {MacroKind::GOTO_SPOT, spot, -1};
         s.len[a]++;
         return true;
     }
@@ -2304,6 +2313,55 @@ public:
         for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
         s.macro[a][pos] = m;
         s.len[a]++;
+        return true;
+    }
+    // Station-style port (o-udon op 7 "station"): the MEET rendezvous cell
+    // itself becomes searchable. Candidates: (a) reset to the anchor spot
+    // cell, (b) hop-jitter around the current station (1-3 hops, avoid ROAD
+    // parking for traffic reasons), (c) free plain/mountain cell near the
+    // anchor — letting SA drag the tanker meeting onto the patrol's natural
+    // trajectory and cut detour fuel. Legality (reachability, timing) is
+    // enforced by the evaluator/compiler exactly as for spot-cell meets.
+    bool mutateStationCell(Schedule& s, const int* patrol, int np) {
+        int a = patrol[rng.below(np)];
+        int meetIdx = -1;
+        for (int i = 0; i < s.len[a]; ++i)
+            if (s.macro[a][i].kind == MacroKind::MEET_REFUEL) { meetIdx = i; break; }
+        if (meetIdx < 0) return false;
+        Macro& m = s.macro[a][meetIdx];
+        int cur = (m.cell >= 0) ? m.cell : this->map_->spots[m.spot].cell;
+        int choice = (int)rng.below(3);
+        if (choice == 0) {
+            m.cell = -1; // back to the anchor spot cell
+            return true;
+        }
+        if (choice == 1) {
+            int c = cur;
+            for (int k = 0; k < 1 + (int)rng.below(3); ++k) {
+                int n = this->grid_->neighbor(c, (int)rng.below(6));
+                if (n >= 0 && this->map_->terrain[n] != Terrain::ROAD &&
+                    this->map_->terrain[n] != Terrain::POND)
+                    c = n;
+            }
+            if (c == cur) return false;
+            m.cell = c;
+            return true;
+        }
+        // free-cell jump: random walk of 2-5 hops from the anchor spot,
+        // land on a non-road, non-current cell
+        int anchor = this->map_->spots[m.spot].cell;
+        int rad = 2 + (int)rng.below(4);
+        int cand = -1;
+        for (int tries = 0; tries < 8; ++tries) {
+            int c = anchor;
+            for (int k = 0; k < rad; ++k) {
+                int n = this->grid_->neighbor(c, (int)rng.below(6));
+                if (n >= 0 && this->map_->terrain[n] != Terrain::POND) c = n;
+            }
+            if (this->map_->terrain[c] != Terrain::ROAD && c != cur) { cand = c; break; }
+        }
+        if (cand < 0) return false;
+        m.cell = cand;
         return true;
     }
 
@@ -2333,7 +2391,7 @@ public:
         if (s.len[a] >= MAX_MACRO) return false;
         int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
         for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
-        s.macro[a][pos] = {MacroKind::GOTO_SPOT, si};
+        s.macro[a][pos] = {MacroKind::GOTO_SPOT, si, -1};
         s.len[a]++;
         return true;
     }
@@ -2380,7 +2438,7 @@ public:
                 if (score > bestScore) { bestScore = score; bestSi = si; }
             }
             if (bestSi < 0) break;
-            ins[ni++] = {MacroKind::GOTO_SPOT, bestSi};
+            ins[ni++] = {MacroKind::GOTO_SPOT, bestSi, -1};
             if (NS <= 512) mine[bestSi] = true;
             if (!curDayChains_.test(spots[bestSi].chain)) gotChain[ni-1] = true;
             cur = spots[bestSi].cell;
@@ -2523,7 +2581,7 @@ private:
             int si = free_[(int)(rng_.below(nf))];
             int pos = (int)(rng_.below(s.len[a] + 1));
             for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
-            s.macro[a][pos] = {MacroKind::GOTO_SPOT, si};
+            s.macro[a][pos] = {MacroKind::GOTO_SPOT, si, -1};
             s.len[a]++;
             return true;
         }

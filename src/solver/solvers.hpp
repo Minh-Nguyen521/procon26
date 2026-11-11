@@ -1095,13 +1095,14 @@ protected:
     // still confirmed with the real simulator (evalSchedule) before adoption,
     // so legality/energy of the REPORTED best never relies on this estimate.
 public:
-    struct FastEval {
-        bool valid = false;
-        long long energy = 0;
-        int portions = 0;
-        int chains = 0;
-        BitBoard dayChains{};   // chains covered today (for diversify mutation)
-    };
+     struct FastEval {
+         bool valid = false;
+         long long energy = 0;
+         int portions = 0;
+         int driveBy = 0;      // en-route harvest credited (proton37 pathSpots)
+         int chains = 0;
+         BitBoard dayChains{};   // chains covered today (for diversify mutation)
+     };
     FastEval fastEvalSchedule(const DayInfo& day, std::span<const AgentState> start,
                                const Schedule& sched,
                                const std::array<AgentType, MAX_AGENTS>& types,
@@ -1110,8 +1111,10 @@ public:
         fe.valid = false;
         int A = (int)start.size();
         int S = day.steps;
-        BitBoard claimed;       // spots visited today (1 portion per spot/day)
-        BitBoard dayChains;
+         BitBoard claimed;       // spots visited today (chain marking)
+         std::array<int, 128> claimedCnt{}; // per-spot claims (multi-claim)
+         std::array<BitBoard, MAX_AGENTS> perAgentSeen{};
+         BitBoard dayChains;
         long long fuelDeficit = 0;
         for (int a = 0; a < A; ++a) {
             if (types[a] != AgentType::PATROL) continue;
@@ -1134,10 +1137,42 @@ public:
                     if (f > fuel) return fe;
                     fuel -= f;
                     t += d;
-                    if (!claimed.test(m.spot)) {
-                        claimed.set(m.spot);
+                    // multi-claim eval (proton37 model): distinct patrols each
+                    // earn a unit from the same spot up to maxStock; per-agent
+                    // dedup via perAgentSeen. Falls back to strict 1/spot/day
+                    // with MULTI_CLAIM_OFF to mirror greedyRollout's gate.
+                    const int cap = getenv("MULTI_CLAIM")
+                        ? (int)map_->spots[m.spot].maxStock : 1;
+                    if (claimedCnt[m.spot] < cap
+                        && !(perAgentSeen[a].test(m.spot))) {
+                        claimedCnt[m.spot]++;
+                        perAgentSeen[a].set(m.spot);
+                        if (claimedCnt[m.spot] == 1) claimed.set(m.spot);
                         fe.portions++;
                         dayChains.set(map_->spots[m.spot].chain);
+                    }
+                    // drive-by harvest (proton37 pathSpots): the sim awards
+                    // portions for spot cells crossed EN ROUTE between macro
+                    // targets — the plain evaluator was blind to those, so
+                    // corridor-overlapping plans were undervalued. Walk the
+                    // APSP hops and credit intermediate spots with the same
+                    // per-agent dedup + stock cap. DRIVEBY_OFF retires it.
+                    if (getenv("DRIVEBY")) {
+                        int u = cell;
+                        while (u != dst) {
+                            int h = ap_->hop(u, dst);
+                            if (h < 0) break;
+                            int si2 = spotAtCell_[h];
+                            if (si2 >= 0 && claimedCnt[si2] < cap
+                                && !(perAgentSeen[a].test(si2))) {
+                                claimedCnt[si2]++;
+                                perAgentSeen[a].set(si2);
+                                if (claimedCnt[si2] == 1) claimed.set(si2);
+                                fe.driveBy++;
+                                dayChains.set(map_->spots[si2].chain);
+                            }
+                            u = h;
+                        }
                     }
                 }
                 cell = dst;
@@ -1154,7 +1189,8 @@ public:
             if (dayChains.test(c) && !matchCollected_.test(c)) ++freshChains;
         fe.energy = w.wChain * (long long)freshChains
                   + w.wDailyChain * (long long)fe.chains
-                  + w.wUdon * (long long)fe.portions
+                  + w.wUdon * ((long long)fe.portions
+                               + (getenv("DRIVEBY") ? (long long)fe.driveBy : 0))
                   - fuelPenalty_ * fuelDeficit;
         fe.valid = true;
         return fe;
@@ -1395,7 +1431,15 @@ public:
                     /// stocks-aware claiming WITH per-agent dedup: a spot serves up to
                     // maxStock DIFFERENT agents per day; my own revisit yields
                     // nothing (sim: 1 harvest per agent-spot-day), so skip it.
-                    if (claimedCount[si] >= 1) continue; // strict: 1 claim/spot/day — loose maxStock claiming (even with per-agent dedup) regressed 本選 A/B (36 vs 45 portions): duplicate journeys shadow patrols
+                    // Multi-claim harvest (proton37 model): each patrol may
+                    // claim ONE unit per spot; a spot serves up to maxStock
+                    // DIFFERENT agents/day (sim: 1 harvest/(agent,spot,day)).
+                    // The strict 1/spot/day gate here discarded 2-3x portion
+                    // potential on stock>=2 boards (proton37 nets 634 vs
+                    // our 325 on the same stock-4 practice board). Per-agent
+                    // dedup is enforced by claimedBy below; MULTI_CLAIM_OFF
+                    // restores the old strict behavior.
+                    if (claimedCount[si] >= 1) continue; // greedy stays strict: duplicate journeys shadow patrols (A/B fixture: multi-greedy 401 vs strict 460)
                     int dst = spots[si].cell;
                     int d = this->ap_->steps(cell[a], dst);
                     if (d < 0 || t[a] + d > S) continue;

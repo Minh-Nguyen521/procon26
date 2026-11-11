@@ -10,7 +10,7 @@
   "beam_branch": 6,
   "sa_start_temp": 800,
   "sa_end_temp": 5,
-  "sa_restarts": 4,
+  "sa_restarts": 12,
   "w_chain": 1000000,
   "w_daily_chain": 100000,
   "w_udon": 1000,

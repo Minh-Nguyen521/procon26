@@ -17,7 +17,7 @@ for f in "$OUT"/gen_*.json; do
   # read (it throws KeyError 'problem'); only bench the stdin-format twin.
   case "$f" in *_official.json) continue ;; esac
   python3 "$HERE/scripts/conv_testgame.py" "$f" > /tmp/_gb_in.txt
-  r=$(AUTO_K=1 MATCH_MASK=1 "$HERE/build-cmake/bench5" new "$ITERS" 4 200 < /tmp/_gb_in.txt 2>/dev/null | tail -1)
+  r=$(AUTO_K=1 MATCH_MASK=1 "$HERE/build-cmake/bench5" new "$ITERS" "${RS:-4}" 200 < /tmp/_gb_in.txt 2>/dev/null | tail -1)
   p=$(echo "$r" | sed 's/.*portions=\([0-9]*\).*/\1/')
   d=$(echo "$r" | sed 's/.*dailyTypes=\([0-9]*\).*/\1/')
   u=$(echo "$r" | sed 's/.*uniqueTypes=\([0-9]*\).*/\1/')

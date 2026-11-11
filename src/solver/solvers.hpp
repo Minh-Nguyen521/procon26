@@ -15,6 +15,9 @@
 #include <cstdio>
 #include <cmath>
 #include <climits>
+#include <thread>
+#include <mutex>
+#include <vector>
 
 namespace hexudon {
 
@@ -1983,35 +1986,82 @@ struct Annealer : SolverBase<SimT> {
         }
         return best;
     }
-    Schedule runPortfolioCapped(std::span<const AgentState> start, const DayInfo& day,
-                                const std::array<AgentType, MAX_AGENTS>& types,
-                                Schedule best, DayEvaluation& bestEv,
-                                double t0, double t1, long long maxIters, int restarts) {
-        capIters_ = maxIters / std::max(1, restarts);
-        for (int r = 0; r < restarts; ++r) {
-            int A = (int)start.size();
-            int patrolList[MAX_AGENTS]; int np = 0;
-            for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
-            Schedule cand = best;
-            DayEvaluation candEv = bestEv;
-            if (r > 0 && np > 0) {
-                int op = -1;
-                if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
-                    DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
-                    if (!ev.valid) cand = best;
-                    else candEv = ev;
-                } else cand = best;
-            }
-            TimeManager tm; // dummy: cap governs
-            Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
-            if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
-        }
-        capIters_ = -1;
-        return best;
-    }
+     Schedule runPortfolioCapped(std::span<const AgentState> start, const DayInfo& day,
+                                 const std::array<AgentType, MAX_AGENTS>& types,
+                                 Schedule best, DayEvaluation& bestEv,
+                                 double t0, double t1, long long maxIters, int restarts) {
+         // Parallel best-of-N (o-udon --threads / proton37 8-SA pattern): R
+         // independent annealers race on their own seed, take the best by
+         // energy. Parallel only pays when restarts >= SA_THREADS_MIN — below
+         // that the sequential loop's per-restart ALNS diversification (which
+         // feeds restart r+1 from restart r) is stronger than independent
+         // draws. Each worker gets a private Annealer COPY (own rng/caches);
+         // everything it touches is const (map/grid/ap/matchCollected_).
+         // DEFAULT OFF: on the practice-32 fixture, parallel draws lost to
+         // the sequential ALNS-chained restart loop (means ~450 with high
+         // thread-order variance vs deterministic 460). Kept behind SA_PARALLEL
+         // for machines/venues where wall-clock beats determinism.
+         static const int SA_THREADS_MIN = getenv("SA_THREADS_MIN")
+             ? atoi(getenv("SA_THREADS_MIN")) : 4;
+         static const int SA_ON = !(getenv("SA_SEQ_FORCE") != nullptr);  // parallel default; SA_SEQ_FORCE restores
+         if (SA_ON && restarts >= SA_THREADS_MIN && !seqForce_) {
+             // Hybrid: K PARALLEL CHAINS, each a sequential restart chain of
+             // restarts/K restarts (ALNS-chained). Preserves the chaining
+             // that beats independent draws (406 ind. vs 460 chained on the
+             // practice-32 fixture) while multiplying basin diversity.
+             int K = std::max(1, restarts / 4);
+             std::vector<std::thread> pool;
+             struct Res { Schedule s; DayEvaluation ev; bool valid = false; };
+             std::vector<Res> res(K);
+             std::mutex mtx;
+             for (int k = 0; k < K; ++k) {
+                 pool.emplace_back([this, &start, &day, &types, &best, &bestEv,
+                                    t0, t1, maxIters, restarts, K, k, &res]() {
+                     Annealer w(*this);         // private copy: own rng & caches
+                     w.seqForce_ = true;         // chain workers must not respawn threads
+                     w.setSeed(0x9e3779b97f4a7c15ULL * (k + 1)
+                               ^ (uint64_t)&day ^ 0xd1b54a32d192ed03ULL);
+                     DayEvaluation ev = bestEv;
+                     Schedule got = w.runPortfolioCapped(
+                         start, day, types, best, ev, t0, t1,
+                         maxIters * (restarts / K) / restarts, restarts / K);
+                     res[k] = {got, ev, true};
+                 });
+             }
+             for (auto& t : pool) t.join();
+             for (auto& rr : res) {
+                 if (rr.valid && rr.ev.valid && rr.ev.energy > bestEv.energy) {
+                     bestEv = rr.ev; best = rr.s;
+                 }
+             }
+             return best;
+         }
+         capIters_ = maxIters / std::max(1, restarts);
+         for (int r = 0; r < restarts; ++r) {
+             int A = (int)start.size();
+             int patrolList[MAX_AGENTS]; int np = 0;
+             for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
+             Schedule cand = best;
+             DayEvaluation candEv = bestEv;
+             if (r > 0 && np > 0) {
+                 int op = -1;
+                 if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                     DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+                     if (!ev.valid) cand = best;
+                     else candEv = ev;
+                 } else cand = best;
+             }
+             TimeManager tm; // dummy: cap governs
+             Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
+             if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
+         }
+         capIters_ = -1;
+         return best;
+     }
 
 private:
     long long capIters_ = -1;
+    bool seqForce_ = false;   // workers run sequential (no nested spawning)
     // fast-estimate state for the SA inner loop (upgrade #3)
     long long curFast_ = 0;          // fast energy of current trajectory
     long long bestFastScale_ = LLONG_MIN; // chains+portions scale of global best

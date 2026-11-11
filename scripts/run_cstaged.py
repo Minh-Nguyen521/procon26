@@ -24,6 +24,7 @@ for d in range(ndays):
     day["day"] = d
     json.dump(day, open(f"{wd}/day.json", "w"))
     cmd = [BIN, f"{wd}/map.json", f"{wd}/day.json", "--offline",
+           "--budget-seconds", os.environ.get("CS_BUDGET", "55"),
            "--report", f"{wd}/rep.json"]
     if hist_path: cmd += ["--history", hist_path]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)

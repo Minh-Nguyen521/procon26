@@ -39,6 +39,21 @@ struct BitBoard {
         for (int i = 0; i < BB_WORDS; ++i) w[i] |= o.w[i];
     }
     inline void clear() noexcept { w.fill(0); }
+    inline int first() const noexcept {
+        for (int i = 0; i < BB_WORDS; ++i)
+            if (w[i]) return (i << 6) + std::countr_zero(w[i]);
+        return -1;
+    }
+    inline int next(int i) const noexcept {
+        int wI = (i + 1) >> 6;
+        if (wI < BB_WORDS) {
+            uint64_t m = w[wI] & (~0ull << ((i + 1) & 63));
+            if (m) return (wI << 6) + std::countr_zero(m);
+        }
+        for (int j = wI + 1; j < BB_WORDS; ++j)
+            if (w[j]) return (j << 6) + std::countr_zero(w[j]);
+        return -1;
+    }
 };
 
 // All-pairs precomputation for one day (fixed road state per cell).

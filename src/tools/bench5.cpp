@@ -10,6 +10,7 @@
 
 using namespace hexudon;
 
+
 int main(int argc, char** argv) {
     std::string MODE = argc > 1 ? argv[1] : "new";
     long long ITERS  = argc > 2 ? atoll(argv[2]) : 60000;

@@ -16,6 +16,7 @@
 #include <cmath>
 #include <climits>
 #include <thread>
+
 #include <mutex>
 #include <vector>
 
@@ -878,6 +879,10 @@ public:
         compiler_.ap = &ap; compiler_.grid = &grid; compiler_.map = &map; compiler_.cfg = &cfg;
         spotAtCell_.assign(map.N, -1);
         for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell_[map.spots[i].cell] = i;
+        // drive-by mask cache: per-destination BitBoard of SPOTS lying on
+        // APSP hop paths toward dst (proton37 pathSpots idea). Lazy per dst,
+        // 128KB max — replaces the O(pathlen) hop walk per fastEval call.
+        driveByMask_.assign((size_t)map.N, nullptr);
     }
 
 protected:
@@ -889,6 +894,29 @@ protected:
     SimulatorAdapter<SimT> adapter_;
     PlanCompiler compiler_;
     std::vector<int> spotAtCell_;
+    mutable std::vector<BitBoard*> driveByMask_;   // lazy per-dst spot-on-path masks
+    const BitBoard* driveByMask(int dst) const {
+        auto& p = driveByMask_[dst];
+        if (!p) {
+            BitBoard* bb = new BitBoard();
+            // walk from every spot cell toward dst via APSP hops; record the
+            // OTHER spots encountered strictly before reaching dst.
+            for (size_t si = 0; si < map_->spots.size(); ++si) {
+                int u = map_->spots[si].cell;
+                if (u == dst) continue;
+                while (u != dst) {
+                    int h = ap_->hop(u, dst);
+                    if (h < 0) break;
+                    u = h;
+                    if (u == dst) break;
+                    int s2 = spotAtCell_[u];
+                    if (s2 >= 0) bb->set(s2);
+                }
+            }
+            p = bb;
+        }
+        return p;
+    }
     std::vector<Spot> spotsCopy_;
 
     // match-wide collected-chain mask (kyogi globalBrands port): bits =
@@ -1160,13 +1188,10 @@ public:
                     // corridor-overlapping plans were undervalued. Walk the
                     // APSP hops and credit intermediate spots with the same
                     // per-agent dedup + stock cap. DRIVEBY_OFF retires it.
-                    if (getenv("DRIVEBY")) {
-                        int u = cell;
-                        while (u != dst) {
-                            int h = ap_->hop(u, dst);
-                            if (h < 0) break;
-                            int si2 = spotAtCell_[h];
-                            if (si2 >= 0 && claimedCnt[si2] < cap
+                    if (!getenv("DRIVEBY_OFF")) {   // default ON (cheap via per-dst mask)
+                        const BitBoard* db = driveByMask(dst);
+                        for (int si2 = db->first(); si2 >= 0; si2 = db->next(si2)) {
+                            if (claimedCnt[si2] < cap
                                 && !(perAgentSeen[a].test(si2))) {
                                 claimedCnt[si2]++;
                                 perAgentSeen[a].set(si2);
@@ -1174,7 +1199,6 @@ public:
                                 fe.driveBy++;
                                 dayChains.set(map_->spots[si2].chain);
                             }
-                            u = h;
                         }
                     }
                 }
@@ -1193,7 +1217,7 @@ public:
         fe.energy = w.wChain * (long long)freshChains
                   + w.wDailyChain * (long long)fe.chains
                   + w.wUdon * ((long long)fe.portions
-                               + (getenv("DRIVEBY") ? (long long)fe.driveBy : 0))
+                               + (getenv("DRIVEBY_OFF") ? 0 : (long long)fe.driveBy))
                   - fuelPenalty_ * fuelDeficit;
         fe.valid = true;
         return fe;
@@ -2023,7 +2047,8 @@ struct Annealer : SolverBase<SimT> {
              // restarts/K restarts (ALNS-chained). Preserves the chaining
              // that beats independent draws (406 ind. vs 460 chained on the
              // practice-32 fixture) while multiplying basin diversity.
-             int K = std::max(1, restarts / 4);
+             int K = std::min(std::max(1, restarts / 4),
+                             (int)std::max(1u, std::thread::hardware_concurrency()));
              std::vector<std::thread> pool;
              struct Res { Schedule s; DayEvaluation ev; bool valid = false; };
              std::vector<Res> res(K);

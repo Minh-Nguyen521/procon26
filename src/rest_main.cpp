@@ -782,7 +782,9 @@ int main() {
                        dayDone, usable / 1000.0);
             }
         }
+        bool heldNeedsSubmit = false; // set by hold-anchor; cleared on any submit
         auto submitPlan = [&](const DayPlan& plan) -> bool {
+        heldNeedsSubmit = false; // any successful/immediate submit satisfies the hold
         std::string body = "{\"game_id\":\"" + gameId + "\",\"day\":" + std::to_string(dayDone) + ",\"actions\":[";
         for (int a = 0; a < A; ++a) {
             body += "[";
@@ -907,10 +909,14 @@ int main() {
             // (self-paced, no wall-clock day window — verified: improve
             // resubmits right after the anchor always logged "already at day
             // N+1"). Early-anchoring therefore burns the day at greedy
-            // quality. With this env set, skip the instant anchor and let the
-            // beam/SA improve phases produce the ONLY submit (live anchors
-            // are unaffected — default path unchanged).
-            if (!getenv("PRACTICE_HOLD_ANCHOR"))
+            // quality. AUTO on practice venues (bi.isPractice); env var only
+            // forces the behavior on live games (default off there).
+            bool holdAnchor = bi.isPractice || getenv("PRACTICE_HOLD_ANCHOR");
+            if (holdAnchor) {
+                printf("[rest] day %d anchor HELD (practice venue) — improve pipeline will submit\n", dayDone);
+                heldNeedsSubmit = true; // guarantee exactly one submit below
+            }
+            if (!holdAnchor)
                 submitPlan(plan); // early anchor submission (greedy quality, instant)
         }
         {
@@ -1001,7 +1007,48 @@ int main() {
                     sched = polished; bestEv = ev3;
                     DayPlan gp; if (finalizeSchedule(sched, gp)) { plan = gp; submitPlan(gp); }
                 }
+                // ---- rolling 2-day lookahead tiebreak (proton37 port) ----
+                // Plans that tie on TODAY's lexicographic score can differ
+                // hugely in what they leave behind for tomorrow (position,
+                // fuel, spot proximity). Simulate TOMORROW greedily from each
+                // candidate's end states (road assumed = today's, stocks
+                // reset) and pick the higher (discounted) continuation.
+                // Only run on ties, never in inner loops: one greedy+eval
+                // per side.
+                if (dayDone + 1 < bi.numDays && !getenv("LOOKAHEAD_OFF")) {
+                    auto lexTie = [](const DayEvaluation& a, const DayEvaluation& b) {
+                        return a.valid && b.valid
+                            && a.dayChains.count() == b.dayChains.count()
+                            && a.portions == b.portions;
+                    };
+                    if (lexTie(ev2, ev3) || (ev3.valid && lexTie(bestEv, ev3) && !lexBetter(ev3, bestEv))) {
+                        // compare incumbent sched vs polished on tomorrow
+                        DayInfo tmr;
+                        tmr.steps = (dayDone + 1 < (int)bi.daySteps.size())
+                                        ? bi.daySteps[dayDone + 1] : day.steps;
+                        tmr.roadState = day.roadState; // unknown until tomorrow: assume today's
+                        long long laCur = ra.lookaheadEnergy(day, states, sched, types, tmr, w);
+                        long long laNew = ra.lookaheadEnergy(day, states, polished, types, tmr, w);
+                        double disc = 0.5; // continuation discount
+                        double scCur = (double)bestEv.energy + disc * (double)laCur;
+                        double scNew = (double)ev3.energy + disc * (double)laNew;
+                        if (scNew > scCur) {
+                            printf("[rest] day %d lookahead FLIP: %lld vs %lld -> adopt polished\n",
+                                   dayDone, laNew, laCur);
+                            sched = polished; bestEv = ev3;
+                            DayPlan lp; if (finalizeSchedule(sched, lp)) { plan = lp; submitPlan(lp); }
+                        }
+                    }
+                }
             }
+        }
+
+        // Hold-anchor safety net: if the improve pipeline produced no submit
+        // (nothing beat greedy lexicographically), the held plan MUST still
+        // go out or a submit-paced venue would never advance the day.
+        if (heldNeedsSubmit) {
+            printf("[rest] day %d no improvement over held plan — submitting final plan\n", dayDone);
+            submitPlan(plan);
         }
 
         // Day pipeline COMPLETE for this day: mark it done so the poll loop

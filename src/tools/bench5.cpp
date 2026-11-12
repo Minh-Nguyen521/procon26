@@ -118,6 +118,27 @@ int main(int argc, char** argv) {
         TimeManager tm; tm.start(std::chrono::milliseconds(200));
         RoleAssigner<CoreSimulator> ra(map,grid,rules,cfg,ap);
         int KK = ra.assign(states, DayInfo{}, types, SolverTuning(), EnergyWeights(), tm);
+        if (getenv("PROD_ASSIGN")) {
+            // MIRROR the rest_main boot path: assignTwoDay + short-fuel
+            // override v2. The default one-day assign() picks K=A (no
+            // refuelers) on fuel-tight boards like 145b — benching a
+            // fuel-starved strawman (daily 105 vs live 195). Set PROD_ASSIGN=1
+            // when A/B-ing changes meant for live play.
+            DayInfo d1; d1.steps = allDays.empty() ? 100 : allDays[0].steps;
+            d1.roadState.assign(map.N, RoadState::CLEAR);
+            DayInfo d2; d2.steps = allDays.size() > 1 ? allDays[1].steps : d1.steps;
+            d2.roadState.assign(map.N, RoadState::CLEAR);
+            ra.setFuelPenalty(FP);
+            KK = ra.assignTwoDay(states, d1, d2, types, SolverTuning(), EnergyWeights(), tm);
+            long long totalSteps = 0;
+            for (const DayEntry& de : allDays) totalSteps += de.steps;
+            long long demandPerPatrol = (totalSteps * 3 / 2) / std::max(1, KK);
+            if (KK >= A && demandPerPatrol > (long long)cfg.F_max) {
+                KK = A - 1;
+                RoleAssigner<CoreSimulator>::fillTypes(types, A, KK);
+            }
+            fprintf(stderr, "PROD_ASSIGN (two-day + short-fuel v2) K=%d\n", KK);
+        }
         if (getenv("FULLMATCH_ASSIGN")) {
             std::vector<DayInfo> dw;
             for (const DayEntry& de : allDays) { DayInfo d; d.steps = de.steps; d.roadState.assign(map.N, RoadState::CLEAR); dw.push_back(d); }

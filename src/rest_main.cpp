@@ -516,9 +516,9 @@ int main() {
     // end-game daily-chain targeting (A/B'd on 本選day2): env-gated profile,
     // default mild (weight-boost only, no udon division — aggressive variants
     // lost unique types on RV maps; see bench5 ENDGAME_* knobs to reproduce).
-    int egDays = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 0;
-    long long egWDaily = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 0;
-    double egBias = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.0;
+    int egDays = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 2;
+    long long egWDaily = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 400000;
+    double egBias = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.5;
     EnergyWeights w = wBase;
     int dayDone = 0;
     int submittedDay = -1;

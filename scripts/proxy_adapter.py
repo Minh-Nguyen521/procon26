@@ -110,6 +110,21 @@ def build_setting():
 
     _state["daySeconds"] = (b.get("daySeconds") or [30])[0]
     _state["is_practice"] = bool(b.get("is_practice", False))
+    if _state.get("agent_cells") is None:
+        got = _fetch_agent_cells()
+        if got:
+            _state["agent_cells"] = got
+            _state["n_agents"] = len(got)
+    import time as _t
+
+    # STABLE across calls: official clients compare /setting payloads verbatim
+    # between polls; a fresh now+N each GET reads as "match setting changed".
+    if _state.get("starts_at") is None:
+        import time as _t0
+
+        _state["starts_at"] = int(_t0.time()) + int(
+            os.environ.get("PROXY_START_IN_S", "60")
+        )
     import time as _t
 
     return {
@@ -118,7 +133,7 @@ def build_setting():
         # remaining NEGATIVE for them (o-udon logged remainingMs=-756 and
         # skipped selection). +60s gives a usable window without eating
         # the self-paced practice day clock.
-        "startsAt": int(_t.time()) + int(os.environ.get("PROXY_START_IN_S", "60")),
+        "startsAt": _state["starts_at"],
         "daySeconds": [_int(x) for x in b.get("daySeconds", [])],
         "daySteps": [_int(x) for x in b.get("daySteps", [])],
         # ^ AS-IS: official clients translate day 0-based -> internal 1-based
@@ -133,8 +148,35 @@ def build_setting():
         "busyThreshold": b.get("busyThreshold"),
         "jammedThreshold": b.get("jammedThreshold"),
         # placeholder starts: real day-0 positions come from GET /
-        "agents": [0] * n,
+        "agents": (_state.get("agent_cells") or None) or [0] * n,
     }
+
+
+def _fetch_agent_cells():
+    """Real agent start cells. Prefer /api/game/config 'agents' (always
+    present after reset); fall back to /state teams[].agents[].cell.
+    Strict clients (c_staged) validate distinct plain-cell starts."""
+    try:
+        st2, s2 = up("GET", f"/api/game/config?game_id={urllib.parse.quote(GAME_ID)}")
+        if st2 == 200 and isinstance(s2.get("agents"), list) and s2["agents"]:
+            cells = [c for c in s2["agents"] if isinstance(c, int)]
+            if cells:
+                return cells
+    except Exception:
+        pass
+    try:
+        st2, s2 = up("GET", f"/api/game/state?game_id={urllib.parse.quote(GAME_ID)}")
+        if st2 == 200:
+            teams = s2.get("teams") or {}
+            for tm in teams.values():
+                ags = tm.get("agents")
+                if isinstance(ags, list) and ags:
+                    cells = [a.get("cell") for a in ags]
+                    if all(isinstance(c, int) for c in cells):
+                        return cells
+    except Exception:
+        pass
+    return None
 
 
 class H(BaseHTTPRequestHandler):
@@ -198,12 +240,32 @@ class H(BaseHTTPRequestHandler):
             )
             if sts == 200 and sd.get("steps_today") is not None:
                 d["steps"] = sd["steps_today"]
+            # Optional: some strict clients (c_staged) reject extra fields.
+            if os.environ.get("PROXY_NO_STEPS"):
+                d.pop("steps", None)
             # upstream /day carries a COUNTDOWN ("endsAt": 60.0 = seconds left
             # in this day window) — but official clients interpret endsAt as
             # an EPOCH INSTANT and refuse to plan when it's in the past.
             # Translate: now + countdown. Derived from the server's real
             # clock, so clients neither drift into the next day nor stall
             # (old synthetic fixed +30s desynced when the flip ran late).
+            # Self-paced practice venues do not roll days on a wall clock, so a
+            # stale epoch endsAt makes strict clients (c_staged) treat every
+            # day as past-deadline. PROXY_SYNTH_ENDS_S forces a fresh
+            # now+N deadline on every GET /, keeping their planner alive.
+            synth = os.environ.get("PROXY_SYNTH_ENDS_S")
+            if synth:
+                import time as _t
+
+                # STABLE per-day deadline: match_client compares endsAt
+                # verbatim across polls within a day; a fresh value every
+                # GET looks like a mid-day state change.
+                key = ("synth_ends", d.get("day"))
+                if _state.get(key) is None:
+                    _state[key] = int(_t.time()) + int(synth)
+                d["endsAt"] = _state[key]
+                self._reply(200, d)
+                return
             ds_cd = d.get("endsAt")
             if isinstance(ds_cd, (int, float)) and 0 < ds_cd < 1e6:
                 import time as _t
@@ -293,5 +355,20 @@ def map_code(st):
 
 if __name__ == "__main__":
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8099
+    # Fail loudly if the port is taken by a STALE proxy bound to another
+    # game: running silently would misroute live submits to the wrong game.
+    ThreadingHTTPServer.allow_reuse_address = False
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    except OSError as e:
+        import subprocess as _sp
+
+        out = _sp.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        print(f"FATAL: port {port} busy: {e}\n{out}", flush=True)
+        raise SystemExit(2)
     print(f"proxy for {GAME_ID} on :{port}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+    srv.serve_forever()

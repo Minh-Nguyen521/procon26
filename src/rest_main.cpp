@@ -903,7 +903,15 @@ int main() {
             auto ev = ra.evalSchedule(day, states, sched, types, w);
             if (ev.valid) bestEv = ev;
             finalizeSchedule(sched, plan);
-            submitPlan(plan); // early anchor submission (greedy quality, instant)
+            // PRACTICE_HOLD_ANCHOR: practice servers advance days ON SUBMIT
+            // (self-paced, no wall-clock day window — verified: improve
+            // resubmits right after the anchor always logged "already at day
+            // N+1"). Early-anchoring therefore burns the day at greedy
+            // quality. With this env set, skip the instant anchor and let the
+            // beam/SA improve phases produce the ONLY submit (live anchors
+            // are unaffected — default path unchanged).
+            if (!getenv("PRACTICE_HOLD_ANCHOR"))
+                submitPlan(plan); // early anchor submission (greedy quality, instant)
         }
         {
             // forecast arrives HERE (after anchor, before beam/SA improve):

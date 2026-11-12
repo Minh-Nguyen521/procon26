@@ -843,7 +843,10 @@ int main() {
         auto finalizeSchedule = [&](const Schedule& sched, DayPlan& out) -> bool {
             PlanCompiler comp;
             comp.ap = apToday; comp.grid = &grid; comp.map = &bi.map; comp.cfg = &bi.cfg;
-            if (!comp.compile(day, states, sched, types, out)) { out.perAgent.assign(A, {}); return false; }
+            if (!comp.compile(day, states, sched, types, out)) {
+                fprintf(stderr, "[rest] day %d finalize COMPILE FAIL\n", dayDone);
+                out.perAgent.assign(A, {}); return false;
+            }
             {
                 DayPlan patched = out;
                 EndOfDayOptimizer eod;
@@ -948,6 +951,9 @@ int main() {
             bs.setOpponentForecast(forecast);
             DayEvaluation ev;
             Schedule bsched = bs.run(states, day, types, sched, scfg.beamWidth, scfg.beamBranch, tmB, ev);
+            printf("[rest] day %d phases: greedy=%lld,%d,%d beam=%lld,%d,%d(v%d)\n",
+                   dayDone, bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
+                   ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
             if (ev.valid && (!bestEv.valid || lexBetter(ev, bestEv))) {
                 bestEv = ev; sched = bsched;
                 DayPlan bp; if (finalizeSchedule(sched, bp)) { plan = bp; submitPlan(bp); }
@@ -974,6 +980,13 @@ int main() {
                 an.setMatchCollected(matchMask);
                 an.setOpponentForecast(forecast);
                 an.setSeed(0xfeedULL + dayDone);
+                // PRE-SA snapshot: runPortfolio updates bestEv BY REFERENCE
+                // while merging restart results — re-comparing the SA output
+                // against the ALREADY-UPDATED bestEv compares the plan with
+                // itself, always ties, and NEVER submits the improvement
+                // (live: SA found 75-80 portion plans, server kept the 41
+                // greedy anchor for 6 of 10 days).
+                DayEvaluation preSA = bestEv;
                 Schedule improved = an.runPortfolio(states, day, types, sched, bestEv,
                                                     scfg.saStartTemp, scfg.saEndTemp, tmS,
                                                     scfg.saRestartCount);
@@ -984,9 +997,17 @@ int main() {
                 ra.setMatchCollected(matchMask);
                 ra.setOpponentForecast(forecast);
                 DayEvaluation ev2 = ra.evalSchedule(day, states, improved, types, w);
-                if (ev2.valid && (!bestEv.valid || lexBetter(ev2, bestEv))) {
+                printf("[rest] day %d SA result: %lld,%d,%d(v%d) vs pre-SA %lld,%d,%d\n",
+                       dayDone, ev2.energy, (int)(ev2.valid ? ev2.dayChains.count() : 0), ev2.portions, (int)ev2.valid,
+                       preSA.energy, (int)preSA.dayChains.count(), preSA.portions);
+                if (ev2.valid && (!preSA.valid || lexBetter(ev2, preSA))) {
                     sched = improved; bestEv = ev2;
                     DayPlan fp; if (finalizeSchedule(sched, fp)) { plan = fp; submitPlan(fp); }
+                } else if (!lexBetter(preSA, ev2)) {
+                    // ev2 ties preSA but runPortfolio may have merged a better
+                    // internal candidate INTO bestEv whose schedule == improved
+                    // — adopt the schedule so downstream phases start from it.
+                    sched = improved; bestEv = ev2;
                 }
                 // ---- imports/04: macro-level plan polish (lexicographic) ----
                 // Every candidate is re-scored with the REAL simulator; accept

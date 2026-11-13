@@ -522,6 +522,12 @@ int main() {
     EnergyWeights w = wBase;
     int dayDone = 0;
     int submittedDay = -1;
+    // proton37-port: fuel endgame decay. Mid-match, unconsumed fuel is an
+    // asset for tomorrow (fastEval penalizes deficits at scfg.fuelPenalty).
+    // Near the end there IS no tomorrow: decay the penalty linearly to 0
+    // over the final egDays days so the tail trades fuel for portions.
+    // Env FUEL_DECAY_OFF disables for A/B.
+    bool fuelDecayOn = egDays > 0 && !getenv("FUEL_DECAY_OFF");
     while (dayDone < bi.numDays) {
         if (limitHit()) return 0;
         // current-day info (409 while in agent-selection window -> wait)
@@ -672,6 +678,16 @@ int main() {
         DayInfo day;
         day.steps = (int)steps;
         day.roadState.assign(bi.map.N, RoadState::CLEAR);
+        // fuel endgame decay (proton37 port): in the final egDays days,
+        // scale the fuel penalty down to 0 — leftover fuel has no value
+        // once the match is about to end.
+        long long fpToday = scfg.fuelPenalty;
+        if (fuelDecayOn && bi.numDays - (dayDone + 1) < egDays) {
+            int left = bi.numDays - (dayDone + 1); // 0 .. egDays-1
+            fpToday = scfg.fuelPenalty * left / std::max(1, egDays);
+            printf("[rest] day %d endgame fuel decay: FP %lld -> %lld\n",
+                   dayDone, (long long)scfg.fuelPenalty, fpToday);
+        }
         // /day serves "traffics":[{"pos":2,"status":0},...] (array of objects);
         // older field name "road_condition" was a map {cell:state} — kept as fallback.
         {
@@ -896,7 +912,7 @@ int main() {
         };
         {
             RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
-            ra.setFuelPenalty(scfg.fuelPenalty);
+            ra.setFuelPenalty(fpToday);
             ra.setViaTable(viaTbl, viaNS);
             ra.setMatchCollected(matchMask);
             ra.setOpponentForecast(forecast);
@@ -945,7 +961,7 @@ int main() {
             }
             BeamSearch<CoreSimulator> bs(bi.map, grid, rules, bi.cfg, *apToday);
             bs.weights_ = w;
-            bs.setFuelPenalty(scfg.fuelPenalty);
+            bs.setFuelPenalty(fpToday);
             bs.setViaTable(viaTbl, viaNS);
             bs.setMatchCollected(matchMask);
             bs.setOpponentForecast(forecast);
@@ -975,7 +991,7 @@ int main() {
             if (bestEv.valid) {
                 Annealer<CoreSimulator> an(bi.map, grid, rules, bi.cfg, *apToday);
                 an.weights_ = w;
-                an.setFuelPenalty(scfg.fuelPenalty);
+                an.setFuelPenalty(fpToday);
                 an.setViaTable(viaTbl, viaNS);
                 an.setMatchCollected(matchMask);
                 an.setOpponentForecast(forecast);
@@ -992,7 +1008,7 @@ int main() {
                                                     scfg.saRestartCount);
                 // adopt the SA result if it is at least as good (guard vs eval drift)
                 RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
-                ra.setFuelPenalty(scfg.fuelPenalty);
+                ra.setFuelPenalty(fpToday);
                 ra.setViaTable(viaTbl, viaNS);
                 ra.setMatchCollected(matchMask);
                 ra.setOpponentForecast(forecast);

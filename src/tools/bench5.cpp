@@ -207,10 +207,10 @@ int main(int argc, char** argv) {
     // wDailyChain and/or shrink wUdon so SA/polisher favor daily chain
     // diversity over raw portions (criterion 2 >> 3). Kept env-gated for A/B.
     EnergyWeights wBase = w; // non-endgame profile
-    int EG_DAYS = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 0;
-    long long EG_WDAILY = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 0;
+    int EG_DAYS = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 2;  // default mirrors live
+    long long EG_WDAILY = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 400000;
     int EG_UDON_DIV = getenv("ENDGAME_UDON_DIV") ? atoi(getenv("ENDGAME_UDON_DIV")) : 1;
-    double EG_BIAS = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.0;
+    double EG_BIAS = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.5;
     int LA = argc > 5 ? atoi(argv[5]) : 0; // lookahead discount percent (0=off)
     int HORIZON = getenv("HORIZON") ? atoi(getenv("HORIZON")) : 0; // future days in horizonScore
     long long totPortions=0, totDailyTypes=0; long long totChMask=0;
@@ -232,9 +232,14 @@ int main(int argc, char** argv) {
             w = wBase;
         }
         double biasToday = endgame ? EG_BIAS : 1.0;
+        // fuel endgame decay (mirror rest_main proton37-port): FP -> 0 across
+        // the final EG_DAYS days; leftover fuel is worthless at match end.
+        int fpToday = FP;
+        if (endgame && !getenv("FUEL_DECAY_OFF"))
+            fpToday = FP * daysLeft / std::max(1, EG_DAYS);
          DayInfo day; day.steps=steps; day.roadState=de.road;
           RoleAssigner<CoreSimulator> ra(map,grid,rules,cfg,ap);
-          ra.setFuelPenalty(FP);
+          ra.setFuelPenalty(fpToday);
           ra.setDayPhaseBias(biasToday);
           ra.setViaTable(viaTbl, viaNS);
           if (getenv("MATCH_MASK")) ra.setMatchCollected(matchMask);
@@ -248,7 +253,7 @@ int main(int argc, char** argv) {
             int beamMs = getenv("BEAM_MS") ? atoi(getenv("BEAM_MS")) : 300;
             TimeManager tmB; tmB.start(std::chrono::milliseconds(beamMs));
             BeamSearch<CoreSimulator> bs(map,grid,rules,cfg,ap);
-            bs.weights_=w; bs.setFuelPenalty(FP); bs.setViaTable(viaTbl, viaNS);
+            bs.weights_=w; bs.setFuelPenalty(fpToday); bs.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) bs.setMatchCollected(matchMask);
             DayEvaluation bev;
             Schedule bsc = bs.run(states, day, types, sched, 64, 6, tmB, bev);
@@ -256,7 +261,7 @@ int main(int argc, char** argv) {
         }
         if (ev.valid) {
             Annealer<CoreSimulator> an(map,grid,rules,cfg,ap);
-            an.weights_=w; an.setFuelPenalty(FP); an.setSeed(777+dayNo); an.setViaTable(viaTbl, viaNS);
+            an.weights_=w; an.setFuelPenalty(fpToday); an.setSeed(777+dayNo); an.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
             if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
             else sched = an.runPortfolioCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS, RESTARTS);

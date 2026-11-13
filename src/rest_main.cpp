@@ -570,9 +570,23 @@ int main() {
             continue;
         }
         dayDone = (int)serverDay;
-        // per-day deadline gate (API-derived): skip a day whose window has
-        // already closed — no point solving+409'ing; resync to the live day.
+        // Per-day deadline, two sources merged (earliest wins):
+        //   1) precomputed dayBound[] (API startsAt schedule — sometimes absent)
+        //   2) the /day payload's own "endsAt" countdown epoch (realtime,
+        //      authoritative when daySeconds/startsAt are missing — live game
+        //      d7471f1d served none and the SA pipeline overran 30s windows,
+        //      losing days 0/1/3 to "already at day N+1" skips).
         double dayDeadline = (dayDone < (int)dayBound.size()) ? dayBound[dayDone] : 0;
+        {
+            double endsAt = mj::fnum(d, "endsAt", -1);
+            if (endsAt > 0) {
+                // live servers: epoch seconds; some venues send a COUNTDOWN
+                // (seconds left) — heuristically anything under ~1e6 is a
+                // countdown, epochs are ~1.7e9+
+                double dl = (endsAt > 1e6) ? endsAt : endsAt + time(nullptr);
+                if (dayDeadline <= 0 || dl < dayDeadline) dayDeadline = dl;
+            }
+        }
         double slackSec = dayDeadline > 0 ? dayDeadline - time(nullptr) : 1e9;
         if (slackSec <= 1.0) {
             printf("[rest] day %d window already closed (%.0fs overdue) — skipping\n",

@@ -2077,22 +2077,29 @@ struct Annealer : SolverBase<SimT> {
          }
          capIters_ = maxIters / std::max(1, restarts);
          for (int r = 0; r < restarts; ++r) {
-             int A = (int)start.size();
-             int patrolList[MAX_AGENTS]; int np = 0;
-             for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
-             Schedule cand = best;
-             DayEvaluation candEv = bestEv;
-             if (r > 0 && np > 0) {
-                 int op = -1;
-                 if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
-                     DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
-                     if (!ev.valid) cand = best;
-                     else candEv = ev;
-                 } else cand = best;
-             }
-             TimeManager tm; // dummy: cap governs
-             Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
-             if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
+            // proton37 fuel-class sweep: alternate restarts run with a
+            // REDUCED fuel penalty (1/4) — fuel-cheap restarts explore
+            // deeper spot chains (more portions today), full-FP restarts
+            // protect tomorrow's tank. Best-of by energy mixes both worlds.
+            long long fpSave = this->fuelPenalty_;
+            if ((r & 1) == 1) this->setFuelPenalty(fpSave / 4);
+            int A = (int)start.size();
+            int patrolList[MAX_AGENTS]; int np = 0;
+            for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
+            Schedule cand = best;
+            DayEvaluation candEv = bestEv;
+            if (r > 0 && np > 0) {
+                int op = -1;
+                if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                    DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+                    if (!ev.valid) cand = best;
+                    else candEv = ev;
+                } else cand = best;
+            }
+            TimeManager tm; // dummy: cap governs
+            Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
+            if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
+            this->setFuelPenalty(fpSave);
          }
          capIters_ = -1;
          return best;

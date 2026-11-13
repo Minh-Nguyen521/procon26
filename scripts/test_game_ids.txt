@@ -1,0 +1,22 @@
+# Live test game IDs (hexudon, CTU-2 token in .env)
+# Usage: scripts/run_match.sh <id>   (ours)
+#        scripts/run_cstaged_live.sh <id>  (c_staged)
+#        scripts/run_proton37_docker.sh <id> (proton37)
+#
+# NOTE: a practice game RESETS (selecting_agents) and replays cleanly; a
+# finished one needs /api/game/practice/reset first (run_match.sh does it).
+
+# --- main practice fixtures (32x32, daySteps 228..255, F=468) ---
+c57bfe4b-55ef-416f-893f-1ccaf86a8b87   # primary live-test board
+145bdf65-54f2-41ad-a0e0-29783efdf9b3   # same map as c57b (verified identical)
+
+# --- extra boards (fetched/finished at least once) ---
+ca50dfe3-0423-4c4d-be40-7520becda4cf   # finished
+83f54883-4731-472e-bec2-f36f161b1374   # finished
+764f35b8-83d2-45f8-99ef-8561a8ceeed3   # finished
+
+# --- fresh / unplayed (selecting_agents, ready for a full run) ---
+66bb1d31-0e5e-44b7-a5db-88cb20e31775
+777d23b7-18c9-498d-a2b0-fb5e6bcfd0d6
+aedebf80-4659-4b77-ae06-0aa2e272baa5
+483dd871-8ccf-402d-971b-9f17c4615a8a

@@ -1007,6 +1007,17 @@ int main() {
             long long postBeam = usable - scfg.safetyBufferMs
                                - usable * scfg.beamFractionPct / 100;
             long long saMs = postBeam * 3 / 4;
+            // ENDGAME SA profile: last egDays days there is no tomorrow —
+            // portions are all that matters. Give SA the whole post-beam
+            // budget (polish adds nothing once the tank is expendable) and
+            // anneal cooler (start 300) so restarts EXPLOIT the beam plan
+            // instead of melting it. Fuel-tight d7471f1d day 9: ours 26 vs
+            // proton37 46 with the standard exploration profile.
+            double saT0 = scfg.saStartTemp, saT1 = scfg.saEndTemp;
+            if (fuelDecayOn && bi.numDays - (dayDone + 1) < egDays) {
+                saMs = postBeam;
+                saT0 = std::min(saT0, 300.0);
+            }
             TimeManager tmS;
             {
                 auto saEnd = std::chrono::steady_clock::now()
@@ -1029,7 +1040,7 @@ int main() {
                 // greedy anchor for 6 of 10 days).
                 DayEvaluation preSA = bestEv;
                 Schedule improved = an.runPortfolio(states, day, types, sched, bestEv,
-                                                    scfg.saStartTemp, scfg.saEndTemp, tmS,
+                                                    saT0, saT1, tmS,
                                                     scfg.saRestartCount);
                 // adopt the SA result if it is at least as good (guard vs eval drift)
                 RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);

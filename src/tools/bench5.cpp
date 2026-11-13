@@ -264,7 +264,9 @@ int main(int argc, char** argv) {
             an.weights_=w; an.setFuelPenalty(fpToday); an.setSeed(777+dayNo); an.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
             if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
-            else sched = an.runPortfolioCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS, RESTARTS);
+            else sched = an.runPortfolioCapped(states, day, types, sched, ev,
+                                               endgame ? std::min(800.0, 300.0) : 800.0, 5.0,
+                                               ITERS, RESTARTS);
         }
         // multi-day horizon: compare beam-best vs SA-best over the REMAINING
         // days (today simulated exactly + future greedy rollouts). Picks the

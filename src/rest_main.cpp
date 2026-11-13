@@ -584,7 +584,14 @@ int main() {
                 // (seconds left) — heuristically anything under ~1e6 is a
                 // countdown, epochs are ~1.7e9+
                 double dl = (endsAt > 1e6) ? endsAt : endsAt + time(nullptr);
-                if (dayDeadline <= 0 || dl < dayDeadline) dayDeadline = dl;
+                // STALE schedule guard: a practice reset leaves the /day
+                // payload carrying the ORIGINAL live epoch (hours in the
+                // past). Honoring it skipped every day forever ("window
+                // already closed (14732s overdue)"). Only a deadline that
+                // is still in the future (or barely past) is trustworthy.
+                if (dl > time(nullptr) - 60
+                    && (dayDeadline <= 0 || dl < dayDeadline))
+                    dayDeadline = dl;
             }
         }
         double slackSec = dayDeadline > 0 ? dayDeadline - time(nullptr) : 1e9;
@@ -813,6 +820,9 @@ int main() {
             }
         }
         bool heldNeedsSubmit = false; // set by hold-anchor; cleared on any submit
+        bool holdSubmitNow = false;   // submit-paced venue: defer mid-pipeline
+        // submits (each one ADVANCES the day instantly) to the single
+        // end-of-pipeline safety-net submit carrying the fully improved plan.
         auto submitPlan = [&](const DayPlan& plan) -> bool {
         heldNeedsSubmit = false; // any successful/immediate submit satisfies the hold
         std::string body = "{\"game_id\":\"" + gameId + "\",\"day\":" + std::to_string(dayDone) + ",\"actions\":[";
@@ -948,6 +958,7 @@ int main() {
             if (holdAnchor) {
                 printf("[rest] day %d anchor HELD (practice venue) — improve pipeline will submit\n", dayDone);
                 heldNeedsSubmit = true; // guarantee exactly one submit below
+                holdSubmitNow = true;   // and DEFER every mid-pipeline submit
             }
             if (!holdAnchor)
                 submitPlan(plan); // early anchor submission (greedy quality, instant)
@@ -986,7 +997,7 @@ int main() {
                    ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
             if (ev.valid && (!bestEv.valid || lexBetter(ev, bestEv))) {
                 bestEv = ev; sched = bsched;
-                DayPlan bp; if (finalizeSchedule(sched, bp)) { plan = bp; submitPlan(bp); }
+                DayPlan bp; if (finalizeSchedule(sched, bp)) { plan = bp; if (!holdSubmitNow) submitPlan(bp); }
             }
         }
         {
@@ -1032,7 +1043,7 @@ int main() {
                        preSA.energy, (int)preSA.dayChains.count(), preSA.portions);
                 if (ev2.valid && (!preSA.valid || lexBetter(ev2, preSA))) {
                     sched = improved; bestEv = ev2;
-                    DayPlan fp; if (finalizeSchedule(sched, fp)) { plan = fp; submitPlan(fp); }
+                    DayPlan fp; if (finalizeSchedule(sched, fp)) { plan = fp; if (!holdSubmitNow) submitPlan(fp); }
                 } else if (!lexBetter(preSA, ev2)) {
                     // ev2 ties preSA but runPortfolio may have merged a better
                     // internal candidate INTO bestEv whose schedule == improved
@@ -1056,7 +1067,7 @@ int main() {
                 // lexicographic-true comparison against the incumbent
                 if (ev3.valid && lexBetter(ev3, bestEv)) {
                     sched = polished; bestEv = ev3;
-                    DayPlan gp; if (finalizeSchedule(sched, gp)) { plan = gp; submitPlan(gp); }
+                    DayPlan gp; if (finalizeSchedule(sched, gp)) { plan = gp; if (!holdSubmitNow) submitPlan(gp); }
                 }
                 // ---- rolling 2-day lookahead tiebreak (proton37 port) ----
                 // Plans that tie on TODAY's lexicographic score can differ
@@ -1087,7 +1098,7 @@ int main() {
                             printf("[rest] day %d lookahead FLIP: %lld vs %lld -> adopt polished\n",
                                    dayDone, laNew, laCur);
                             sched = polished; bestEv = ev3;
-                            DayPlan lp; if (finalizeSchedule(sched, lp)) { plan = lp; submitPlan(lp); }
+                            DayPlan lp; if (finalizeSchedule(sched, lp)) { plan = lp; if (!holdSubmitNow) submitPlan(lp); }
                         }
                     }
                 }

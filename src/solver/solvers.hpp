@@ -2507,13 +2507,34 @@ public:
             return false;
         }
         if (s.len[a] >= MAX_MACRO) return false;
-        // insert a MEET anchored at a mid-sequence spot (never first: patrol
-        // leaves start fueled; never last-1: EOD handles the tail)
-        int pos = 1 + (int)rng.below(std::max(1, s.len[a]));
-        if (pos >= s.len[a]) pos = s.len[a];
-        int anchor = 0;
-        for (int i = 0; i < pos; ++i)
-            if (s.macro[a][i].kind == MacroKind::GOTO_SPOT) anchor = s.macro[a][i].spot;
+        // FUEL-AWARE insertion (v2): simulate the patrol's fuel along its
+        // macros; insert the MEET at the first point where continuing
+        // WITHOUT a refill would strand it below margin on the NEXT leg.
+        // Random-position inserts (v1) regressed ~-20 portions: Phase-2
+        // salvages truncate everything after an unconfirmed MEET, and SA
+        // spent its budget unlearning noise. Only plans that genuinely run
+        // dry mid-day deserve a new rendezvous.
+        int margin = std::max(4, this->cfg_->F_max / 6);
+        int fuel = start[a].fuel;
+        int cell = start[a].cell;
+        int pos = -1, anchor = 0;
+        for (int i = 0; i < s.len[a]; ++i) {
+            const Macro& m = s.macro[a][i];
+            int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
+                        ? m.cell : this->map_->spots[m.spot].cell;
+            int fd = this->ap_->fuel(cell, dst);
+            int sd = this->ap_->steps(cell, dst);
+            if (fd < 0) return false;         // unreachable leg — not our job here
+            if (m.kind == MacroKind::GOTO_SPOT && fuel - fd < margin && pos < 0) {
+                pos = i; anchor = (i > 0) ? s.macro[a][i - 1].spot : m.spot;
+            }
+            fuel -= fd;
+            if (fuel < 0) fuel = 0;
+            if (m.kind == MacroKind::MEET_REFUEL) fuel = this->cfg_->F_max;
+            cell = dst;
+            (void)sd;
+        }
+        if (pos < 0) return false;             // nowhere genuinely dry — stay quiet
         for (int j = s.len[a]; j > pos; --j) s.macro[a][j] = s.macro[a][j - 1];
         s.macro[a][pos] = {MacroKind::MEET_REFUEL, anchor, -1};
         s.len[a]++;

@@ -42,3 +42,6 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # b501dcef: P37 315/382 | OURS 302/347
 # d7471f1d: P37 297/376 | OURS 286/332
 # TOTALS: P37 1561/2036 | OURS 1473/1775 (gap: -5.6% daily, -12.8% srv)
+# --- after adaptive-margin (Nov-14 evening) ---
+# bab7743c: OURS 311/387 (was 286/343; P37 319/411)
+# d7471f1d: OURS 284/340 (was 286/332; P37 297/376)

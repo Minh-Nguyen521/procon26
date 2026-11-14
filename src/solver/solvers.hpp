@@ -1590,6 +1590,16 @@ public:
                 int effMargin = this->tune_.fuelReserveMargin;
                 if (this->cfg_->F_max >= 200)
                     effMargin = std::max(effMargin, this->cfg_->F_max / 12);
+                else {
+                    // mid-day adapt (bab7743c day-5 autopsy): a patrol deep in
+                    // a short day with several legs left dies requesting fuel
+                    // only under 4. Scale the reserve with how much of the day
+                    // remains: plenty of day left => bigger buffer to survive
+                    // the next long leg while the tanker is in transit.
+                    int remSteps = S - t[a];
+                    if (remSteps > S / 2)
+                        effMargin = std::max(effMargin, this->cfg_->F_max / 6);
+                }
                 if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin
                     && hasRefueler(types, A)) {
                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};

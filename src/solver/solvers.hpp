@@ -2077,12 +2077,19 @@ struct Annealer : SolverBase<SimT> {
          }
          capIters_ = maxIters / std::max(1, restarts);
          for (int r = 0; r < restarts; ++r) {
-            // proton37 fuel-class sweep: alternate restarts run with a
-            // REDUCED fuel penalty (1/4) — fuel-cheap restarts explore
-            // deeper spot chains (more portions today), full-FP restarts
-            // protect tomorrow's tank. Best-of by energy mixes both worlds.
+            // proton37 class sweep: restarts alternate STRATEGY classes.
+            //   r%3==0: baseline (protect tomorrow's tank)
+            //   r%3==1: portions-first (wChain/4 — serving depth dominates
+            //           the energy, chains stay via lex eval at adopt time)
+            //   r%3==2: fuel-cheap (FP/4 — deeper spot chains, cheap fuel)
+            // Best-of by energy mixes all three worlds. Pure-lex scoring
+            // (proton37's PlanScore) needs full plan-class diversity; this
+            // approximates it inside the existing restart infrastructure.
             long long fpSave = this->fuelPenalty_;
-            if ((r & 1) == 1) this->setFuelPenalty(fpSave / 4);
+            EnergyWeights wSave = this->weights_;
+            bool fuelTight = this->cfg_ && this->cfg_->F_max < 200;
+            if (fuelTight && r % 3 == 1) { this->weights_.wChain /= 4; this->weights_.wDailyChain /= 4; }
+            if (!fuelTight ? (r & 1) == 1 : r % 3 == 2) this->setFuelPenalty(fpSave / 4);
             int A = (int)start.size();
             int patrolList[MAX_AGENTS]; int np = 0;
             for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
@@ -2100,6 +2107,7 @@ struct Annealer : SolverBase<SimT> {
             Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
             if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
             this->setFuelPenalty(fpSave);
+            this->weights_ = wSave;
          }
          capIters_ = -1;
          return best;

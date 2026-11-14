@@ -20,3 +20,10 @@ ca50dfe3-0423-4c4d-be40-7520becda4cf   # finished
 777d23b7-18c9-498d-a2b0-fb5e6bcfd0d6
 aedebf80-4659-4b77-ae06-0aa2e272baa5
 483dd871-8ccf-402d-971b-9f17c4615a8a
+
+# --- batch 2 (session Nov-14) ---
+d7471f1d-387d-48c4-9c51-066b2003feb6
+aa3bb06f-69be-48a0-abb0-065c92612ca1
+bab7743c-ea00-4926-a1cc-ef8233a06b08
+ff3e79e8-2b70-4b50-b60b-bcd750ff88cd
+b501dcef-1270-4e22-aa91-5f41127dd76e

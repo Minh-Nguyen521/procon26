@@ -1600,7 +1600,19 @@ public:
                     if (remSteps > S / 2)
                         effMargin = std::max(effMargin, this->cfg_->F_max / 6);
                 }
-                if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin
+                // traffic-uncertainty pad: APSP costs reflect dawn roads; live
+                // opponents jam cells MID-DAY, so legs across forecast-risky
+                // paths burn extra fuel we cannot see. Pad the reserve by the
+                // leg's forecast band count (each band ~2 extra fuel) so MEETs
+                // are requested before the invisible overburn strands the
+                // patrol (live bab day-5 class of failures).
+                int jamPad = 0;
+                if (!this->oppForecast_.empty()) {
+                    long long fp = this->forecastPathPenalty(cell[a], dst);
+                    jamPad = (int)std::min<long long>(this->cfg_->F_max / 4,
+                                                      fp / 400);   // 2 x default wRoadJamRisk(200)
+                }
+                if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin + jamPad
                     && hasRefueler(types, A)) {
                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
                     fuel[a] = this->cfg_->F_max;

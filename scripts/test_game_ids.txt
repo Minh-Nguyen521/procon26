@@ -27,3 +27,10 @@ aa3bb06f-69be-48a0-abb0-065c92612ca1
 bab7743c-ea00-4926-a1cc-ef8233a06b08
 ff3e79e8-2b70-4b50-b60b-bcd750ff88cd
 b501dcef-1270-4e22-aa91-5f41127dd76e
+
+# --- ours results (Nov-14, engine 85ecf30: class-sweep + endgame SA) ---
+# aa3bb06f: 310 daily / 427 servings
+# bab7743c: 286 daily / 343 servings
+# ff3e79e8: 289 daily / 326 servings
+# b501dcef: 302 daily / 347 servings
+# d7471f1d: 286 daily / 332 servings  (p37 same board: 297/376)

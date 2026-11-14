@@ -34,3 +34,11 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # ff3e79e8: 289 daily / 326 servings
 # b501dcef: 302 daily / 347 servings
 # d7471f1d: 286 daily / 332 servings  (p37 same board: 297/376)
+
+# --- H2H results batch-2 (Nov-14): proton37 vs ours (daily/servings) ---
+# aa3bb06f: P37 320/489 | OURS 310/427
+# bab7743c: P37 319/411 | OURS 286/343
+# ff3e79e8: P37 310/378 | OURS 289/326
+# b501dcef: P37 315/382 | OURS 302/347
+# d7471f1d: P37 297/376 | OURS 286/332
+# TOTALS: P37 1561/2036 | OURS 1473/1775 (gap: -5.6% daily, -12.8% srv)

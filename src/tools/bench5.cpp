@@ -203,6 +203,7 @@ int main(int argc, char** argv) {
     if (getenv("W_CHAIN")) w.wChain = atoll(getenv("W_CHAIN"));
     if (getenv("W_DAILY")) w.wDailyChain = atoll(getenv("W_DAILY"));
     if (getenv("W_UDON")) w.wUdon = atoll(getenv("W_UDON"));
+    if (getenv("W_ROAD_JAM")) w.wRoadJamRisk = atoll(getenv("W_ROAD_JAM"));
     // end-game daily-chain targeting: on the last ENDGAME_DAYS days, boost
     // wDailyChain and/or shrink wUdon so SA/polisher favor daily chain
     // diversity over raw portions (criterion 2 >> 3). Kept env-gated for A/B.

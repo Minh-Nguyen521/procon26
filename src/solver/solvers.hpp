@@ -2480,6 +2480,46 @@ public:
     // anchor — letting SA drag the tanker meeting onto the patrol's natural
     // trajectory and cut detour fuel. Legality (reachability, timing) is
     // enforced by the evaluator/compiler exactly as for spot-cell meets.
+    // SA learns the REFUEL SCHEDULE itself: insert or drop a MEET macro on
+    // a patrol. Insertion lets SA discover mid-day refuelings greedy never
+    // requested (tank in transit while the patrol keeps harvesting);
+    // deletion lets a surplus MEET release the tanker. Feasibility is
+    // enforced downstream by Phase-2 (unconfirmed MEETs salvage the tail),
+    // so a bad insert simply scores low and gets rejected.
+    bool mutateMeetInsertRemove(Schedule& s, const int* patrol, int np,
+                                std::span<const AgentState> start,
+                                const DayInfo& day) {
+        int a = patrol[rng.below(np)];
+        int nMeet = 0;
+        for (int i = 0; i < s.len[a]; ++i)
+            if (s.macro[a][i].kind == MacroKind::MEET_REFUEL) ++nMeet;
+        if (nMeet > 0 && (rng.below(2) == 0 || s.len[a] >= MAX_MACRO)) {
+            // remove a random MEET
+            int k = (int)rng.below(nMeet);
+            for (int i = 0, seen = 0; i < s.len[a]; ++i) {
+                if (s.macro[a][i].kind != MacroKind::MEET_REFUEL) continue;
+                if (seen++ == k) {
+                    for (int j = i; j + 1 < s.len[a]; ++j) s.macro[a][j] = s.macro[a][j + 1];
+                    s.len[a]--;
+ return true;
+                }
+            }
+            return false;
+        }
+        if (s.len[a] >= MAX_MACRO) return false;
+        // insert a MEET anchored at a mid-sequence spot (never first: patrol
+        // leaves start fueled; never last-1: EOD handles the tail)
+        int pos = 1 + (int)rng.below(std::max(1, s.len[a]));
+        if (pos >= s.len[a]) pos = s.len[a];
+        int anchor = 0;
+        for (int i = 0; i < pos; ++i)
+            if (s.macro[a][i].kind == MacroKind::GOTO_SPOT) anchor = s.macro[a][i].spot;
+        for (int j = s.len[a]; j > pos; --j) s.macro[a][j] = s.macro[a][j - 1];
+        s.macro[a][pos] = {MacroKind::MEET_REFUEL, anchor, -1};
+        s.len[a]++;
+        return true;
+    }
+
     bool mutateStationCell(Schedule& s, const int* patrol, int np) {
         int a = patrol[rng.below(np)];
         int meetIdx = -1;

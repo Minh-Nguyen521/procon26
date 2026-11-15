@@ -53,3 +53,9 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # aa3bb06f (new srv): P37 320/479 | OURS 315/422 | CSTAGED 287/396
 # ff3e79e8 (new srv): P37 308/371 | OURS 288/347 | CSTAGED 242/276
 # 4-board consolidated (new srv): P37 1250/1653 | OURS 1185/1458 (-5.2% d/-11.8% srv)
+# b501dcef (new srv): P37 317/397 | OURS 302/355 | CSTAGED 230/287
+
+# === 5/5 CONSOLIDATED (new server, Nov-16) ===
+# P37:     1567 daily / 2050 srv  (avg daily 313.4, srv 410)
+# OURS:    1467 daily / 1809 srv  (avg daily 293.4, srv 361.8)  -> -6.4% d / -11.8% srv vs P37
+# CSTAGED: 1256 daily / 1586 srv  (avg daily 251.2, srv 317.2)  -> OURS beats CSTAGED 5/5 boards, +40 avg daily

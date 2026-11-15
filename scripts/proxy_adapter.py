@@ -44,7 +44,29 @@ def up(method, path, body=None):
 
 def fetch_day():
     st, d = up("GET", f"/api/game/day?game_id={urllib.parse.quote(GAME_ID)}")
-    return st, d
+
+    # hexudon sends "fuel": null for refuelers; strict official clients
+    # (proton37 DailyInfo.h .at("fuel").get<int>()) throw nlohmann
+    # out_of_range and die. Scrub nulls; guarantee integer "fuel" on every
+    # agent incl. others[].
+    def _scrub(o):
+        if isinstance(o, dict):
+            return {k: _scrub(v) for k, v in o.items() if v is not None}
+        if isinstance(o, list):
+            return [_scrub(v) for v in o]
+        return o
+
+    dd = _scrub(d)
+    if isinstance(dd, dict):
+        for ag in dd.get("agents", []) or []:
+            if isinstance(ag, dict) and "fuel" not in ag:
+                ag["fuel"] = 0
+        for o in dd.get("others", []) or []:
+            if isinstance(o, dict):
+                for a in o.get("agents", []) or []:
+                    if isinstance(a, dict) and "fuel" not in a:
+                        a["fuel"] = 0
+    return st, dd
 
 
 def build_setting():

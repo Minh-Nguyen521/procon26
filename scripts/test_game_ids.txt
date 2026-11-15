@@ -51,3 +51,5 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # bab7743c: P37 317/421 | OURS 302/370 | CSTAGED 261/353
 # (other boards wiped: c57bfe4b, 66bb1d31, 777d23b7, aedebf80, 483dd871 gone)
 # aa3bb06f (new srv): P37 320/479 | OURS 315/422 | CSTAGED 287/396
+# ff3e79e8 (new srv): P37 308/371 | OURS 288/347 | CSTAGED 242/276
+# 4-board consolidated (new srv): P37 1250/1653 | OURS 1185/1458 (-5.2% d/-11.8% srv)

@@ -45,3 +45,8 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # --- after adaptive-margin (Nov-14 evening) ---
 # bab7743c: OURS 311/387 (was 286/343; P37 319/411)
 # d7471f1d: OURS 284/340 (was 286/332; P37 297/376)
+
+# --- new-server results (Nov-15 morning, DB wiped & restored) ---
+# d7471f1d: P37 305/382 | OURS 280/319 | CSTAGED 236/274
+# bab7743c: P37 317/421 | OURS 302/370 | CSTAGED 261/353
+# (other boards wiped: c57bfe4b, 66bb1d31, 777d23b7, aedebf80, 483dd871 gone)

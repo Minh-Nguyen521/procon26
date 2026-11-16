@@ -82,7 +82,10 @@ try:
         headers=hdrs)
     d = json.load(urllib.request.urlopen(req2, timeout=10))
     teams = d.get("teams") or {}
-    for tid in ("81", "82"):
+    import os as _os
+    _me = _os.environ.get("HEXUDON_TEAM_ID")
+    _pref = [t for t in (_me, "81", "82") if t]
+    for tid in _pref:
         ags = (teams.get(tid) or {}).get("agents") or []
         if ags:
             print(len(ags)); sys.exit(0)

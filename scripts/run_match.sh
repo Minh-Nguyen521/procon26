@@ -14,6 +14,14 @@ ENV_FILE="$HERE/.env"
 set -a; source "$ENV_FILE"; set +a
 
 GAME_ID="${1:-${HEXUDON_GAME_ID:-}}"
+# team id from JWT payload (works for any team/token; no hardcoding)
+TEAM_ID=$(python3 -c "
+import base64,json,re,sys
+t=re.search(r'HEXUDON_TOKEN=([\\w.-]+)', open('$ENV_FILE').read()).group(1)
+p=t.split('.')[1]; p+='='*(-len(p)%4)
+print(json.loads(base64.urlsafe_b64decode(p))['id'])")
+export HEXUDON_TEAM_ID="$TEAM_ID"
+echo "team: $TEAM_ID"
 [ -z "$GAME_ID" ] && { echo "usage: $0 [game_id]  (or set HEXUDON_GAME_ID in .env)"; exit 1; }
 
 # --- reset practice matches (live matches ignore this; server rejects harmlessly) ---
@@ -38,18 +46,18 @@ done
 
 # --- print score (practice + live endpoints) ---
 score_of() {  # $1 = url
-  curl -s "$1" -H "Authorization: Bearer $HEXUDON_TOKEN" | python3 -c "
+  TEAM_ID="$TEAM_ID" curl -s "$1" -H "Authorization: Bearer $HEXUDON_TOKEN" | python3 -c "
 import json,sys
 try:
     d=json.load(sys.stdin)
     if 'ranking' in d:
         det=d.get('detail',{}); rk=d['ranking']
-        me=[t for t in det if t=='82']
+        me=[t for t in det if t==TEAM_ID]
         print('=== RESULT ===')
-        if '82' in rk:
-            print('RANK: #%d / %d' % (rk.index('82')+1, len(rk)))
+        if TEAM_ID in rk:
+            print('RANK: #%d / %d' % (rk.index(TEAM_ID)+1, len(rk)))
         if me:
-            x=det['82']
+            x=det[TEAM_ID]
             print('types      =', x.get('distinct_types'))
             print('dailyTypes =', x.get('cumulative_daily_types'))
             print('servings   =', x.get('total_servings'))

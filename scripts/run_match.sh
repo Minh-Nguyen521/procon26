@@ -46,7 +46,7 @@ done
 
 # --- print score (practice + live endpoints) ---
 score_of() {  # $1 = url
-  TEAM_ID="$TEAM_ID" curl -s "$1" -H "Authorization: Bearer $HEXUDON_TOKEN" | python3 -c "
+  curl -s "$1" -H "Authorization: Bearer $HEXUDON_TOKEN" | TEAM_ID="$TEAM_ID" python3 -c "
 import json,sys
 try:
     d=json.load(sys.stdin)

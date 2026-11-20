@@ -17,6 +17,7 @@
 #include "solver/solvers.hpp"
 #include "solver/config.hpp"
 #include "solver/simulator_bridge.hpp"
+#include "core/traffic_predictor.hpp"
 #include <atomic>
 #include <cstring>
 #include <chrono>
@@ -133,7 +134,8 @@ bool fetchBoard(RestClient& api, const std::string& gameId, BoardInfo& bi) {
 // team-id "82" which would silently break on any server/team change.
 std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& gameId,
                                           const GameMap& m,
-                                          const std::vector<int>& ownAgents) {
+                                          const std::vector<int>& ownAgents,
+                                          std::vector<std::vector<int>>* perTeamStops = nullptr) {
     std::vector<int> idle(m.N, 0);
     HttpResponse r = api.get("/api/game/replay?game_id=" + gameId);
     if (!r.ok2xx() || m.N <= 0) return idle;
@@ -229,17 +231,27 @@ std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& ga
         if (getenv("FORECAST_DEBUG"))
             fprintf(stderr, "[fc-dbg] team %s counted as OPPONENT (env_tid=%s)\n",
                     tid.c_str(), envTid ? envTid : "(unset)");
+        if (perTeamStops) perTeamStops->emplace_back(m.N, 0);
         for (const std::string& frame : mj::objectsInArray(team, "frames")) {
             for (const std::string& ag : mj::objectsInArray(frame, "agents")) {
                 int cell = (int)mj::num(ag, "cell", -1);
-                if (cell >= 0 && cell < m.N && m.terrain[cell] == Terrain::ROAD)
+                if (cell >= 0 && cell < m.N && m.terrain[cell] == Terrain::ROAD) {
                     idle[cell] += 1; // one frame = one step stationary on a road cell
+                    if (perTeamStops) (*perTeamStops)[perTeamStops->size() - 1][cell] += 1;
+                }
             }
         }
     }
     return idle;
 }
 
+} // namespace
+
+#include <sys/stat.h>
+#include <cstdarg>
+
+namespace {
+void mkdirIfNeeded(const char* p) { ::mkdir(p, 0755); }
 } // namespace
 
 int main() {
@@ -251,7 +263,37 @@ int main() {
         fprintf(stderr, "Missing HEXUDON_TOKEN / HEXUDON_GAME_ID (set in .env or environment)\n");
         return 1;
     }
+    // Token sanity: the curl command line single-quotes the token — a quote
+    // in it breaks the shell string entirely (phantom HTTP 0 forever).
+    if (token.find('\'') != std::string::npos || gameId.find('\'') != std::string::npos) {
+        fprintf(stderr, "[rest] token/game_id contains a single quote — refusing to run\n");
+        return 1;
+    }
     RestClient api(base, token);
+
+    // ---- per-game append-only event log (post-mortem instrument) ----
+    // Everything important (submits, resets, gates, verdicts) is mirrored here
+    // with wall-clock timestamps; survives a crash, feeds post-match analysis.
+    std::string logPath = "logs/game_" + gameId + "_" +
+                          std::to_string(time(nullptr)) + ".log";
+    FILE* glog = [&]() -> FILE* {
+        mkdirIfNeeded("logs");
+        FILE* f = fopen(logPath.c_str(), "a");
+        return f;
+    }();
+    auto logf = [&](const char* fmt, ...) {
+        if (!glog) return;
+        va_list ap; va_start(ap, fmt);
+        fprintf(glog, "[%lld] ", (long long)time(nullptr));
+        vfprintf(glog, fmt, ap);
+        fputc('\n', glog);
+        fflush(glog);
+        va_end(ap);
+    };
+    logf("boot api=%s game=%s", base.c_str(), gameId.c_str());
+    // auth sentinel: turned off on the first 401 so we only spam once and the
+    // operator gets ONE unmistakable, actionable line instead of a 5s spin.
+    bool authWarned = false;
 
     // wall-clock cap in SECONDS; 0 = unlimited (play to the end)
     std::atomic<long long> timeLimitSec{0};
@@ -259,12 +301,27 @@ int main() {
     // dayBound[d] = moment day d's window closes. The client refuses to
     // START solving a day whose window is already gone and skips ahead.
     std::vector<double> dayBound;
+    TrafficPredictor trafficPred; // init'd below once the board is loaded
 
     BoardInfo bi;
-    if (!fetchBoard(api, gameId, bi)) {
+    // startup retries: a single transient failure used to ABORT the whole
+    // match before it began. Try harder while the match clock is young.
+    bool boardOk = false;
+    for (int attempt = 1; attempt <= 5 && !boardOk; ++attempt) {
+        if (fetchBoard(api, gameId, bi)) { boardOk = true; break; }
+        fprintf(stderr, "[rest] board fetch failed (try %d/5) — retry in 5s\n", attempt);
+        if (attempt < 5) std::this_thread::sleep_for(std::chrono::seconds(5));
+    }
+    if (!boardOk) {
         fprintf(stderr, "[rest] could not load board — aborting\n");
+        logf("board fetch failed 5x — abort");
         return 1;
     }
+    logf("board loaded: %dx%d %zu spots %d days", bi.map.H, bi.map.W,
+         bi.map.spots.size(), bi.numDays);
+    // traffic predictor init: real thresholds/team-count from the board
+    trafficPred.init(bi.map.N, bi.cfg.numTeams,
+                     bi.cfg.crowdedThreshold, bi.cfg.jammedThreshold);
     printf("[rest] board: %dx%d, %zu spots, %d chains, %d days, F_max=%d, agents=%zu\n",
            bi.map.H, bi.map.W, bi.map.spots.size(), bi.map.numChains,
            bi.numDays, bi.cfg.F_max, bi.map.agentStartCells.size());
@@ -378,7 +435,9 @@ int main() {
         HttpResponse rPre = api.post("/api/game/agent-types", bodyPre);
         printf("[rest] pre-boot agent-types: HTTP %ld %s (K=%d)\n",
                rPre.status, rPre.body.substr(0, 120).c_str(), Kpre);
-        if (rPre.ok2xx() || rPre.body.find("\"ok\"") != std::string::npos) preSelectedK = Kpre;
+        if (rPre.ok2xx()
+            || (rPre.body.find("\"ok\"") != std::string::npos
+                && rPre.body.find("\"ok\":false") == std::string::npos)) preSelectedK = Kpre;
     }
 
     RuleVariant rules;
@@ -513,21 +572,29 @@ int main() {
     // main day loop: poll /day until each day is open, solve, submit, advance
     EnergyWeights wBase = scfg.energyWeights();
     wBase.roadBusyThreshold = bi.cfg.crowdedThreshold; // real server busy threshold
-    // end-game daily-chain targeting (A/B'd on 本選day2): env-gated profile,
-    // default mild (weight-boost only, no udon division — aggressive variants
-    // lost unique types on RV maps; see bench5 ENDGAME_* knobs to reproduce).
+    // end-game daily-chain targeting: swept on the 5 live H2H boards (Nov-20,
+    // see sweep_results.csv eg-* rows): wdaily 400k->800k lifted mean daily
+    // 295.8->302.6 (+7, beyond the +-15 run-noise on single boards... margin
+    // consolidated across all 5) and servings 346->377 with worst-map up too
+    // (289->296). 1.2M regressed; bias 2.0 ~ tie with 1.5 on daily, keep 1.5
+    // for uniqueness safety on RV maps (aggressive variants lost unique types
+    // historically).
     int egDays = getenv("ENDGAME_DAYS") ? atoi(getenv("ENDGAME_DAYS")) : 2;
-    long long egWDaily = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 400000;
+    long long egWDaily = getenv("ENDGAME_W_DAILY") ? atoll(getenv("ENDGAME_W_DAILY")) : 800000;
     double egBias = getenv("ENDGAME_BIAS") ? atof(getenv("ENDGAME_BIAS")) : 1.5;
     EnergyWeights w = wBase;
     int dayDone = 0;
     int submittedDay = -1;
+    static bool pendingReset = false; // server reset match: clear cached state
     // proton37-port: fuel endgame decay. Mid-match, unconsumed fuel is an
     // asset for tomorrow (fastEval penalizes deficits at scfg.fuelPenalty).
     // Near the end there IS no tomorrow: decay the penalty linearly to 0
     // over the final egDays days so the tail trades fuel for portions.
     // Env FUEL_DECAY_OFF disables for A/B.
     bool fuelDecayOn = egDays > 0 && !getenv("FUEL_DECAY_OFF");
+    static std::bitset<1024> matchMask;
+    static std::vector<AgentState> prevDayStart;
+    static DayPlan prevDayPlan;
     while (dayDone < bi.numDays) {
         if (limitHit()) return 0;
         // current-day info (409 while in agent-selection window -> wait)
@@ -545,10 +612,29 @@ int main() {
             continue;
         }
         if (!r.ok2xx()) {
+            if (r.status == 401 && !authWarned) {
+                authWarned = true; // one loud line, not a 5s-spin wall of spam
+                fprintf(stderr,
+                    "\n[rest] !!! HTTP 401 UNAUTHORIZED — token rejected/expired.\n"
+                    "    Refresh HEXUDON_TOKEN in .env (hot-reload attempt below) or get a new JWT.\n\n");
+                logf("auth 401 on /day — token expired?");
+                // hot-reload: operator can paste the fresh JWT into .env; we
+                // re-read it once per 401 episode. If it changed, swap in.
+                Env::mutableInstance().reload();
+                std::string fresh = Env::instance().get("HEXUDON_TOKEN");
+                if (fresh != token && !fresh.empty()) {
+                    token = fresh;
+                    api = RestClient(base, token);
+                    authWarned = false;
+                    printf("[rest] token HOT-RELOADED from .env\n");
+                    logf("token hot-reloaded");
+                }
+            }
             fprintf(stderr, "[rest] day info: HTTP %ld — retry in 5s\n", r.status);
             std::this_thread::sleep_for(std::chrono::seconds(5));
             continue;
         }
+        if (r.status == 401) authWarned = false; // recovered: re-arm the warning
         const std::string& d = r.body;
         long long serverDay = mj::num(d, "day", -1);
         if (serverDay < 0) {
@@ -565,9 +651,42 @@ int main() {
             break;
         }
         if ((int)serverDay == submittedDay) {
-            // already submitted for this day: wait for the next one
+            // Reset sentinel: the server day should only equal submittedDay
+            // right after a successful submit — a LONG dwell here (or the
+            // server's days_submitted reset) means the match was RESET to an
+            // earlier day. Check once per dwell to stay cheap.
+            static int dwell = 0;
+            if (++dwell >= 15) { // ~30s dwelling on the same submitted day
+                dwell = 0;
+                HttpResponse st = api.get("/api/game/state?game_id=" + gameId);
+                long long sub = st.ok2xx() ? mj::num(st.body, "days_submitted", -2) : -2;
+                if (sub >= 0 && (int)sub < submittedDay) pendingReset = true;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            if (pendingReset) {
+                printf("[rest] RESET DETECTED: server back at day %lld (submitted=%d)"
+                       " — clearing per-match state and resyncing\n",
+                       serverDay, submittedDay);
+                logf("RESET (dwell path): server day %lld < submitted %d",
+                     serverDay, submittedDay);
+                submittedDay = -1;
+                matchMask.reset();
+                prevDayStart.clear();
+                prevDayPlan = DayPlan{};
+                pendingReset = false;
+                continue; // re-fetch the (fresh) day from scratch
+            }
             continue;
+        }
+        // The server went BACKWARDS to a day we haven't skipped: a reset
+        // landed us on a lower day than submittedDay — wipe cached state.
+        if (submittedDay >= 0 && (int)serverDay < submittedDay) {
+            printf("[rest] RESET DETECTED: server day %lld < submitted %d"
+                   " — clearing per-match state\n", serverDay, submittedDay);
+            submittedDay = -1;
+            matchMask.reset();
+            prevDayStart.clear();
+            prevDayPlan = DayPlan{};
         }
         dayDone = (int)serverDay;
         // Per-day deadline, two sources merged (earliest wins):
@@ -628,7 +747,15 @@ int main() {
             if (st.ok2xx()) steps = mj::num(st.body, "steps_today", -1);
         }
         if (steps < 0 && dayDone < (int)bi.daySteps.size()) steps = bi.daySteps[dayDone];
-        if (steps < 0) steps = mj::num(d, "steps", mj::num(d, "day_steps", 100));
+        // P1: NEVER invent a step count for a live day — a 100-step default
+        // produced oversized garbage plans. Fall back to the boot schedule's
+        // FIRST day if anything, else re-poll later.
+        if (steps < 0 && !bi.daySteps.empty()) steps = bi.daySteps[0];
+        if (steps <= 0) {
+            fprintf(stderr, "[rest] day %d: no trustworthy step count — re-poll\n", dayDone);
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            continue;
+        }
         // positions & fuel: /day serves "agents":[{"kind":0,"pos":558,"fuel":468},...]
         // (fallback: legacy "positions"/"fuel" arrays)
         {
@@ -643,6 +770,7 @@ int main() {
                         size_t eo = d.find('{', i);
                         if (eo == std::string::npos || eo > cb2) break;
                         size_t ec = d.find('}', eo);
+                        if (ec == std::string::npos) break; // guard: unterminated object
                         long long kind = mj::num(d.substr(eo, ec - eo + 1), "kind", -1);
                         pos.push_back(mj::num(d.substr(eo, ec - eo + 1), "pos", -1));
                         fuel.push_back(kind == 0 ? mj::num(d.substr(eo, ec - eo + 1), "fuel", bi.cfg.F_max) : 0);
@@ -660,14 +788,16 @@ int main() {
                 // semantics differ by role) and every plan 409s. Sync.
                 {
                     size_t ob2 = d.find('[', pa);
+                    if (ob2 != std::string::npos) {
                     std::vector<long long> kinds;
                     size_t i = ob2;
                     while (true) {
                         size_t eo2 = d.find('{', i);
                         if (eo2 == std::string::npos) break;
                         size_t cbx = d.find(']', ob2);
-                        if (eo2 > cbx) break;
+                        if (cbx == std::string::npos || eo2 > cbx) break;
                         size_t ec2 = d.find('}', eo2);
+                        if (ec2 == std::string::npos) break;
                         kinds.push_back(mj::num(d.substr(eo2, ec2 - eo2 + 1), "kind", -1));
                         i = ec2 + 1;
                     }
@@ -686,11 +816,23 @@ int main() {
                                    std::count(kinds.begin(), kinds.end(), 0));
                         }
                     }
+                    }
                 }
+                // Bounds-validate server positions/fuel BEFORE solver intake:
+                // a garbage pos (parse miss -> -1) would index APSP/terrain
+                // out of bounds; a bogus fuel corrupts the fuel model.
+                bool posValid = true;
+                for (int a = 0; a < A; ++a)
+                    if (pos[a] < 0 || pos[a] >= bi.map.N) { posValid = false; break; }
+                if (!posValid) {
+                    fprintf(stderr, "[rest] day %d: agent position out of bounds"
+                                     " — skipping state sync this poll\n", dayDone);
+                } else {
                 for (int a = 0; a < A; ++a) states[a].cell = (int)pos[a];
                 for (int a = 0; a < A; ++a)
                     if (types[a] == AgentType::PATROL && fuel[a] >= 0)
-                        states[a].fuel = (int)fuel[a];
+                        states[a].fuel = (int)fmin(fuel[a], bi.cfg.F_max);
+                }
             } else {
                 fprintf(stderr, "[rest] WARN: parsed %zu agent positions (expected %d)\n", pos.size(), A);
             }
@@ -762,9 +904,6 @@ int main() {
         // Replay YESTERDAY's accepted plan from yesterday's start states to
         // accumulate which chains the whole MATCH has collected. Drives the
         // solver's criterion-1 bonus (see SolverBase::matchCollected_).
-        static std::bitset<1024> matchMask;
-        static std::vector<AgentState> prevDayStart;
-        static DayPlan prevDayPlan;
         static DayInfo prevDayInfo;
         if (!prevDayStart.empty() && dayDone > 0) {
             CoreSimulator cs;
@@ -821,6 +960,7 @@ int main() {
         }
         bool heldNeedsSubmit = false; // set by hold-anchor; cleared on any submit
         bool holdSubmitNow = false;   // submit-paced venue: defer mid-pipeline
+        bool daySubmittedOk = false;  // became true iff some submit was ACCEPTED
         // submits (each one ADVANCES the day instantly) to the single
         // end-of-pipeline safety-net submit carrying the fully improved plan.
         auto submitPlan = [&](const DayPlan& plan) -> bool {
@@ -871,12 +1011,35 @@ int main() {
                     return false;
                 }
             }
-            HttpResponse sr = api.post(actionsEp, body);
-            printf("[rest] day %d submit: HTTP %ld %s\n", dayDone, sr.status, sr.body.substr(0, 200).c_str());
-            bool ok = sr.ok2xx() || sr.body.find("\"ok\"") != std::string::npos;
-            if (!ok) fprintf(stderr, "[rest] rejected body (len %zu): %s\n", body.size(),
-                             body.substr(0, 600).c_str());
-            else prevDayPlan = plan; // remember the ACCEPTED plan for mask replay
+            HttpResponse sr;
+            bool ok = false;
+            // P0 retry: transient transport errors (status 0) and 5xx are
+            // retriable; 4xx means the payload/window is wrong — never retry
+            // (a 409 here simply means the day rolled over; 400/422 = bug).
+            for (int attempt = 1; attempt <= 3 && !ok; ++attempt) {
+                sr = api.post(actionsEp, body);
+                printf("[rest] day %d submit (try %d): HTTP %ld %s\n", dayDone, attempt,
+                       sr.status, sr.body.substr(0, 200).c_str());
+                ok = sr.ok2xx()
+                     || (sr.body.find("\"ok\"") != std::string::npos
+                         && sr.body.find("\"ok\":false") == std::string::npos);
+                if (!ok && attempt < 3) {
+                    if (sr.status >= 400 && sr.status < 500 && sr.status != 408 && sr.status != 429)
+                        break; // permanent rejection: retrying can't help
+                    if (dayDeadline > 0 && time(nullptr) + 3 > dayDeadline) break;
+                    fprintf(stderr, "[rest] submit retry in 3s\n");
+                    std::this_thread::sleep_for(std::chrono::seconds(3));
+                }
+            }
+            if (!ok) {
+                fprintf(stderr, "[rest] rejected body (len %zu): %s\n", body.size(),
+                        body.substr(0, 600).c_str());
+                logf("day %d submit REJECTED (http %ld, body len %zu): %.200s",
+                     dayDone, sr.status, body.size(), body.c_str());
+            }
+            else { prevDayPlan = plan; daySubmittedOk = true; } // accepted
+            logf("day %d submit %s (http %ld)", dayDone, ok ? "ACCEPTED" : "failed",
+                 sr.status);
             return ok;
         };
         // helper: compile + EOD patch + legality-gate a schedule into a plan
@@ -966,13 +1129,30 @@ int main() {
         {
             // forecast arrives HERE (after anchor, before beam/SA improve):
             // the beam/SA/EOD all consume it, and the anchor is already safe.
-            if (dayDone > 0) {
-                forecast = forecastOpponentRoadIdle(api, gameId, bi.map, bi.map.agentStartCells);
+            // BUT it costs a replay GET that scales with teams (5-15s on big
+            // live servers). Skip when the remaining window can't absorb it —
+            // beam/SA on stale/persistent data beat losing the day outright.
+            double remForFc = dayDeadline > 0 ? dayDeadline - time(nullptr) : 1e9;
+            bool fcAffordable = remForFc > 12.0; // replay GET + improve headroom
+            if (!fcAffordable)
+                printf("[rest] day %d forecast SKIPPED — only %.0fs left in window\n",
+                       dayDone, remForFc);
+            if (dayDone > 0 && fcAffordable) {
+                std::vector<std::vector<int>> oppTeamStops;
+                forecast = forecastOpponentRoadIdle(api, gameId, bi.map,
+                                                    bi.map.agentStartCells, &oppTeamStops);
+                // feed the traffic predictor for next-day road-state estimation
+                {
+                    std::vector<int> ownDummy(bi.map.N, 0);
+                    trafficPred.observe(dayDone, ownDummy, oppTeamStops);
+                }
                 int risky = 0;
                 for (int v = 0; v < bi.map.N; ++v)
                     if (forecast[v] > 0) ++risky;
-                if (risky > 0)
+                if (risky > 0) {
                     printf("[rest] day %d forecast: %d opponent-parked road cells\n", dayDone, risky);
+                    logf("day %d forecast: %d risky cells", dayDone, risky);
+                }
             }
         }
         {
@@ -1099,7 +1279,18 @@ int main() {
                         DayInfo tmr;
                         tmr.steps = (dayDone + 1 < (int)bi.daySteps.size())
                                         ? bi.daySteps[dayDone + 1] : day.steps;
-                        tmr.roadState = day.roadState; // unknown until tomorrow: assume today's
+                        // Tomorrow's road state: PREDICTED from observed
+                        // opponent stops (EMA model) instead of blindly
+                        // assuming today's. Falls back to today's state when
+                        // no opponent data has been seen yet (day-1 anchor).
+                        {
+                            std::vector<int> knownWin(bi.map.N, 0);
+                            tmr.roadState = trafficPred.predictRoadState(knownWin);
+                            bool predClr = true;
+                            for (RoadState rs : tmr.roadState)
+                                if (rs != RoadState::CLEAR) { predClr = false; break; }
+                            if (predClr) tmr.roadState = day.roadState; // no signal yet
+                        }
                         long long laCur = ra.lookaheadEnergy(day, states, sched, types, tmr, w);
                         long long laNew = ra.lookaheadEnergy(day, states, polished, types, tmr, w);
                         double disc = 0.5; // continuation discount
@@ -1128,7 +1319,10 @@ int main() {
         // waits for the server's day counter to advance instead of re-solving
         // the same day from scratch (live 58924333 wasted 3 full pipelines
         // re-processing day 0 while the server was still on it).
-        submittedDay = dayDone;
+        // Only mark on a CONFIRMED accepted submit (or a deliberate day
+        // skip above): an earlier rejected submit stays retryable — the
+        // day-gate (server already advanced) still protects against dupes.
+        if (daySubmittedOk) submittedDay = dayDone;
 
         // wait for the server's day clock to advance before re-polling.
         // SHORT poll (not 0.8*daySeconds): the long blind sleep was measured

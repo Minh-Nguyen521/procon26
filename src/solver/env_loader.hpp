@@ -45,6 +45,11 @@ public:
         static Env e; // loads .env once
         return e;
     }
+    static Env& mutableInstance() { return const_cast<Env&>(instance()); }
+    // re-read .env from disk (hot-reload path, e.g. after a 401 when the
+    // operator pastes a fresh JWT); real env vars still override, so a reload
+    // can only help when the value lives in the FILE.
+    void reload() { vars_ = loadDotEnv(); }
     // real env overrides .env
     std::string get(const std::string& key, const std::string& fallback = "") const {
         const char* v = getenv(key.c_str());

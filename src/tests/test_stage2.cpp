@@ -213,12 +213,15 @@ static void testRefill() {
     }
     // Patrol MOVE xuyên qua ô có refuel: KHÔNG nạp ở BOTH_IDLE.
     // Refuel đứng yên tại ô 1 (0,1). Patrol (0,0) MOVE 1 (1 step? Plain = 2 step).
+    // NOTE: mặc định RuleVariant.refill hiện là PRESENT_AT_STEP (xác nhận live
+    // 2026-11-08) — test này pin hành vi BOTH_IDLE bằng cách set cờ tường minh.
     {
+        RuleVariant rvBothIdle = env.rules; rvBothIdle.refill = RefillMode::BOTH_IDLE;
         std::vector<AgentState> st = {{0, 5, AgentType::PATROL}, {1, 0, AgentType::REFUEL}};
         DayPlan p;
         p.perAgent.push_back({{Action::MOVE, 1, 0}, {Action::MOVE, 2, 0}});
         p.perAgent.push_back({{Action::WAIT, 0, 20}});
-        auto r = simulateDay(env.map, env.grid, env.rules, env.cfg, env.day, st, p);
+        auto r = simulateDay(env.map, env.grid, rvBothIdle, env.cfg, env.day, st, p);
         // Patrol qua ô 1 trong [0,2) đang moving; refuel đứng yên. BOTH_IDLE: không nạp.
         // (0,0)->(0,1) 2 step fuel 1. Sau đó (0,1)->(1,1)? ô 4: fuel 1. Fuel=5-1-1=3.
         CHECK(r.ok && r.endStates[0].fuel == 3, "BOTH_IDLE: di qua khong nap");

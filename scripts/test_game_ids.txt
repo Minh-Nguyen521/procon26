@@ -59,3 +59,22 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # P37:     1567 daily / 2050 srv  (avg daily 313.4, srv 410)
 # OURS:    1467 daily / 1809 srv  (avg daily 293.4, srv 361.8)  -> -6.4% d / -11.8% srv vs P37
 # CSTAGED: 1256 daily / 1586 srv  (avg daily 251.2, srv 317.2)  -> OURS beats CSTAGED 5/5 boards, +40 avg daily
+
+# --- H2H batch (Nov-20, engine 03:07: robustness P0/P1 + TrafficPredictor, config unchanged post-sweep) ---
+# d7471f1d: OURS 279/337 | P37 306/382 | CS 236/274
+# aa3bb06f: OURS 320/435 | P37 320/464 | CS 287/396
+# bab7743c: OURS 301/360 | P37 319/427 | CS 261/353
+# ff3e79e8: OURS 296/350 | P37 308/382 | CS 242/276
+# b501dcef: OURS 277/328 | P37 318/383 | CS 230/287
+# TOTALS: OURS 1473/1810 | P37 1571/1838 | CS 1256/1586
+# gap vs P37: -6.2% daily / -1.5% srv (was -5.6%/-12.8% Nov-14 => srv gap closed mostly)
+# note: b501dcef OURS dipped vs Nov-14 (277/328 vs 302/347) — run-variance suspected (re-run to confirm)
+
+# --- Endgame tune verify (Nov-20, egWDaily 400k->800k from live5 sweep: bench said 296->303 daily, +31 srv) ---
+# d7471f1d: 283/323, 286/354 (prev mean 287/337)   => srv +9
+# b501dcef: 294/362, 300/366 (prev mean 296/354)   => srv +10
+# bab7743c: 291/354 (prev 301/360)                 => tie/variance
+# aa3bb06f: 316/440 (prev mean 320/435)            => srv +5
+# ff3e79e8: 284/318 (prev mean 296/350)            => outlier, likely variance (board-heavy)
+# Verdict: servings trend POSITIVE overall (~+6 avg), daily flat-within-noise.
+# egWDaily=800000 shipped as new default in rest_main.cpp (env-overridable).

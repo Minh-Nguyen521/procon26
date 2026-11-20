@@ -204,6 +204,7 @@ int main(int argc, char** argv) {
     if (getenv("W_DAILY")) w.wDailyChain = atoll(getenv("W_DAILY"));
     if (getenv("W_UDON")) w.wUdon = atoll(getenv("W_UDON"));
     if (getenv("W_ROAD_JAM")) w.wRoadJamRisk = atoll(getenv("W_ROAD_JAM"));
+    if (getenv("W_ROAD_STOPS")) w.wRoadStops = atoll(getenv("W_ROAD_STOPS"));
     // end-game daily-chain targeting: on the last ENDGAME_DAYS days, boost
     // wDailyChain and/or shrink wUdon so SA/polisher favor daily chain
     // diversity over raw portions (criterion 2 >> 3). Kept env-gated for A/B.
@@ -252,12 +253,16 @@ int main(int argc, char** argv) {
             // phase consumes the ITERATION budget independently, so this
             // ratio is what A/Bs the anchor->beam->SA split.
             int beamMs = getenv("BEAM_MS") ? atoi(getenv("BEAM_MS")) : 300;
+            // beam params env-gated (was hardcoded 64/6): lets the sweep
+            // harness A/B beam_width / beam_branch offline.
+            int bw = getenv("BEAM_WIDTH") ? atoi(getenv("BEAM_WIDTH")) : 64;
+            int bb = getenv("BEAM_BRANCH") ? atoi(getenv("BEAM_BRANCH")) : 6;
             TimeManager tmB; tmB.start(std::chrono::milliseconds(beamMs));
             BeamSearch<CoreSimulator> bs(map,grid,rules,cfg,ap);
             bs.weights_=w; bs.setFuelPenalty(fpToday); bs.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) bs.setMatchCollected(matchMask);
             DayEvaluation bev;
-            Schedule bsc = bs.run(states, day, types, sched, 64, 6, tmB, bev);
+            Schedule bsc = bs.run(states, day, types, sched, bw, bb, tmB, bev);
             if (bev.valid && (!ev.valid || bev.energy > ev.energy)) { ev=bev; sched=bsc; beamSched = bsc; }
         }
         if (ev.valid) {

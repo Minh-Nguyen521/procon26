@@ -1569,6 +1569,58 @@ public:
                             progress = true;
                             continue;
                         }
+                        // DRY-DAWN CRAWL (debate Fix#1): no affordable SPOT at
+                        // all (fuel too low for every leg) — the ff3e79e8 day-6
+                        // freeze signature (entered 9/11, sat all day, 11
+                        // types). Walk hop-by-hop toward the nearest refueler's
+                        // spawn until one hop short of empty, park there, and
+                        // request the rendezvous with a CELL override (m.cell
+                        // honored by compile Phase-1/fastEval/mutateStationCell).
+                        // Strictly better than freezing: the agent was worth 0
+                        // types today; any refilled remainder is pure upside.
+                        // Env: FUEL_CRAWL=0 disables (A/B gate).
+                        if (near < 0 && sched.len[a] < MAX_MACRO - 1
+                            && !(getenv("FUEL_CRAWL")
+                                 && atoi(getenv("FUEL_CRAWL")) == 0)) {
+                            int rc = -1, rd = INT_MAX;
+                            for (int r = 0; r < A; ++r)
+                                if (types[r] == AgentType::REFUEL) {
+                                    int d2 = this->ap_->steps(cell[a], start[r].cell);
+                                    if (d2 >= 0 && d2 < rd) { rd = d2; rc = start[r].cell; }
+                                }
+                            if (rc >= 0 && rc != cell[a]) {
+                                int u = cell[a], parked = u, walked = 0, f = fuel[a];
+                                while (u != rc) {
+                                    int h = this->ap_->hop(u, rc);
+                                    if (h < 0 || h == u) break;
+                                    // cost is priced by the DEPARTING cell u
+                                    int cf = this->grid_->cost(u, RoadState::CLEAR).second;
+                                    // stop one hop short of draining the tank
+                                    if (cf > f - 1 && cf > 0) break;
+                                    f -= cf; u = h; ++walked;
+                                    parked = h;
+                                }
+                                if (parked != cell[a] && t[a] + walked + 1 <= S) {
+                                    // rendezvous feasibility from refueler start
+                                    bool rr = false;
+                                    for (int r = 0; r < A && !rr; ++r)
+                                        if (types[r] == AgentType::REFUEL) {
+                                            int eta = this->ap_->steps(start[r].cell, parked);
+                                            if (eta >= 0 && eta <= t[a] + walked + 1) rr = true;
+                                        }
+                                    if (rr) {
+                                        sched.macro[a][sched.len[a]++] =
+                                            {MacroKind::MEET_REFUEL, 0, (int16_t)parked};
+                                        t[a] += walked + 1;
+                                        cell[a] = parked;
+                                        fuel[a] = this->cfg_->F_max;
+                                        credit[a] += 1;
+                                        progress = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                     }
                     // no recovery possible: exclude from further selection
                     done[a] = true;

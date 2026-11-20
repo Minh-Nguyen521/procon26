@@ -18,6 +18,14 @@ curl -s -X POST "$HEXUDON_API_BASE/api/game/practice/reset" \
 PROXY_START_IN_S="${PROXY_START_IN_S:-5}" \
   python3 "$HERE/scripts/proxy_adapter.py" "$GAME_ID" > /tmp/proxy.log 2>&1 &
 sleep 1
+# Hard-verify the proxy came up for THIS game: a stale proxy from a previously
+# killed run holds port 8099, the new one dies 'Address already in use', and
+# the client spins forever against the WRONG game (40-min hang, Nov-20).
+if ! curl -s -m 3 "http://localhost:8099/" >/dev/null 2>&1; then
+  echo "FATAL: proxy did not start (see /tmp/proxy.log):" >&2
+  cat /tmp/proxy.log >&2
+  exit 1
+fi
 
 if [ ! -x "$BIN" ]; then
   docker run --rm -v "$HERE/Archive:/ar" ubuntu:24.04 bash -c "

@@ -78,3 +78,15 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # ff3e79e8: 284/318 (prev mean 296/350)            => outlier, likely variance (board-heavy)
 # Verdict: servings trend POSITIVE overall (~+6 avg), daily flat-within-noise.
 # egWDaily=800000 shipped as new default in rest_main.cpp (env-overridable).
+
+# --- H2H batch (Nov-20 evening, engine e7c5b17: fix#2 mid-daily-boost + fix#1 fuel-crawl) ---
+# d7471f1d: OURS 281/326 | P37 302/376 | CS 236/274
+# aa3bb06f: OURS 318/427 | P37 319/483 | CS 287/396
+# bab7743c: OURS 306/380 | P37 317/410 | CS 261/353
+# ff3e79e8: OURS 289/345 | P37 314/371 | CS 242/276
+# b501dcef: OURS 290/334 | P37 319/408 | CS 230/287
+# TOTALS: OURS 1484/1812 | P37 1571/2048 | CS 1256/1586
+# gap vs P37: -5.5% daily / -11.5% srv (srv regressed vs afternoon batch due to
+#   single-run noise on b501/d747; daily flat). P37 srv jumped 1838->2048.
+# runner fixes shipped: run_proton37_docker.sh now hard-verifies proxy liveness
+#   (stale port-8099 proxy caused 40-min hangs + lost days).

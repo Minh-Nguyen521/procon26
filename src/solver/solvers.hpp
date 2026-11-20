@@ -1732,6 +1732,14 @@ template<SimulatorLike SimT>
 struct BeamSearch : SolverBase<SimT> {
     using SolverBase<SimT>::SolverBase;
 
+    // pending-lookahead discount for nodeScore (BEAM_LAMBDA env). Default 0.5:
+    // paired live5 A/B λ∈{0,0.5,0.9}xW∈{64,256} — 0.5 best (+25 daily vs legacy
+    // at W256; 0.9 over-commits to distant chains, W8-L6 flat/negative).
+    double lambda_ = [](){
+        const char* e = getenv("BEAM_LAMBDA");
+        return e ? atof(e) : 0.5;
+    }();
+
     struct alignas(64) BeamNode {
         std::array<int16_t, MAX_AGENTS> cell{};
         std::array<int16_t, MAX_AGENTS> fuel{};
@@ -1745,12 +1753,31 @@ struct BeamSearch : SolverBase<SimT> {
         int active = 0;        // bitset of agents still expandable
         Schedule sched{};
         std::array<AgentType, MAX_AGENTS> types{};
+        // P37 pending-lookahead port: the value of each agent's last macro is
+        // BANKED (counted in dayChains/portions) at ARRIVAL time, but siblings
+        // are compared at the beam FRONTIER (min active t) — a patrol flying to
+        // a far chain looks identical to one dawdling near cheap spots until
+        // it lands. Record each agent's last in-flight gain to discount it in
+        // the rank score (state.cpp:363-396 equivalent). pendT<0 = banked.
+        std::array<long long, MAX_AGENTS> pendG{};
+        std::array<int16_t, MAX_AGENTS> pendT{};
     };
 
     // Incremental node score: mirrors EnergyWeights without simulation.
     [[gnu::always_inline]] inline long long nodeScore(const BeamNode& n) const {
-        return (long long)n.dayChains.count() * 1000000
-             + (long long)n.portions * 1000;
+        long long s = (long long)n.dayChains.count() * 1000000
+                    + (long long)n.portions * 1000;
+        // discounted in-flight value (BEAM_LAMBDA, default 0 = legacy)
+        if (lambda_ > 0) {
+            int ft = INT16_MAX;
+            for (int k = 0; k < MAX_AGENTS; ++k)
+                if (n.active & (1 << k)) { if (n.t[k] < ft) ft = n.t[k]; }
+            if (ft < INT16_MAX)
+                for (int k = 0; k < MAX_AGENTS; ++k)
+                    if ((n.active & (1 << k)) && n.pendT[k] > ft)
+                        s += (long long)(lambda_ * n.pendG[k]);
+        }
+        return s;
     }
 
     Schedule run(std::span<const AgentState> start, const DayInfo& day,
@@ -1834,6 +1861,14 @@ struct BeamSearch : SolverBase<SimT> {
                     child.dayChains.set(spots[si].chain);
                     child.claimed.set(si);
                     child.portions++;
+                    // pending-lookahead bookkeeping: this macro's gain banks at
+                    // arrival child.t[a]; remember it until then (discounted
+                    // in nodeScore while pendT > frontier time).
+                    if (lambda_ > 0) {
+                        child.pendG[a] = node.dayChains.test(spots[si].chain)
+                            ? 1000 : 1000000; // chain-new vs portion-only gain
+                        child.pendT[a] = child.t[a];
+                    }
                     child.score = nodeScore(child);
                     if (child.sched.len[a] >= MAX_MACRO) child.active &= ~(1 << a);
                     if (child.t[a] >= S) child.active &= ~(1 << a);

@@ -2133,7 +2133,22 @@ struct Annealer : SolverBase<SimT> {
             bool accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
             if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains;
                          curFast_ = fe.energy; }
-            if (ev.energy > bestEv.energy) {
+            // Item 2 rider (lex-strict): resolve EQUAL energies
+            // lexicographically so equal-energy moves that gain a chain are
+            // always adopted. Default OFF — paired live5 A/B showed flat-to-
+            // negative (W7-L8, -15 daily, -118 portions): scalar weights
+            // apparently already order ties well. HEX_LEX_STRICT=1 enables.
+            static const bool lexOn = [](){
+                const char* e = getenv("HEX_LEX_STRICT");
+                return e && atoi(e) == 1;
+            }();
+            bool adopt;
+            if (ev.energy == bestEv.energy && lexOn)
+                adopt = ev.dayChains.count() > bestEv.dayChains.count()
+                     || (ev.dayChains.count() == bestEv.dayChains.count()
+                         && ev.portions > bestEv.portions);
+            else adopt = ev.energy > bestEv.energy;
+            if (adopt) {
                 bestEv = ev;
                 best = cand;
                 sinceBest = 0;
@@ -2306,9 +2321,9 @@ private:
     // Destroy ops diversify solution structure; repair uses regret-2 insertion
     // (insert the spot whose BEST placement loses the least vs 2nd-best first).
     // Adaptive weights: every W-window, ops that produced improvements gain.
-    static constexpr int N_OPS = 4; // destroy ops
-    long long opScore_[N_OPS] = {1,1,1,1};   // adaptive success score
-    long long opUsed_[N_OPS]  = {1,1,1,1};
+    static constexpr int N_OPS = 5; // destroy ops
+    long long opScore_[N_OPS] = {1,1,1,1,1};   // adaptive success score
+    long long opUsed_[N_OPS]  = {1,1,1,1,1};
 
     int pickOp() {
         long long tot = 0;
@@ -2375,12 +2390,58 @@ private:
         return true;
     }
     // Destroy #3 — PATROL-FREEZE: clear ALL macros of one patrol (full re-route).
-    bool destroyFreezePatrol(Schedule& s, const int* patrol, int np) {
-        int a = patrol[rng.below(np)];
-        if (s.len[a] == 0) return false;
-        s.len[a] = 0;
-        return true;
-    }
+     bool destroyFreezePatrol(Schedule& s, const int* patrol, int np) {
+         int a = patrol[rng.below(np)];
+         if (s.len[a] == 0) return false;
+         s.len[a] = 0;
+         return true;
+     }
+     // Item 2 (debate hybrid): destroy DOUBLY-COVERED chains — remove all but
+     // one visit of every chain covered >=2x today ACROSS patrols (keeping
+     // each chain's cheapest-position visit), freeing the redundant legs for
+     // repairRegret2 to redistribute toward uncovered chains / portions.
+     // Targets the measured failure mode: cover-bound says 32/32 feasible,
+     // we strand steps re-serving known chains while 1-3 sit unvisited.
+     bool destroyDoublyCovered(Schedule& s, const int* patrol, int np,
+                               std::span<const AgentState> start) {
+         if (np <= 0) return false;
+         const auto& spots = this->map_->spots;
+         // count chain covers + pick each chain's keeper (earliest = cheapest
+         // position heuristic: keep the visit closest to that patrol's start)
+         int cnt[1024] = {0};
+         for (int k = 0; k < np; ++k) {
+             int a = patrol[k];
+             for (int i = 0; i < s.len[a]; ++i)
+                 if (s.macro[a][i].kind == MacroKind::GOTO_SPOT)
+                     ++cnt[spots[s.macro[a][i].spot].chain];
+         }
+         bool anyDbl = false;
+         for (int c = 0; c < 1024; ++c) if (cnt[c] >= 2) { anyDbl = true; break; }
+         if (!anyDbl) return false;
+         // compact each patrol: drop visits to doubled chains except the
+         // FIRST occurrence encountered from that patrol's start (positional
+         // cheapness proxy; regret-2 re-services the remainder anyway)
+         bool keptChain[1024] = {false}; // keeper decided globally in scan order
+         for (int k = 0; k < np; ++k) {
+             int a = patrol[k];
+             int w = 0;
+             for (int i = 0; i < s.len[a]; ++i) {
+                 const Macro& m = s.macro[a][i];
+                 bool drop = false;
+                 if (m.kind == MacroKind::GOTO_SPOT) {
+                     int ch = spots[m.spot].chain;
+                     if (cnt[ch] >= 2) {
+                         if (keptChain[ch]) drop = true;
+                         else keptChain[ch] = true;
+                     }
+                 }
+                 if (!drop) s.macro[a][w++] = m;
+             }
+             s.len[a] = w;
+         }
+         (void)start;
+         return true;
+     }
     // Repair — REGRET-2 INSERTION: repeatedly insert the not-yet-visited spot
     // with the largest (2nd-best-cost - best-cost) margin into its best slot.
     // Uses APSP detour estimates only; final legality via evalSchedule.
@@ -2448,7 +2509,11 @@ private:
         if (op == 0) ok = destroyRandomSpots(out, patrol, np, numSpots);
         else if (op == 1) ok = destroyRelated(out, patrol, np);
         else if (op == 2) ok = destroyWorst(out, patrol, np);
-        else ok = destroyFreezePatrol(out, patrol, np);
+        else if (op == 3) ok = destroyFreezePatrol(out, patrol, np);
+        else ok = (getenv("HEX_ALNS_DBL")
+                    && atoi(getenv("HEX_ALNS_DBL")) == 1)
+                ? destroyDoublyCovered(out, patrol, np, start)
+                : destroyFreezePatrol(out, patrol, np);
         if (!ok) { opUsed = -1; return false; }
         if (!repairRegret2(out, patrol, np, numSpots, start, day)) { opUsed = -1; return false; }
         opUsed = op;

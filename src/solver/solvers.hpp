@@ -478,6 +478,12 @@ struct EndOfDayOptimizer {
     const HexGrid* grid = nullptr;
     const GameMap* map = nullptr;
     const Config* cfg = nullptr;
+    // P37 PARK-brand port (patch 1b): per-spot brand-freshness bonus vector
+    // (1 = chain not yet in matchMask). Nullptr disables. Bonus is scaled
+    // against stock*100 so a stocked fresh-brand spot outranks a stocked
+    // known-brand one, but distance still dominates among same-tier spots.
+    const std::vector<uint8_t>* spotBrandFresh = nullptr;
+    static constexpr int BRAND_BONUS = 120; // ~1.2 extra stock-units
 
     int spotAtCell(int cell) const {
         for (size_t si = 0; si < map->spots.size(); ++si)
@@ -565,6 +571,12 @@ struct EndOfDayOptimizer {
                 int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
                 int score = stock * 100 - d
                           - 40 * tomorrowJamRisk(map->spots[si].cell) * std::max(1, 4 - d);
+                // P37 PARK-brand port: fresh (match-uncollected) brand spot
+                // is worth extra tomorrow-dawn credit (its dawn serve banks a
+                // NEW chain for criterion 1 AND counts for criterion 2).
+                if (spotBrandFresh && !spotBrandFresh->empty()
+                    && (*spotBrandFresh)[si])
+                    score += BRAND_BONUS;
                 if (starved && tankerReach >= 0) {
                     // penalty grows with distance BEYOND the tanker's reach:
                     // parking there risks another dawn-starved dead day.

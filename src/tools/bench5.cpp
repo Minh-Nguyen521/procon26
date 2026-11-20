@@ -379,11 +379,33 @@ int main(int argc, char** argv) {
                 DayPlan patched = plan;
                 EndOfDayOptimizer eod;
                 eod.ap=&ap; eod.grid=&grid; eod.map=&map; eod.cfg=&cfg;
+                // STOCK FIX (mirror rest_main 1a): post-harvest remaining
                 std::vector<int> stock(map.spots.size());
                 for (size_t si = 0; si < map.spots.size(); ++si)
                     stock[si] = map.spots[si].maxStock;
+                {
+                    SimResult rPre = cs.simulate(map, grid, rules, cfg, day, states, plan);
+                    if (rPre.ok)
+                        for (const HarvestEntry& h : rPre.harvest)
+                            if (h.spot >= 0 && h.spot < (int)stock.size())
+                                stock[h.spot] = std::max(0, stock[h.spot] - 1);
+                }
+                // patch 1b mirror: brand-fresh park bonus from match mask
+                if (!getenv("PARK_BRAND_OFF")) {
+                    static std::vector<uint8_t> bf;
+                    bf.assign(map.spots.size(), 0);
+                    for (size_t si = 0; si < map.spots.size(); ++si)
+                        bf[si] = matchMask.test(map.spots[si].chain) ? 0 : 1;
+                    eod.spotBrandFresh = &bf;
+                }
                 if (!getenv("NO_EOD"))                 eod.apply(day, states, stock, dayNo >= (int)allDays.size(), patched);
                 if (cs.simulate(map, grid, rules, cfg, day, states, patched).ok) plan = patched;
+            }
+            if (!getenv("PTH_OFF") && !getenv("NO_EOD")) {
+                // patch 1c mirror: PTH default-ON (was opt-in PATROL_TAIL)
+                PatrolTailHarvest pth;
+                pth.ap=&ap; pth.grid=&grid; pth.map=&map; pth.cfg=&cfg;
+                pth.apply(day, states, types, rules, plan, cs);
             }
             if (getenv("SUPPLIER_TAIL")) {
                 // Kyogi SupplierTail port: refueler's trailing idle -> walk to

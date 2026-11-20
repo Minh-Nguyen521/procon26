@@ -1068,10 +1068,30 @@ int main() {
                 DayPlan patched = out;
                 EndOfDayOptimizer eod;
                 eod.ap = apToday; eod.grid = &grid; eod.map = &bi.map; eod.cfg = &bi.cfg;
+                // STOCK FIX (debate patch 1a): rank parking spots by REMAINING
+                // stock (maxStock minus what this plan already harvests), not
+                // raw maxStock — the old signal parked agents on emptied spots,
+                // wasting the P37-style dawn-serve.
                 std::vector<int> stock(bi.map.spots.size());
-                for (size_t si = 0; si < bi.map.spots.size(); ++si) stock[si] = bi.map.spots[si].maxStock;
+                for (size_t si = 0; si < bi.map.spots.size(); ++si)
+                    stock[si] = bi.map.spots[si].maxStock;
+                {
+                    CoreSimulator csPre;
+                    SimResult rPre = csPre.simulate(bi.map, grid, rules, bi.cfg,
+                                                    day, states, out);
+                    if (rPre.ok)
+                        for (const HarvestEntry& h : rPre.harvest)
+                            if (h.spot >= 0 && h.spot < (int)stock.size())
+                                stock[h.spot] = std::max(0, stock[h.spot] - 1);
+                }
                 // exploit #1: bias overnight positioning away from roads the
                 // opponents are predicted to jam tomorrow (replay forecaster)
+                // patch 1b: brand-fresh vector for the park score (P37 PENDING_BRAND)
+                static std::vector<uint8_t> brandFresh;
+                brandFresh.assign(bi.map.spots.size(), 0);
+                for (size_t si = 0; si < bi.map.spots.size(); ++si)
+                    brandFresh[si] = matchMask.test(bi.map.spots[si].chain) ? 0 : 1;
+                if (!getenv("PARK_BRAND_OFF")) eod.spotBrandFresh = &brandFresh;
                 eod.apply(day, states, stock, dayDone + 1 >= bi.numDays, patched,
                           forecast.data(), bi.cfg.jammedThreshold);
                 CoreSimulator cs;
@@ -1087,6 +1107,19 @@ int main() {
                     sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
                     sto.cfg = &bi.cfg;
                     if (sto.apply(day, states, types, rules, tail, cs)
+                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
+                        out = tail;
+                }
+                // patch 1c: PatrolTailHarvest was bench5-only dead code in
+                // the live pipeline. It sweeps idle tail steps onto stocked
+                // spots — strictly adds portions (never disturbs macros), so
+                // it can never trip the strict-lex submit gate. PTH_OFF kills.
+                if (!getenv("PTH_OFF") && dayDone + 1 < bi.numDays) {
+                    DayPlan tail = out;
+                    PatrolTailHarvest pth;
+                    pth.ap = apToday; pth.grid = &grid; pth.map = &bi.map;
+                    pth.cfg = &bi.cfg;
+                    if (pth.apply(day, states, types, rules, tail, cs)
                         && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
                         out = tail;
                 }

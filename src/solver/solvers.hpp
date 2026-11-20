@@ -1817,26 +1817,72 @@ struct BeamSearch : SolverBase<SimT> {
                     if (node.t[k] < bestT) { bestT = node.t[k]; a = k; }
                 }
                 if (a < 0) continue;
-                // candidate next macros: top-branch spots by gain/step
-                struct Cand { int spot; long long gain; };
-                Cand cands[16]; int nC = 0;
-                for (int si = 0; si < (int)spots.size() && nC < 16; ++si) {
-                    if (node.claimed.test(si)) continue;
-                    int dst = spots[si].cell;
-                    int d = this->ap_->steps(node.cell[a], dst);
-                    if (d < 0 || node.t[a] + d > S) continue;
-                    int f = this->ap_->fuel(node.cell[a], dst);
-                    if (f > node.fuel[a]) continue;
-                    // chain-aware gain: new-day-chain dominates (objective 1&2),
-                    // repeat-chain scaled by density only
-                    long long g = node.dayChains.test(spots[si].chain)
-                                ? 100000 / (d + 1)
-                                : 100000000 / (d + 1);
-                    cands[nC++] = {si, g};
-                }
-                std::sort(cands, cands + nC, [](const Cand& x, const Cand& y){ return x.gain > y.gain; });
-                nC = std::min(nC, branch);
-                for (int c = 0; c < nC; ++c) {
+                 // candidate next macros: top-branch spots by gain/step
+                 struct Cand { int spot; long long gain; bool inj; };
+                 Cand cands[24]; int nC = 0;
+                 for (int si = 0; si < (int)spots.size() && nC < 24; ++si) {
+                     if (node.claimed.test(si)) continue;
+                     int dst = spots[si].cell;
+                     int d = this->ap_->steps(node.cell[a], dst);
+                     if (d < 0 || node.t[a] + d > S) continue;
+                     int f = this->ap_->fuel(node.cell[a], dst);
+                     if (f > node.fuel[a]) continue;
+                     // chain-aware gain: new-day-chain dominates (objective 1&2),
+                     // repeat-chain scaled by density only
+                     long long g = node.dayChains.test(spots[si].chain)
+                                 ? 100000 / (d + 1)
+                                 : 100000000 / (d + 1);
+                     cands[nC++] = {si, g, false};
+                 }
+                 // P37 brand-first injection (state.cpp:193-196 "chain chưa lấy
+                 // hôm nay:最近傍 spot LUÔN là candidate"): for every chain not
+                 // yet taken today, mark its nearest affordable spot as
+                 // injected. Injected candidates bypass the top-branch cut (they
+                 // occupy dedicated slots) so the beam never loses reachability
+                 // to a rare chain however far it is.
+                 {
+                     if (getenv("BRAND_INJECT") && atoi(getenv("BRAND_INJECT")) == 0) {
+                         // A/B off arm: keep legacy top-branch cut only
+                         nC = std::min(nC, branch);
+                     } else {
+                     bool haveChain[1024];
+                     memset(haveChain, 0, sizeof(haveChain));
+                     for (int c = 0; c < nC; ++c)
+                         if (cands[c].gain >= 100000000LL)   // already covers a new chain
+                             haveChain[spots[cands[c].spot].chain] = true;
+                     // one nearest spot per unseen chain gets injected
+                     for (int si = 0; si < (int)spots.size(); ++si) {
+                         int ch = spots[si].chain;
+                         if (node.dayChains.test(ch) || haveChain[ch]) continue;
+                         int dst = spots[si].cell;
+                         int d = this->ap_->steps(node.cell[a], dst);
+                         if (d < 0 || node.t[a] + d > S) continue;
+                         int f = this->ap_->fuel(node.cell[a], dst);
+                         if (f > node.fuel[a]) continue;
+                         // only the NEAREST spot of this chain
+                         bool nearer = false;
+                         for (int sj = 0; sj < (int)spots.size() && !nearer; ++sj) {
+                             if (spots[sj].chain != ch || node.claimed.test(sj)) continue;
+                             int dj = this->ap_->steps(node.cell[a], spots[sj].cell);
+                             if (dj >= 0 && dj < d) nearer = true;
+                         }
+                         if (nearer) continue;
+                         if (nC >= 24) break;
+                         haveChain[ch] = true;
+                         cands[nC++] = {si, 100000000LL / (d + 1), true};
+                     }
+                 }
+                 std::sort(cands, cands + nC, [](const Cand& x, const Cand& y){
+                     return x.gain > y.gain; });
+                 {   // cut: keep top `branch` plus ALL injected (up to 24)
+                     int kept = 0, seen = nC;
+                     for (int c = 0; c < nC; ++c)
+                         if (!cands[c].inj && kept >= branch) { seen = c; break; }
+                         else if (!cands[c].inj) ++kept;
+                     nC = seen;
+                 }
+                 } // BRAND_INJECT off-arm guard closed
+                 for (int c = 0; c < nC; ++c) {
                     if (nxtN >= 512) break;
                     BeamNode& child = (*nxt)[nxtN++];
                     child = node;

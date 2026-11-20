@@ -725,11 +725,25 @@ int main() {
         {
             int daysLeft = bi.numDays - (dayDone + 1);
             bool endgame = egDays > 0 && daysLeft < egDays;
+            // Criterion-2 early lock: once ~all chains have been collected
+            // at least once this MATCH (criterion 1 saturated), every further
+            // chain visit is worth exactly criterion-2 value per day — no
+            // novelty premium remains. Boost wDailyChain from THAT day on,
+            // not just the final egDays window (debate consensus Nov-20: the
+            // 2-day cliff was a top-3 cause of the proton37 dailyTypes gap).
+            // midDaily=true resumes the SAME profile as the endgame days.
+            bool midDaily = !endgame && egWDaily > 0
+                            && (int)matchMask.count() * 10
+                                   >= bi.map.numChains * 9; // >=90% C1 locked
             w = wBase;
-            if (endgame) {
+            if (endgame || midDaily) {
                 if (egWDaily > 0) w.wDailyChain = egWDaily;
-                printf("[rest] ENDGAME day %d/%d: wDailyChain=%lld bias=%.1f\n",
-                       dayDone + 1, bi.numDays, w.wDailyChain, egBias);
+                if (midDaily && !endgame)
+                    printf("[rest] day %d: C1 locked (%d/%d chains) — mid-match daily boost\n",
+                           dayDone + 1, (int)matchMask.count(), bi.map.numChains);
+                if (endgame)
+                    printf("[rest] ENDGAME day %d/%d: wDailyChain=%lld bias=%.1f\n",
+                           dayDone + 1, bi.numDays, w.wDailyChain, egBias);
             }
         }
          // exploit #1: opponent road-idle forecaster (replay of finished days).

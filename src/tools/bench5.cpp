@@ -226,7 +226,13 @@ int main(int argc, char** argv) {
         // per-day weight profile: end-game shift on the tail days
         int daysLeft = (int)allDays.size() - dayNo; // days after today
         bool endgame = EG_DAYS > 0 && daysLeft < EG_DAYS;
-        if (endgame) {
+        // mid-match daily boost (mirrors rest_main): once criterion-1 is
+        // >=90% locked, every further chain visit is worth pure criterion-2
+        // value — boost wDailyChain for ALL remaining days, not just tail.
+        bool midDaily = !endgame && EG_WDAILY > 0
+                        && getenv("MID_DAILY_BOOST")
+                        && (int)matchMask.count() * 10 >= map.numChains * 9;
+        if (endgame || midDaily) {
             w = wBase;
             if (EG_WDAILY > 0) w.wDailyChain = EG_WDAILY;
             if (EG_UDON_DIV > 1) w.wUdon /= EG_UDON_DIV;
@@ -267,7 +273,11 @@ int main(int argc, char** argv) {
         }
         if (ev.valid) {
             Annealer<CoreSimulator> an(map,grid,rules,cfg,ap);
-            an.weights_=w; an.setFuelPenalty(fpToday); an.setSeed(777+dayNo); an.setViaTable(viaTbl, viaNS);
+            an.weights_=w; an.setFuelPenalty(fpToday);
+            // BENCH_SEED: replicate control for sweep --repeats (paired A/B:
+            // same seed set => only the swept param differs, killing SA noise)
+            an.setSeed(getenv("BENCH_SEED") ? atoll(getenv("BENCH_SEED")) + dayNo : 777 + dayNo);
+            an.setViaTable(viaTbl, viaNS);
             if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
             if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
             else sched = an.runPortfolioCapped(states, day, types, sched, ev,

@@ -102,18 +102,30 @@ def run_one(args):
         inp = subprocess.run(
             [sys.executable, CONV, map_json], capture_output=True, text=True, check=True
         ).stdout
-        r = subprocess.run(
-            [BENCH, "new", str(iters), "4", "200"],
-            input=inp,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=600,
-        )
-        m = SCORE_RE.search(r.stdout)
-        if m:
-            p, d, u = map(int, m.groups())
-            return (u, d, p)
+        # PAIRED replicates: same seeds across configs => diffs isolate the
+        # swept param from SA noise. Median over replicates is robust.
+        reps = int(env.get("SWEEP_REPEATS", "1"))
+        scores = []
+        for r in range(reps):
+            renv = dict(env)
+            if reps > 1:
+                renv["BENCH_SEED"] = str(1000 * (r + 1))
+            rr = subprocess.run(
+                [BENCH, "new", str(iters), "4", "200"],
+                input=inp,
+                capture_output=True,
+                text=True,
+                env=renv,
+                timeout=600,
+            )
+            m = SCORE_RE.search(rr.stdout)
+            if m:
+                p, d, u = map(int, m.groups())
+                scores.append((u, d, p))  # lexicographic: unique > daily > portions
+        if scores:
+            # median by lexicographic tuple: sort and take middle
+            scores.sort()
+            return scores[len(scores) // 2]
     except Exception:
         pass
     return (-1, -1, -1)  # failed run: sink it to the bottom of every metric
@@ -142,6 +154,12 @@ def main():
         help="official, gen:<seed>, or comma list (default: official)",
     )
     ap.add_argument("--iters", type=int, default=200000)
+    ap.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="seeded SA replicates per (map,config); reports median",
+    )
     ap.add_argument("--jobs", type=int, default=os.cpu_count())
     ap.add_argument("--tag", default="", help="label appended to each CSV row")
     args = ap.parse_args()
@@ -160,6 +178,8 @@ def main():
         env_extra = {pname: str(pval)}
         if qname:
             env_extra[qname] = str(qval)
+        if args.repeats > 1:
+            env_extra["SWEEP_REPEATS"] = str(args.repeats)
         label = f"{pname}={pval}" + (f" {qname}={qval}" if qname else "")
         print(f"=== sweep {label} over {len(maps)} maps @ {args.iters} iters ===")
         with ProcessPoolExecutor(max_workers=args.jobs) as ex:

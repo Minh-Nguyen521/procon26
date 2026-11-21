@@ -595,6 +595,12 @@ int main() {
     static std::bitset<1024> matchMask;
     static std::vector<AgentState> prevDayStart;
     static DayPlan prevDayPlan;
+    static std::vector<int> ownYesterdayStops; // SELF-STOP-AWARE fix #4:
+    // our own committed stops of the LAST ACCEPTED day's plan (SimResult.
+    // stops). The traffic window for tomorrow's road state = pooled stops of
+    // ALL teams over 2 days — ours included. Passing zeros here (the old
+    // bug) meant the predictor never saw our own contribution: we jammed
+    // ourselves and the EOD park never learned it.
     while (dayDone < bi.numDays) {
         if (limitHit()) return 0;
         // current-day info (409 while in agent-selection window -> wait)
@@ -1051,7 +1057,14 @@ int main() {
                 logf("day %d submit REJECTED (http %ld, body len %zu): %.200s",
                      dayDone, sr.status, body.size(), body.c_str());
             }
-            else { prevDayPlan = plan; daySubmittedOk = true; } // accepted
+            else { // ACCEPTED: persist plan AND our committed stops for the
+                   // self-aware traffic window (agent 6 finding #4).
+                prevDayPlan = plan; daySubmittedOk = true;
+                CoreSimulator csSub;
+                SimResult rSub = csSub.simulate(bi.map, grid, rules, bi.cfg,
+                                                day, states, plan);
+                if (rSub.ok) ownYesterdayStops = rSub.stops;
+            }
             logf("day %d submit %s (http %ld)", dayDone, ok ? "ACCEPTED" : "failed",
                  sr.status);
             return ok;
@@ -1134,18 +1147,25 @@ int main() {
                         && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
                         out = tail;
                 }
-                // patch 1c: PatrolTailHarvest was bench5-only dead code in
-                // the live pipeline. It sweeps idle tail steps onto stocked
-                // spots — strictly adds portions (never disturbs macros), so
-                // it can never trip the strict-lex submit gate. PTH_OFF kills.
-                if (!getenv("PTH_OFF") && dayDone + 1 < bi.numDays) {
-                    DayPlan tail = out;
-                    PatrolTailHarvest pth;
-                    pth.ap = apToday; pth.grid = &grid; pth.map = &bi.map;
-                    pth.cfg = &bi.cfg;
-                    if (pth.apply(day, states, types, rules, tail, cs)
-                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
-                        out = tail;
+                // research #1: IdleMiner v2 replaces PTH as the tail filler
+                // (stock-aware prize-collecting, up to IDLEM_MAX=8 chained
+                // visits vs PTH's 2). IDLEM_OFF restores legacy PTH.
+                if (dayDone + 1 < bi.numDays || true) {
+                    bool mined = false;
+                    if (getenv("IDLEM_OFF")) {
+                        PatrolTailHarvest pth;
+                        pth.ap = apToday; pth.grid = &grid; pth.map = &bi.map;
+                        pth.cfg = &bi.cfg;
+                        mined = pth.apply(day, states, types, rules, out, cs);
+                    } else {
+                        IdleMiner im;
+                        im.ap = apToday; im.grid = &grid; im.map = &bi.map;
+                        im.cfg = &bi.cfg;
+                        mined = im.apply(day, states, types, rules, out, cs);
+                    }
+                    if (mined)
+                        logf("day %d idle-miner: extra servings accepted",
+                             dayDone);
                 }
             }
             CoreSimulator cs;
@@ -1355,7 +1375,14 @@ int main() {
                         // assuming today's. Falls back to today's state when
                         // no opponent data has been seen yet (day-1 anchor).
                         {
+                            // SELF-STOP-AWARE (#4): the 2-day traffic window
+                            // pools ALL teams' stops INCLUDING ours. Old bug:
+                            // zeros vector — the predictor never saw our own
+                            // contribution, so we jammed ourselves blind.
                             std::vector<int> knownWin(bi.map.N, 0);
+                            if ((int)ownYesterdayStops.size() == bi.map.N)
+                                for (int c = 0; c < bi.map.N; ++c)
+                                    knownWin[c] += ownYesterdayStops[c];
                             tmr.roadState = trafficPred.predictRoadState(knownWin);
                             bool predClr = true;
                             for (RoadState rs : tmr.roadState)

@@ -958,6 +958,109 @@ struct PatrolTailHarvest {
     }
 };
 
+// IdleMiner v2 (research #1): stock-aware prize-collecting tail filler.
+// Diagnosis behind it: fastEval credits portions ONLY inside macro replay —
+// trailing idle has NO gradient, so SA can't fill the 60-110 step tail slack
+// measured per patrol; the legacy PTH caps at <=2 visits, sorts candidates
+// by DISTANCE (not prize/steps vs remaining stock) and is stock-blind
+// (other patrols' harvests not visible — the '&& false' dead code at the
+// candidate filter). v2: iterate up to IDLEM_MAX visits, each picking the
+// best prize-density candidate (stockLeft>0, per-agent dedupe), chain them
+// until the idle window or stocked spots run out. One final simulate gate.
+struct IdleMiner {
+    const ApspTables* ap = nullptr;
+    const HexGrid* grid = nullptr;
+    const GameMap* map = nullptr;
+    const Config* cfg = nullptr;
+    template <class Simulator>
+    bool apply(const DayInfo& day, std::span<const AgentState> start,
+               const std::array<AgentType, MAX_AGENTS>& types,
+               const RuleVariant& rules, DayPlan& plan, Simulator& sim) const {
+        static const int maxVisits = getenv("IDLEM_MAX")
+            ? atoi(getenv("IDLEM_MAX")) : 8;
+        if (maxVisits <= 0) return false;
+        int A = (int)start.size();
+        std::vector<AgentState> st(start.begin(), start.end());
+        auto baseR = sim.simulate(*map, *grid, rules, *cfg, day, st, plan);
+        if (!baseR.ok) return false;
+        long long bestP = baseR.portions;
+        DayPlan best = plan;
+        bool improved = false;
+        // per-spot stock remaining for THIS agent-set (global across team:
+        // any agent's harvest consumes one unit of the daily stock pool)
+        std::vector<int> stock(map->spots.size());
+        for (size_t si = 0; si < map->spots.size(); ++si)
+            stock[si] = map->spots[si].maxStock;
+        for (const auto& h : baseR.harvest)
+            if (h.spot >= 0 && h.spot < (int)stock.size() && stock[h.spot] > 0)
+                --stock[h.spot];
+        for (int a = 0; a < A; ++a) {
+            if (start[a].type != AgentType::PATROL) continue;
+            int tEnd = 0, pos = baseR.endStates[a].cell;
+            for (const auto& seg : baseR.timelines[a])
+                tEnd = std::max(tEnd, seg.t1);
+            int idleT = day.steps - tEnd;
+            if (idleT < 4) continue;
+            int t = tEnd;
+            // per-(agent,spot) dedup from baseR
+            bool mineTaken[512] = {false};
+            for (const auto& h : baseR.harvest)
+                if (h.agent == a && h.spot >= 0 && h.spot < 512)
+                    mineTaken[h.spot] = true;
+            DayPlan dp = plan;
+            auto& acts = dp.perAgent[a];
+            while (!acts.empty() && acts.back().kind == Action::WAIT)
+                acts.pop_back();
+            int p2 = pos, t2 = t, visits = 0;
+            while (visits < maxVisits) {
+                // prize-density pick: cheapest stocked spot I haven't taken
+                int bestSi = -1; long long bestDen = 0;
+                for (int si = 0; si < (int)map->spots.size(); ++si) {
+                    if (mineTaken[si] || stock[si] <= 0) continue;
+                    int d = ap->steps(p2, map->spots[si].cell);
+                    if (d < 0) continue;
+                    if (d + 1 > day.steps - t2) continue; // must fit incl. settle
+                    long long den = 100000LL / (d + 1);
+                    if (den > bestDen) { bestDen = den; bestSi = si; }
+                }
+                if (bestSi < 0) break;
+                int dst = map->spots[bestSi].cell;
+                bool feas = true;
+                while (p2 != dst) {
+                    int h = ap->hop(p2, dst);
+                    if (h < 0) { feas = false; break; }
+                    auto [cs, cf] = grid->cost(p2, day.roadState[p2]);
+                    (void)cf;
+                    if (t2 + cs > day.steps) { feas = false; break; }
+                    acts.push_back({Action::MOVE, h, 0});
+                    t2 += cs; p2 = h;
+                }
+                if (!feas) break;
+                ++visits;
+                mineTaken[bestSi] = true;
+                if (stock[bestSi] > 0) --stock[bestSi];
+            }
+            if (visits == 0) continue;
+            if (t2 < day.steps) acts.push_back({Action::WAIT, 0, day.steps - t2});
+            auto tryR = sim.simulate(*map, *grid, rules, *cfg, day, st, dp);
+            if (!tryR.ok) continue;
+            if (tryR.portions > bestP
+                && tryR.dayChains.count() >= baseR.dayChains.count()) {
+                bestP = tryR.portions; best = dp; improved = true;
+                plan = dp; baseR = tryR; // adopt per patrol like PTH
+                for (size_t si = 0; si < map->spots.size(); ++si)
+                    stock[si] = map->spots[si].maxStock;
+                for (const auto& h : baseR.harvest)
+                    if (h.spot >= 0 && h.spot < (int)stock.size() && stock[h.spot] > 0)
+                        --stock[h.spot];
+            }
+        }
+        if (improved) { plan = best; }
+        (void)types;
+        return improved;
+    }
+};
+
 // ================= Evaluation =================
 struct DayEvaluation {
     long long energy = LLONG_MIN;

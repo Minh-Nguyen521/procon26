@@ -420,11 +420,18 @@ int main(int argc, char** argv) {
                 if (!getenv("NO_EOD"))                 eod.apply(day, states, stock, dayNo >= (int)allDays.size(), patched);
                 if (cs.simulate(map, grid, rules, cfg, day, states, patched).ok) plan = patched;
             }
-            if (!getenv("PTH_OFF") && !getenv("NO_EOD")) {
-                // patch 1c mirror: PTH default-ON (was opt-in PATROL_TAIL)
-                PatrolTailHarvest pth;
-                pth.ap=&ap; pth.grid=&grid; pth.map=&map; pth.cfg=&cfg;
-                pth.apply(day, states, types, rules, plan, cs);
+            if (!getenv("NO_EOD")) {
+                // research #1 mirror: IdleMiner v2 (stock-aware, IDLEM_MAX
+                // chained visits) replaces PTH tail fill; IDLEM_OFF = legacy.
+                if (getenv("IDLEM_OFF")) {
+                    PatrolTailHarvest pth;
+                    pth.ap=&ap; pth.grid=&grid; pth.map=&map; pth.cfg=&cfg;
+                    pth.apply(day, states, types, rules, plan, cs);
+                } else {
+                    IdleMiner im;
+                    im.ap=&ap; im.grid=&grid; im.map=&map; im.cfg=&cfg;
+                    im.apply(day, states, types, rules, plan, cs);
+                }
             }
             if (getenv("SUPPLIER_TAIL")) {
                 // Kyogi SupplierTail port: refueler's trailing idle -> walk to

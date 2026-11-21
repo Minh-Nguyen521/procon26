@@ -137,6 +137,26 @@ struct PlanCompiler {
     const GameMap* map = nullptr;
     const Config* cfg = nullptr;
 
+    // ---- Forensic fix (b501): detour-if-near insertion ----
+    // 64% of our missed chains were passed within 2-5 hexes with ample
+    // fuel/steps and never collected (agents drove straight past). While
+    // emitting a leg's hop chain, if the next APSP hop city lies within
+    // `DETOUR_RADIUS` hexes of an unclaimed spot whose insertion adds
+    // <= `DETOUR_MAX_EXTRA` steps, re-target the leg through that spot:
+    // the server harvests on move-through, so passing THROUGH it banks
+    // the chain + serving at detour cost only. Gates:
+    //   DETOUR_INS=0 off | DETOUR_RADIUS hexes (default 2) |
+    //   DETOUR_EXTRA max extra steps (default 3)
+    // claimMask_ must be set by compile() per-day (spots already served).
+    mutable std::vector<uint8_t> claimMask; // per-spot: already harvested today
+    static constexpr int MAX_CELL_SPOTS = 4;
+
+    inline int spotAtCell(int cell) const {
+        for (size_t si = 0; si < map->spots.size(); ++si)
+            if (map->spots[si].cell == cell) return (int)si;
+        return -1;
+    }
+
     // Emit MOVE actions following next_hop from cur to dst; append to out.
     // Returns steps consumed, or -1 if unreachable / over budget.
     // Fuel is decremented PER HOP (the hop path may burn more than
@@ -144,10 +164,52 @@ struct PlanCompiler {
     // paths); the patrol must afford the full hop chain.
     inline int emitPath(DayPlan& plan, int agent, int cur, int dst,
                         int stepsLeft, int& fuel, bool isPatrol,
-                        const DayInfo* dayCtx = nullptr) const {
+                        const DayInfo* dayCtx = nullptr,
+                        bool allowDetour = true) const {
         if (cur == dst) return 0;
         int total = ap->steps(cur, dst);
         if (total < 0 || total > stepsLeft) return -1;
+        // ---- Forensic detour-if-near (patrols only): scan UNCLAIMED spots
+        // within DETOUR_RADIUS of `cur`; if hopping through its cell costs
+        // <= DETOUR_EXTRA extra steps and still fits the budget, emit
+        // cur->spotCell then spotCell->dst (nested legs never detour —
+        // recursion guard). Server harvests on move-through, so the
+        // pass-through banks chain + serving at detour cost only.
+        if (allowDetour) {
+            static const bool detOn = getenv("DETOUR_INS")
+                                     ? atoi(getenv("DETOUR_INS")) == 1 : false;
+            if (detOn && isPatrol && !claimMask.empty()) {
+                static const int rad = getenv("DETOUR_RADIUS")
+                                     ? atoi(getenv("DETOUR_RADIUS")) : 2;
+                static const int ext = getenv("DETOUR_EXTRA")
+                                     ? atoi(getenv("DETOUR_EXTRA")) : 3;
+                int bestSi = -1, bestDet = INT_MAX;
+                for (size_t si = 0; si < map->spots.size(); ++si) {
+                    if (claimMask[si]) continue;
+                    int dS = ap->steps(cur, map->spots[si].cell);
+                    if (dS < 0 || dS > rad) continue;
+                    int dRest = ap->steps(map->spots[si].cell, dst);
+                    if (dRest < 0) continue;
+                    int det = dS + dRest - total;
+                    if (det > ext) continue;
+                    if (det < bestDet) { bestDet = det; bestSi = (int)si; }
+                }
+                if (bestSi >= 0) {
+                    int sc = map->spots[bestSi].cell;
+                    claimMask[bestSi] = 1; // claim BEFORE recursing
+                    int r1 = emitPath(plan, agent, cur, sc, stepsLeft, fuel,
+                                      isPatrol, dayCtx, /*allowDetour=*/false);
+                    int r2 = r1 >= 0 ? emitPath(plan, agent, sc, dst,
+                                               stepsLeft - r1, fuel,
+                                               isPatrol, dayCtx, false) : -1;
+                    if (r2 >= 0) return r1 + r2;
+                    // legs failed (fuel/budget mid-detour): the en-route
+                    // harvest stands (server reality); the macro owner drops
+                    // the unservable remainder — matches compile semantics.
+                    return -1;
+                }
+            }
+        }
         size_t undoSize = plan.perAgent[agent].size();
         int u = cur;
         while (u != dst) {
@@ -201,6 +263,8 @@ struct PlanCompiler {
         int provLen[MAX_AGENTS];
         int provEndT[MAX_AGENTS];
         for (int a = 0; a < A; ++a) provLen[a] = sched.len[a];
+        // detour-if-near: fresh claim mask per compile (mutable member)
+        claimMask.assign(map->spots.size(), 0);
         for (int a = 0; a < A; ++a) {
             if (types[a] != AgentType::PATROL) { provEndT[a] = 0; continue; }
             int cell = start[a].cell;
@@ -230,6 +294,8 @@ struct PlanCompiler {
                 if (f > fuel && m.kind != MacroKind::MEET_REFUEL) break;
                 if (m.kind == MacroKind::MEET_REFUEL)
                     evs[nEv++] = {t + d, a, i, dst};
+                else
+                    claimMask[m.spot] = 1; // detour-if-near: served by plan
                 t += d + meetWait;
                 fuel = (m.kind == MacroKind::MEET_REFUEL) ? cfg->F_max : (fuel - f);
                 if (getenv("ASSIGN_DEBUG")) fprintf(stderr, "  [prov a%d] macro=%d dst=%d f_cost=%d fuel_now=%d\n", a, (int)m.kind, dst, f, fuel);

@@ -2391,6 +2391,93 @@ struct BeamSearch : SolverBase<SimT> {
                     int si = cands[c].spot, dst = spots[si].cell;
                     int d = this->ap_->steps(child.cell[a], dst);
                     Macro mk = {MacroKind::GOTO_SPOT, si, -1};
+                    // ---- Research #5: CORRIDOR-ADJACENT INSERTION ----
+                    // The beam only ever considers DIRECT u->si legs; spots
+                    // 1-2 hex OFF the corridor (the measured near-miss class:
+                    // 9 chains/board passed within <=5 hexes uncollected)
+                    // never enter the candidate set. Enumerate (top
+                    // CORRIDOR_TOPK by detour-cost) near-corridor stocked
+                    // spots x with u->x->si deviation <= DETOUR_MAX and
+                    // emit as TWO-MACRO expansions. CORRIDOR_INS=0 disables.
+                    static const bool corrOn = getenv("CORRIDOR_INS")
+                        ? atoi(getenv("CORRIDOR_INS")) != 0 : false;
+                    if (corrOn && mk.kind == MacroKind::GOTO_SPOT) {
+                        struct Inter { int x; int dev; };
+                        Inter inters[8]; int nI = 0;
+                        static const int devMax = getenv("DETOUR_MAX")
+                            ? atoi(getenv("DETOUR_MAX")) : 3;
+                        // walk the corridor; ring radius 2 around each hop
+                        int u = child.cell[a];
+                        int guard = 0;
+                        while (u != dst && nI < 8 && guard++ < 64) {
+                            u = this->ap_->hop(u, dst);
+                            if (u < 0) break;
+                            for (int x = 0; x < (int)spots.size() && nI < 8; ++x) {
+                                if (child.claimed.test(x)) continue;
+                                if (this->map_->spots[x].maxStock <= 0) continue;
+                                int dx = this->ap_->steps(u, spots[x].cell);
+                                if (dx < 0 || dx > 2) continue;
+                                int leg1 = this->ap_->steps(child.cell[a], spots[x].cell);
+                                int leg2 = this->ap_->steps(spots[x].cell, dst);
+                                if (leg1 < 0 || leg2 < 0) continue;
+                                int dev = leg1 + leg2 - d;
+                                if (dev > devMax) continue;
+                                if (child.t[a] + leg1 + leg2 > S) continue;
+                                if (this->ap_->fuel(child.cell[a], spots[x].cell)
+                                      + this->ap_->fuel(spots[x].cell, dst)
+                                    > child.fuel[a]) continue;
+                                // dedupe
+                                bool dup = false;
+                                for (int q = 0; q < nI; ++q)
+                                    if (inters[q].x == x) { dup = true; break; }
+                                if (dup) continue;
+                                inters[nI++] = {x, dev};
+                            }
+                        }
+                        // keep top-2 lowest-deviation
+                        if (nI > 2) {
+                            for (int p = 1; p < nI; ++p) {
+                                Inter k = inters[p]; int q = p - 1;
+                                while (q >= 0 && inters[q].dev > k.dev) { inters[q+1] = inters[q]; --q; }
+                                inters[q+1] = k;
+                            }
+                            nI = 2;
+                        }
+                        for (int q = 0; q < nI && nxtN < 512; ++q) {
+                            int x = inters[q].x;
+                            BeamNode& c2 = (*nxt)[nxtN++];
+                            c2 = node;
+                            // macro 1: x
+                            c2.sched.macro[a][c2.sched.len[a]++] = {MacroKind::GOTO_SPOT, (int16_t)x, -1};
+                            int l1 = this->ap_->steps(c2.cell[a], spots[x].cell);
+                            c2.t[a] += (int16_t)l1;
+                            c2.fuel[a] -= (int16_t)this->ap_->fuel(c2.cell[a], spots[x].cell);
+                            c2.cell[a] = (int16_t)spots[x].cell;
+                            c2.seen[a].set(spots[x].chain);
+                            c2.dayChains.set(spots[x].chain);
+                            c2.claimed.set(x);
+                            c2.portions++;
+                            if (lambda_ > 0) {
+                                c2.pendG[a] = node.dayChains.test(spots[x].chain) ? 1000 : 1000000;
+                                c2.pendT[a] = c2.t[a];
+                            }
+                            // macro 2: si
+                            c2.sched.macro[a][c2.sched.len[a]++] = {MacroKind::GOTO_SPOT, (int16_t)si, -1};
+                            int l2 = this->ap_->steps(c2.cell[a], dst);
+                            c2.t[a] += (int16_t)l2;
+                            c2.fuel[a] -= (int16_t)this->ap_->fuel(c2.cell[a], dst);
+                            c2.cell[a] = (int16_t)dst;
+                            c2.seen[a].set(spots[si].chain);
+                            c2.dayChains.set(spots[si].chain);
+                            c2.claimed.set(si);
+                            c2.portions++;
+                            if (lambda_ > 0) {
+                                c2.pendG[a] = node.dayChains.test(spots[si].chain) ? 1000 : 1000000;
+                                c2.pendT[a] = c2.t[a];
+                            }
+                            c2.score = nodeScore(c2);
+                        }
+                    }
                     // refuel interception when fuel tight and refueler exists
                     bool refuel = false;
                     for (int r = 0; r < A; ++r) if (child.types[r] == AgentType::REFUEL) { refuel = true; break; }

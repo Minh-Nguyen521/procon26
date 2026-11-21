@@ -1197,8 +1197,14 @@ int main() {
                         };
                     }
                 }
+                // Research #9 fix: the road-state rule scales per-cell stop
+                // thresholds by TEAM COUNT (thr*numTeams, simulator.hpp
+                // roadStateFromTraffic) — passing raw jammedThreshold made
+                // tomorrowJamRisk over-flag jams on multi-team boards
+                // (threshold too low => every mildly-used road looks risky).
                 eod.apply(day, states, stock, dayDone + 1 >= bi.numDays, patched,
-                          forecast.data(), bi.cfg.jammedThreshold);
+                          forecast.data(), bi.cfg.jammedThreshold
+                              * std::max(1, bi.cfg.numTeams));
                 // detach DPRP pointers (they point into statics reused later)
                 eod.tmrDay = nullptr; eod.tmrStates = nullptr;
                 eod.tmrTypes = nullptr; eod.rolloutCtx = nullptr;

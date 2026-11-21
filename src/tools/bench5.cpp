@@ -398,6 +398,25 @@ int main(int argc, char** argv) {
                         bf[si] = matchMask.test(map.spots[si].chain) ? 0 : 1;
                     eod.spotBrandFresh = &bf;
                 }
+                // Forensic fix 2 mirror: park-toward-orphan-clusters —
+                // distance to nearest spot of an unserved chain (today).
+                if (dayNo < (int)allDays.size() - 1) {
+                    SimResult rO = cs.simulate(map, grid, rules, cfg, day, states, plan);
+                    if (rO.ok && rO.dayChains.count() < (size_t)map.numChains) {
+                        static std::vector<int> od;
+                        od.assign(map.spots.size(), -1);
+                        for (size_t si = 0; si < map.spots.size(); ++si) {
+                            int best = -1;
+                            for (size_t sj = 0; sj < map.spots.size(); ++sj)
+                                if (!rO.dayChains.test(map.spots[sj].chain)) {
+                                    int d = ap.steps(map.spots[si].cell, map.spots[sj].cell);
+                                    if (d >= 0 && (best < 0 || d < best)) best = d;
+                                }
+                            od[si] = best;
+                        }
+                        eod.spotOrphanDist = &od;
+                    }
+                }
                 if (!getenv("NO_EOD"))                 eod.apply(day, states, stock, dayNo >= (int)allDays.size(), patched);
                 if (cs.simulate(map, grid, rules, cfg, day, states, patched).ok) plan = patched;
             }

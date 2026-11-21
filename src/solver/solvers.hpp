@@ -549,6 +549,11 @@ struct EndOfDayOptimizer {
     // against stock*100 so a stocked fresh-brand spot outranks a stocked
     // known-brand one, but distance still dominates among same-tier spots.
     const std::vector<uint8_t>* spotBrandFresh = nullptr;
+    // Forensic fix 2: per-spot DISTANCE (hexes) to the nearest ORPHAN chain
+    // spot (chain unserved today) — 0 = spot itself belongs to an orphan
+    // chain, -1 = no orphans today (signal off). Parking biased toward the
+    // orphan cluster fixes the NW-band chronic misses (b501 forensic).
+    const std::vector<int>* spotOrphanDist = nullptr;
     static constexpr int BRAND_BONUS = 120; // ~1.2 extra stock-units
 
     int spotAtCell(int cell) const {
@@ -643,6 +648,26 @@ struct EndOfDayOptimizer {
                 if (spotBrandFresh && !spotBrandFresh->empty()
                     && (*spotBrandFresh)[si])
                     score += BRAND_BONUS;
+                // Forensic fix 2 (b501): PARK-TOWARD-ORPHAN-CLUSTERS — we
+                // chronically miss spatially-stranded chains (NW band, 2-5
+                // recurring brands) because our dusk parking clusters on central
+                // refuel hubs (e.g. 3 agents share cell 815 on our worst day).
+                // Bias parking toward spots whose chain went UNSERVED today
+                // (the orphan set): parking beside/on one puts an agent at
+                // dawn inside the failure region, converting tomorrow's first
+                // 6 steps into chain coverage instead of a commute.
+                // Threshold k: only spots CLOSER than the nearest orphan
+                // earn full proximity credit (avoid dragging everyone to one
+                // corner); farther spots decay linearly.
+                if (spotOrphanDist && !spotOrphanDist->empty()
+                    && !getenv("PARK_ORPHAN_OFF")) {
+                    int od = (*spotOrphanDist)[si];
+                    if (od >= 0) {
+                        int k = 3; // dawn-reach radius (hexes)
+                        score += od <= k ? 140 - od * 20
+                                         : std::max(0, 140 - k * 20 - (od - k) * 10);
+                    }
+                }
                 if (starved && tankerReach >= 0) {
                     // penalty grows with distance BEYOND the tanker's reach:
                     // parking there risks another dawn-starved dead day.

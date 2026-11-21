@@ -1092,6 +1092,30 @@ int main() {
                 for (size_t si = 0; si < bi.map.spots.size(); ++si)
                     brandFresh[si] = matchMask.test(bi.map.spots[si].chain) ? 0 : 1;
                 if (!getenv("PARK_BRAND_OFF")) eod.spotBrandFresh = &brandFresh;
+                // Forensic fix 2: park-toward-orphan-clusters — distance of
+                // each spot to the nearest spot of a chain this plan did NOT
+                // serve today (chronic NW-band misses). Uses the SAME pre-EOD
+                // simulation as the stock fix (1a) — no extra compute.
+                static std::vector<int> orphanDist;
+                orphanDist.assign(bi.map.spots.size(), -1);
+                if (dayDone + 1 < bi.numDays) {
+                    CoreSimulator csO;
+                    SimResult rO = csO.simulate(bi.map, grid, rules, bi.cfg,
+                                                day, states, out);
+                    if (rO.ok && rO.dayChains.count() < (size_t)bi.map.numChains) {
+                        for (size_t si = 0; si < bi.map.spots.size(); ++si) {
+                            int best = -1;
+                            for (size_t sj = 0; sj < bi.map.spots.size(); ++sj)
+                                if (!rO.dayChains.test(bi.map.spots[sj].chain)) {
+                                    int d = apToday->steps(bi.map.spots[si].cell,
+                                                           bi.map.spots[sj].cell);
+                                    if (d >= 0 && (best < 0 || d < best)) best = d;
+                                }
+                            orphanDist[si] = best; // -1 if no orphans matched
+                        }
+                        eod.spotOrphanDist = &orphanDist;
+                    }
+                }
                 eod.apply(day, states, stock, dayDone + 1 >= bi.numDays, patched,
                           forecast.data(), bi.cfg.jammedThreshold);
                 CoreSimulator cs;

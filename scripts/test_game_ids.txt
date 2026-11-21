@@ -90,3 +90,11 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 #   single-run noise on b501/d747; daily flat). P37 srv jumped 1838->2048.
 # runner fixes shipped: run_proton37_docker.sh now hard-verifies proxy liveness
 #   (stale port-8099 proxy caused 40-min hangs + lost days).
+
+# --- Orphan-park batch (Nov-20 night, engine faf717d: park-toward-orphan-clusters ON) ---
+# d7471f1d: 286/335 (was 293/354)     aa3bb06f: 318/425 (was 314/412)
+# bab7743c: 312/400 (was 301/356)     ff3e79e8: 281/333 (was 284/340)
+# b501dcef: 301/359 (was 286/330)     TOTAL 1498/1852 (was 1478/1792)
+# Orphan-park is the strongest fix of the project (paired +142 daily/+356 srv,
+# W13-L2 p~0.002; 7-seed all-boards-positive). Live: bab7 +11/+44, b501 +15/+29,
+# aa3b +4/+13; d747/ff3e single-run dips within noise (their bench arms rose).

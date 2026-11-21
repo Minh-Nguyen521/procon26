@@ -554,6 +554,20 @@ struct EndOfDayOptimizer {
     // chain, -1 = no orphans today (signal off). Parking biased toward the
     // orphan cluster fixes the NW-band chronic misses (b501 forensic).
     const std::vector<int>* spotOrphanDist = nullptr;
+    // Research #3 (DPRP): rollout-based park selection. If set, each patrol's
+    // top PARK_TOPK proxy candidates are re-scored by greedy-rolling-out
+    // TOMORROW from the candidate dawn position (rollback counts tmr
+    // dayChains+portions — the criterion-2 quantity itself, not the proxy);
+    // adoption strictly gated (adopt rollout-best only when >= proxy-best).
+    // Set by rest_main after constructing the EOD; PARK_ROLLOUT=0 disables.
+    const DayInfo* tmrDay = nullptr;                 // tomorrow (steps+roadState)
+    const std::vector<AgentState>* tmrStates = nullptr; // post-tonight states
+    const std::array<AgentType, MAX_AGENTS>* tmrTypes = nullptr;
+    void* rolloutCtx = nullptr;                     // RoleAssigner<CoreSimulator>*
+    int (*rolloutChainsFn)(void* ctx, const std::vector<AgentState>& st,
+                           const DayInfo& tmr,
+                           const std::array<AgentType, MAX_AGENTS>& types) = nullptr;
+    static constexpr int PARK_TOPK = 4;
     static constexpr int BRAND_BONUS = 120; // ~1.2 extra stock-units
 
     int spotAtCell(int cell) const {
@@ -846,6 +860,67 @@ struct EndOfDayOptimizer {
                 // 197-daily practice run) but the trigger is traffic/starvation
                 // the offline suite can't reproduce — revisit WITH live replay.
                 if (score > bestScore) { bestScore = score; bestSpot = si; }
+            }
+            // ---- Research #3: DPRP — rollout re-scoring of top candidates.
+            // The proxy argmax above picks bestSpot; we then greedy-rollout
+            // TOMORROW from the top PARK_TOPK proxy candidates (including
+            // the argmax) and adopt the rollout-best ONLY if it strictly
+            // beats the argmax's rollout score on (chains, portions). The
+            // proxy stays the tie-breaker — never adopts a worse-looking
+            // park, so the stage can't regress.
+            if (rolloutChainsFn && rolloutCtx && tmrDay && tmrStates
+                && tmrTypes && bestSpot >= 0 && isPatrol
+                && !(getenv("PARK_ROLLOUT")
+                     && atoi(getenv("PARK_ROLLOUT")) == 0)) {
+                struct RC { int si; long long proxy; };
+                RC top[PARK_TOPK]; int nTop = 0;
+                for (int si = 0; si < (int)map->spots.size() && nTop < PARK_TOPK; ++si) {
+                    int scell = map->spots[si].cell;
+                    int d = ap->steps(cell, scell);
+                    if (d < 0 || d > idle) continue;
+                    int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
+                    // quick re-score (same formula as above, condensed)
+                    int score = stock * 100 - d
+                              - 40 * tomorrowJamRisk(scell) * std::max(1, 4 - d)
+                              + (spotBrandFresh && !spotBrandFresh->empty()
+                                 && (*spotBrandFresh)[si] ? BRAND_BONUS : 0);
+                    if (spotOrphanDist && !spotOrphanDist->empty()) {
+                        int od = (*spotOrphanDist)[si];
+                        if (od >= 0) {
+                            int k = 3;
+                            score += od <= k ? 140 - od * 20
+                                             : std::max(0, 140 - k * 20 - (od - k) * 10);
+                        }
+                    }
+                    // insertion sort by proxy desc
+                    int j = nTop++;
+                    while (j > 0 && top[j-1].proxy < score) {
+                        if (j < PARK_TOPK) top[j] = top[j-1];
+                        --j;
+                    }
+                    if (j < PARK_TOPK) top[j] = {si, score};
+                    else --nTop;
+                }
+                if (nTop > 1) {
+                    long long bestRs = -1; int bestRi = -1;
+                    for (int c = 0; c < nTop; ++c) {
+                        std::vector<AgentState> trial(*tmrStates);
+                        // find THIS agent in trial by index (same order as start)
+                        int idx = -1;
+                        for (size_t q = 0; q < trial.size(); ++q)
+                            if (trial[q].cell == cell && trial[q].type == AgentType::PATROL) {
+                                idx = (int)q; break;
+                            }
+                        if (idx < 0) continue;
+                        trial[idx].cell = map->spots[top[c].si].cell;
+                        long long rs = rolloutChainsFn(rolloutCtx, trial, *tmrDay, *tmrTypes);
+                        if (rs > bestRs) { bestRs = rs; bestRi = c; }
+                    }
+                    if (bestRi >= 0 && bestRs >= 0
+                        && top[bestRi].si != bestSpot) {
+                        bestSpot = top[bestRi].si; // rollout verdict wins ties too
+                    }
+                }
             }
             int target = (bestSpot >= 0) ? map->spots[bestSpot].cell : -1;
             // Park ON the valuable spot: server VERIFIES dawn-collection

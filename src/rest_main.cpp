@@ -252,6 +252,14 @@ std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& ga
 
 namespace {
 void mkdirIfNeeded(const char* p) { ::mkdir(p, 0755); }
+// DPRP rollout-oracle context (research #3): park-stage rollout scoring of
+// tomorrow via RoleAssigner::greedyRollout — chain count of the rolled-out
+// macro schedule. Namespace-scope so the captureless function pointer and
+// its static storage have linkage.
+struct DPRPCtx {
+    RoleAssigner<CoreSimulator>* ra;
+    const GameMap* m;
+};
 } // namespace
 
 int main() {
@@ -1129,8 +1137,72 @@ int main() {
                         eod.spotOrphanDist = &orphanDist;
                     }
                 }
+                // Research #3 (DPRP): give the park stage a TOMORROW
+                // rollout oracle — greedy-rollout day D+1 from each top
+                // park candidate and pick by actual next-day chains.
+                // Cheap (<= ~16 rollouts x ~0.3ms); PARK_ROLLOUT=0 kills.
+                if (dayDone + 1 < bi.numDays
+                    && getenv("PARK_ROLLOUT")
+                    && atoi(getenv("PARK_ROLLOUT")) == 1) {
+                    static DayInfo tmrD;
+                    tmrD = day;
+                    tmrD.steps = (dayDone + 1 < (int)bi.daySteps.size())
+                                     ? bi.daySteps[dayDone + 1] : day.steps;
+                    {
+                        std::vector<int> knownWin(bi.map.N, 0);
+                        if ((int)ownYesterdayStops.size() == bi.map.N)
+                            for (int c = 0; c < bi.map.N; ++c)
+                                knownWin[c] += ownYesterdayStops[c];
+                        tmrD.roadState = trafficPred.predictRoadState(knownWin);
+                        bool predClr = true;
+                        for (RoadState rs : tmrD.roadState)
+                            if (rs != RoadState::CLEAR) { predClr = false; break; }
+                        if (predClr) tmrD.roadState = day.roadState;
+                    }
+                    // tomorrow's dawn states = today's END states (pre-park:
+                    // rollout candidates substitute the parked cell directly)
+                    CoreSimulator csX;
+                    SimResult rEnd = csX.simulate(bi.map, grid, rules, bi.cfg,
+                                                   day, states, out);
+                    if (rEnd.ok) {
+                        static std::vector<AgentState> tmrSt;
+                        tmrSt = rEnd.endStates;
+                        static std::array<AgentType, MAX_AGENTS> ty;
+                        ty = types;
+                        static RoleAssigner<CoreSimulator>* raRoll = nullptr;
+                        if (!raRoll) raRoll = new RoleAssigner<CoreSimulator>(bi.map, grid, rules, bi.cfg, *apToday);
+                        raRoll->setMatchCollected(matchMask);
+                        static DPRPCtx sCtx; // outlive apply (static storage)
+                        sCtx.ra = raRoll; sCtx.m = &bi.map;
+                        static DayInfo sTmrD; static std::vector<AgentState> sSt;
+                        static std::array<AgentType, MAX_AGENTS> sTy;
+                        sTmrD = tmrD; sSt = tmrSt; sTy = ty;
+                        eod.tmrDay = &sTmrD;
+                        eod.tmrStates = &sSt;
+                        eod.tmrTypes = &sTy;
+                        eod.rolloutCtx = (void*)&sCtx;
+                        eod.rolloutChainsFn =
+                            [](void* ctx, const std::vector<AgentState>& st,
+                               const DayInfo& tmr2,
+                               const std::array<AgentType, MAX_AGENTS>& ty2) -> int {
+                            auto* c = (DPRPCtx*)ctx;
+                            Schedule s = c->ra->greedyRollout(st, tmr2, ty2);
+                            std::bitset<1024> ch;
+                            int A = (int)st.size();
+                            for (int a = 0; a < A; ++a)
+                                for (int i = 0; i < s.len[a]; ++i)
+                                    if (s.macro[a][i].kind == MacroKind::GOTO_SPOT)
+                                        ch.set(c->m->spots[s.macro[a][i].spot].chain);
+                            return (int)ch.count();
+                        };
+                    }
+                }
                 eod.apply(day, states, stock, dayDone + 1 >= bi.numDays, patched,
                           forecast.data(), bi.cfg.jammedThreshold);
+                // detach DPRP pointers (they point into statics reused later)
+                eod.tmrDay = nullptr; eod.tmrStates = nullptr;
+                eod.tmrTypes = nullptr; eod.rolloutCtx = nullptr;
+                eod.rolloutChainsFn = nullptr;
                 CoreSimulator cs;
                 if (cs.simulate(bi.map, grid, rules, bi.cfg, day, states, patched).ok) out = patched;
                 // Kyogi prepare()-equivalent: reuse the refueler's trailing

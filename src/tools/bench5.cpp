@@ -417,7 +417,50 @@ int main(int argc, char** argv) {
                         eod.spotOrphanDist = &od;
                     }
                 }
+                // research #3 mirror: DPRP rollout park (needs tomorrow day +
+                // end states + RA oracle; gated PARK_ROLLOUT=0 disables).
+                if (dayNo < (int)allDays.size() - 1
+                    && getenv("PARK_ROLLOUT")
+                    && atoi(getenv("PARK_ROLLOUT")) == 1) {
+                    static DayInfo tmrD;
+                    tmrD.steps = allDays[dayNo + 1].steps;
+                    tmrD.roadState = allDays[dayNo + 1].road;
+                    CoreSimulator csX;
+                    SimResult rEnd = csX.simulate(map, grid, rules, cfg, day, states, plan);
+                    if (rEnd.ok) {
+                        static RoleAssigner<CoreSimulator>* raRoll = nullptr;
+                        if (!raRoll) raRoll = new RoleAssigner<CoreSimulator>(map, grid, rules, cfg, ap);
+                        raRoll->setMatchCollected(matchMask);
+                        struct DPRPB {
+                            RoleAssigner<CoreSimulator>* ra;
+                            const GameMap* m;
+                        };
+                        static DPRPB sCtx{raRoll, &map};
+                        static DayInfo sTmrD; static std::vector<AgentState> sSt;
+                        static std::array<AgentType, MAX_AGENTS> sTy;
+                        sTmrD = tmrD; sSt = rEnd.endStates; sTy = types;
+                        eod.tmrDay = &sTmrD; eod.tmrStates = &sSt; eod.tmrTypes = &sTy;
+                        eod.rolloutCtx = (void*)&sCtx;
+                        eod.rolloutChainsFn =
+                            [](void* ctx, const std::vector<AgentState>& st,
+                               const DayInfo& tmr2,
+                               const std::array<AgentType, MAX_AGENTS>& ty2) -> int {
+                            auto* c = (DPRPB*)ctx;
+                            Schedule s = c->ra->greedyRollout(st, tmr2, ty2);
+                            std::bitset<1024> ch;
+                            int A = (int)st.size();
+                            for (int a = 0; a < A; ++a)
+                                for (int i = 0; i < s.len[a]; ++i)
+                                    if (s.macro[a][i].kind == MacroKind::GOTO_SPOT)
+                                        ch.set(c->m->spots[s.macro[a][i].spot].chain);
+                            return (int)ch.count();
+                        };
+                    }
+                }
                 if (!getenv("NO_EOD"))                 eod.apply(day, states, stock, dayNo >= (int)allDays.size(), patched);
+                eod.tmrDay = nullptr; eod.tmrStates = nullptr;
+                eod.tmrTypes = nullptr; eod.rolloutCtx = nullptr;
+                eod.rolloutChainsFn = nullptr;
                 if (cs.simulate(map, grid, rules, cfg, day, states, patched).ok) plan = patched;
             }
             if (!getenv("NO_EOD")) {

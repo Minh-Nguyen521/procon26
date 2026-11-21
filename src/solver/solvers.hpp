@@ -594,6 +594,16 @@ struct EndOfDayOptimizer {
         }
         // Track each agent's post-plan end cell, time AND fuel by replaying its
         // own actions (patrol only; refuelers have no fuel constraint).
+        // Research #2 (JOINT PARK): the old per-agent argmax over a SHARED
+        // resource (dawn-distinct chains) double-parked constantly (live: 3
+        // agents shared cell 815 while orphan regions got nobody). Two-pass
+        // rewrite: pass 1 scores (agent,spot) pairs with the SAME value
+        // model (stock, brand, orphan, jam, tanker) but globally; pass 2 is
+        // a greedy submodular allocation — each pick claims its DAWN CHAIN
+        // so later agents see marginal value ~0 for already-claimed chains,
+        // and cells are exclusive. PARK_JOINT_OFF restores sequential argmax.
+        struct ParkEnd { int cell; int t; int fuel; int idle; bool isPatrol; };
+        std::vector<ParkEnd> pe(A);
         for (int a = 0; a < A; ++a) {
             bool isPatrol = start[a].type == AgentType::PATROL;
             int cell = start[a].cell;
@@ -603,7 +613,159 @@ struct EndOfDayOptimizer {
                 if (act.kind == Action::MOVE) {
                     auto [cs, cf] = grid->cost(cell, day.roadState[cell]);
                     t += cs;
-                    if (isPatrol) fuel -= cf; // may go negative for low-tank days; clamp guard below
+                    if (isPatrol) fuel -= cf;
+                    cell = act.target;
+                } else {
+                    t += act.k;
+                }
+            }
+            if (fuel < 0) fuel = 0;
+            pe[a] = {cell, t, fuel, day.steps - t, isPatrol};
+        }
+        static const bool jointOn = getenv("PARK_JOINT_ON")
+                                   ? atoi(getenv("PARK_JOINT_ON")) == 1 : false;
+        if (jointOn && !isDayLast) {
+            // ---- pass 1: value matrix v[a][si] (reuse the legacy scalers) ----
+            const int NS = (int)map->spots.size();
+            std::vector<std::vector<int>> val(A, std::vector<int>(NS, -1));
+            std::vector<int> tankerReachV(A, -1);
+            for (int a = 0; a < A; ++a) {
+                if (!pe[a].isPatrol) continue;
+                if (pe[a].idle < 2) continue;
+                bool starved = pe[a].isPatrol && pe[a].fuel < cfg->F_max / 4;
+                if (starved)
+                    for (int r = 0; r < A; ++r)
+                        if (refuelerEndCell[r] >= 0) {
+                            int rt = 0;
+                            for (const Action& act : plan.perAgent[r]) {
+                                if (act.kind == Action::MOVE) rt += 2;
+                                else rt += act.k;
+                            }
+                            tankerReachV[a] = std::max(tankerReachV[a], day.steps - rt);
+                        }
+                for (int si = 0; si < NS; ++si) {
+                    int scell = map->spots[si].cell;
+                    int d = ap->steps(pe[a].cell, scell);
+                    if (d < 0 || d > pe[a].idle) continue;
+                    int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
+                    int score = stock * 100 - d
+                              - 40 * tomorrowJamRisk(scell) * std::max(1, 4 - d);
+                    if (spotBrandFresh && !spotBrandFresh->empty()
+                        && (*spotBrandFresh)[si])
+                        score += BRAND_BONUS;
+                    if (spotOrphanDist && !spotOrphanDist->empty()
+                        && !getenv("PARK_ORPHAN_OFF")) {
+                        int od = (*spotOrphanDist)[si];
+                        if (od >= 0) {
+                            int k = 3;
+                            score += od <= k ? 140 - od * 20
+                                             : std::max(0, 140 - k * 20 - (od - k) * 10);
+                        }
+                    }
+                    if (starved && tankerReachV[a] >= 0) {
+                        for (int r = 0; r < A; ++r) {
+                            if (refuelerEndCell[r] < 0) continue;
+                            int dr = ap->steps(refuelerEndCell[r], scell);
+                            if (dr < 0) dr = 999;
+                            if (dr > tankerReachV[a]) score -= (dr - tankerReachV[a]) * 30;
+                        }
+                    }
+                    val[a][si] = score;
+                }
+            }
+            // ---- pass 2: greedy joint allocation, chains+cells exclusive ----
+            std::vector<int> chainTaken(1024, 0);
+            std::vector<int> cellTaken(map->N, 0);
+            std::vector<int> parkTarget(A, -1);
+            int nPicked = 0;
+            while (nPicked < A) {
+                int ba = -1, bs = -1, bv = -1;
+                for (int a = 0; a < A; ++a) {
+                    if (!pe[a].isPatrol || parkTarget[a] >= 0 || pe[a].idle < 2) continue;
+                    for (int si = 0; si < NS; ++si) {
+                        int v = val[a][si];
+                        if (v < 0) continue;
+                        int scell = map->spots[si].cell;
+                        if (cellTaken[scell]) continue;
+                        // DAWN-CHAIN EXCLUSIVITY (the core fix): a chain only
+                        // pays credit ONCE at dawn; a later agent eyeing an
+                        // already-claimed chain sees marginal ~0 (portions
+                        // only: keep small residual via stock).
+                        int ch = map->spots[si].chain;
+                        int marg = chainTaken[ch]
+                            ? std::max(0, v - (BRAND_BONUS + 140)) // strip bonuses
+                            : v;
+                        if (marg > bv) { bv = marg; ba = a; bs = si; }
+                    }
+                }
+                if (ba < 0) break;
+                int scell = map->spots[bs].cell;
+                parkTarget[ba] = scell;
+                chainTaken[map->spots[bs].chain] = 1;
+                cellTaken[scell] = 1;
+                ++nPicked;
+            }
+            // ---- emit moves (shared legacy emitter, per-picked agent) ----
+            for (int a = 0; a < A; ++a) {
+                if (parkTarget[a] < 0 || !pe[a].isPatrol) continue;
+                int target = parkTarget[a];
+                if (map->terrain[target] == Terrain::ROAD) {
+                    int alt = nearestNonRoadNeighborOf(target, pe[a].cell, pe[a].idle, day, tomorrowJamRisk);
+                    if (alt >= 0 && ap->steps(pe[a].cell, alt) <= pe[a].idle) target = alt;
+                }
+                if (target == pe[a].cell) continue;
+                size_t undo = plan.perAgent[a].size();
+                int u = pe[a].cell, moved = 0, fuel = pe[a].fuel;
+                bool fail = false;
+                while (u != target) {
+                    int h = ap->hop(u, target);
+                    if (h < 0) { fail = true; break; }
+                    auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                    if (pe[a].isPatrol && cf > fuel) { fail = true; break; }
+                    plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                    moved += cs;
+                    if (moved > pe[a].idle) { fail = true; break; }
+                    if (pe[a].isPatrol) fuel -= cf;
+                    u = h;
+                }
+                if (fail) plan.perAgent[a].resize(undo);
+            }
+            // agents with no target: legacy road-shift only
+            for (int a = 0; a < A; ++a) {
+                if (parkTarget[a] >= 0 || !pe[a].isPatrol) continue;
+                int cell = pe[a].cell;
+                if (map->terrain[cell] != Terrain::ROAD) continue;
+                int alt = nearestNonRoad(cell, pe[a].idle, day, tomorrowJamRisk);
+                if (alt < 0) continue;
+                size_t undo = plan.perAgent[a].size();
+                int u = cell, moved = 0, fuel = pe[a].fuel;
+                bool fail = false;
+                while (u != alt) {
+                    int h = ap->hop(u, alt);
+                    if (h < 0) { fail = true; break; }
+                    auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                    if (pe[a].isPatrol && cf > fuel) { fail = true; break; }
+                    plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                    moved += cs;
+                    if (moved > pe[a].idle) { fail = true; break; }
+                    if (pe[a].isPatrol) fuel -= cf;
+                    u = h;
+                }
+                if (fail) plan.perAgent[a].resize(undo);
+            }
+            return; // joint path done
+        }
+        // ===================== legacy sequential park (below) =====================
+        for (int a = 0; a < A; ++a) {
+            bool isPatrol = start[a].type == AgentType::PATROL;
+            int cell = start[a].cell;
+            int t = 0;
+            int fuel = isPatrol ? start[a].fuel : 0;
+            for (const Action& act : plan.perAgent[a]) {
+                if (act.kind == Action::MOVE) {
+                    auto [cs, cf] = grid->cost(cell, day.roadState[cell]);
+                    t += cs;
+                    if (isPatrol) fuel -= cf;
                     cell = act.target;
                 } else {
                     t += act.k;

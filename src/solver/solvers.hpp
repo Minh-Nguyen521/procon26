@@ -1124,6 +1124,71 @@ protected:
         return w.wRoadJamRisk * bands + w.wRoadJamRisk * s / (2 * w.roadBusyThreshold);
     }
 
+    // ---- Item 3 (traffic-aware planner) — jam-aware routing energy ----
+    // HEX_TRAFFIC_PLAN=1 (default OFF): the SA fastEval replays macros on the
+    // CLEAR-cost APSP tables while the REAL simulator charges today's
+    // CROWDED(2)/JAMMED(4) step costs — so SA happily routes through jammed
+    // roads the simulator then punishes with wasted steps (= lost chains).
+    // jamLegPenalty charges, per hop of an APSP leg, (state_mult - 1) extra
+    // steps on road cells whose day.roadState != CLEAR, weighted by
+    // HEX_JAM_PENALTY (default 300). Plus a small predicted-exposure bonus on
+    // road cells the opponent forecast flags (pooled traffic counter -> next
+    // days flip congested; forecast plumbed via setOpponentForecast exactly
+    // like the EndOfDayOptimizer path in rest_main). fastEval only: the real
+    // evalSchedule already charges actual step costs, so the reported best
+    // never depends on this estimate.
+    static long long jamPenaltyWeight() {
+        static const long long w =
+            (getenv("HEX_TRAFFIC_PLAN") && atoi(getenv("HEX_TRAFFIC_PLAN")) == 1)
+                ? (getenv("HEX_JAM_PENALTY") ? atoll(getenv("HEX_JAM_PENALTY"))
+                                             : 300LL)
+                : 0LL;
+        return w;
+    }
+    long long jamLegPenalty(int from, int to, const DayInfo& day) const {
+        long long W = jamPenaltyWeight();
+        if (W <= 0 || from < 0 || to < 0 || from == to) return 0;
+        const auto& rs = day.roadState;
+        long long total = 0;
+        int u = from, guard = 0;
+        while (u != to && ++guard <= 4096) {
+            int h = this->ap_->hop(u, to);
+            if (h < 0) break;
+            u = h;
+            if (u < 0 || u >= (int)rs.size()) break;
+            if (this->map_->terrain[u] == Terrain::ROAD && rs[u] != RoadState::CLEAR)
+                total += W * (ROAD_STEPS[(int)rs[u]] - 1);   // CLEAR=1 CROWDED=2 JAMMED=4
+            if (!oppForecast_.empty() && u < (int)oppForecast_.size()
+                && this->map_->terrain[u] == Terrain::ROAD && rs[u] == RoadState::CLEAR) {
+                int f = oppForecast_[u]; // predicted pooled idle -> congestion
+                if (f >= 6) total += 2 * W;
+                else if (f >= 3) total += W;
+            }
+        }
+        return total;
+    }
+    // Whole-schedule jam penalty (for re-syncing the SA fast baseline after a
+    // full-eval adoption, so the fast gate stays on the same scale as
+    // fastEvalSchedule). Zero when the gate is OFF (bit-identical to before).
+    long long schedFastJamPenalty(const Schedule& s, const DayInfo& day,
+                                  std::span<const AgentState> start,
+                                  const std::array<AgentType, MAX_AGENTS>& types) const {
+        if (jamPenaltyWeight() <= 0) return 0;
+        long long pen = 0;
+        for (int a = 0; a < (int)start.size() && a < MAX_AGENTS; ++a) {
+            if (types[a] != AgentType::PATROL) continue;
+            int cell = start[a].cell;
+            for (int i = 0; i < s.len[a]; ++i) {
+                const Macro& m = s.macro[a][i];
+                int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
+                              ? m.cell : this->map_->spots[m.spot].cell;
+                pen += jamLegPenalty(cell, dst, day);
+                cell = dst;
+            }
+        }
+        return pen;
+    }
+
     inline int viaCount(int fromSpot, int toSpot) const {
         if (viaNS <= 0 || fromSpot < 0 || toSpot < 0
             || fromSpot >= viaNS || toSpot >= viaNS) return 0;
@@ -1158,7 +1223,8 @@ public:
          std::array<int, 128> claimedCnt{}; // per-spot claims (multi-claim)
          std::array<BitBoard, MAX_AGENTS> perAgentSeen{};
          BitBoard dayChains;
-        long long fuelDeficit = 0;
+         long long fuelDeficit = 0;
+         long long jamPen = 0;
         for (int a = 0; a < A; ++a) {
             if (types[a] != AgentType::PATROL) continue;
             int cell = start[a].cell, t = 0, fuel = start[a].fuel;
@@ -1170,6 +1236,10 @@ public:
                 if (d < 0) return fe;
                 int f = ap_->fuel(cell, dst);
                 if (t + d > S) return fe;
+                // Item 3: today's CROWDED/JAMMED road cells cost the real
+                // simulator MORE steps than this CLEAR-table replay; charge
+                // the difference so SA stops routing through jams (gated).
+                jamPen += jamLegPenalty(cell, dst, day);
                 if (m.kind == MacroKind::MEET_REFUEL) {
                     // rendezvous needs 1 idle step and assumes refill (the real
                     // compiler confirms feasibility; here we only score)
@@ -1230,7 +1300,8 @@ public:
                   + w.wDailyChain * (long long)fe.chains
                   + w.wUdon * ((long long)fe.portions
                                + (getenv("DRIVEBY_OFF") ? 0 : (long long)fe.driveBy))
-                  - fuelPenalty_ * fuelDeficit;
+                   - fuelPenalty_ * fuelDeficit
+                   - jamPen;
         fe.valid = true;
         return fe;
     }
@@ -2049,7 +2120,7 @@ struct Annealer : SolverBase<SimT> {
         DayEvaluation curEv = bestEv;
         curDayChains_ = bestEv.dayChains;
         // fast-scale trackers (upgrade #3): seed from the incumbent's estimate
-        if (bestEv.valid) syncFastFromEval(bestEv); else curFast_ = 0;
+        if (bestEv.valid) syncFastFromEval(bestEv, best, day, start, types); else curFast_ = 0;
         bestFastScale_ = curFast_;
         long long iters = 0;
         long long sinceBest = 0;      // iterations since last improvement
@@ -2083,9 +2154,9 @@ struct Annealer : SolverBase<SimT> {
                         DayEvaluation ev = this->evalSchedule(day, start, repaired, types, weights_);
                         opFeedback(op, ev.valid && ev.energy > bestEv.energy);
                         if (ev.valid) { curEv = ev; cur = repaired; curDayChains_ = ev.dayChains;
-                            syncFastFromEval(ev);
+                            syncFastFromEval(ev, repaired, day, start, types);
                             if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; } }
-                        else { cur = best; syncFastFromEval(bestEv); } // restore if broken
+                        else { cur = best; syncFastFromEval(bestEv, best, day, start, types); } // restore if broken
                     }
                     sinceBest /= 2;
                 }
@@ -2097,15 +2168,18 @@ struct Annealer : SolverBase<SimT> {
                         opFeedback(op, ev.valid && ev.energy > bestEv.energy);
                         if (ev.valid) {
                             if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; }
-                            if (ev.energy >= curEv.energy) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev); }
+                            if (ev.energy >= curEv.energy) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev, repaired, day, start, types); }
                         }
                     }
                 }
             }
             Schedule cand = cur;
             // pick mutation: 5 ops, weighted — diversify gets a big share since
-            // criterion 2 (daily unique chains) outranks portions
-            int mut = (int)rng.below(7);
+            // criterion 2 (daily unique chains) outranks portions.
+            // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
+            // jam-shift reordering targeting CROWDED/JAMMED crossings.
+            static const int MUT_SLOTS_RUN = jamMutOn() ? 8 : 7;
+            int mut = (int)rng.below(MUT_SLOTS_RUN);
             bool ok = true;
             if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
             else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
@@ -2113,6 +2187,7 @@ struct Annealer : SolverBase<SimT> {
             else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
             else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
             else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
+            else if (mut == 7) ok = mutateShiftAroundJam(cand, patrolList, np, day, start);
             else ok = mutateLocalCluster(cand, patrolList, np, start);
             if (!ok) continue;
             // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
@@ -2304,11 +2379,15 @@ private:
 
     // Re-derive curFast_ from a full DayEvaluation (post-ALNS adoption), so the
     // fast gate stays consistent with the real trajectory. Mirrors the fixed
-    // fastEvalSchedule weighting (fresh vs day chains).
-    void syncFastFromEval(const DayEvaluation& ev) {
+    // fastEvalSchedule weighting (fresh vs day chains), INCLUDING the Item-3
+    // jam penalty of the adopted schedule so the gate stays on one scale.
+    void syncFastFromEval(const DayEvaluation& ev, const Schedule& sched,
+                          const DayInfo& day, std::span<const AgentState> start,
+                          const std::array<AgentType, MAX_AGENTS>& types) {
         curFast_ = weights_.wChain * (long long)countFresh_(ev.dayChains)
                  + weights_.wDailyChain * (long long)ev.dayChains.count()
-                 + weights_.wUdon * (long long)ev.portions;
+                 + weights_.wUdon * (long long)ev.portions
+                 - this->schedFastJamPenalty(sched, day, start, types);
     }
     int countFresh_(const std::bitset<1024>& dc) const {
         int fresh = 0;
@@ -2529,7 +2608,7 @@ private:
         Schedule cur = best;
         DayEvaluation curEv = bestEv;
         curDayChains_ = bestEv.dayChains;
-        if (bestEv.valid) syncFastFromEval(bestEv); else curFast_ = 0;
+        if (bestEv.valid) syncFastFromEval(bestEv, best, day, start, types); else curFast_ = 0;
         bestFastScale_ = curFast_;
         long long iters = 0, sinceBest = 0;
         int patrolList[MAX_AGENTS]; int np = 0;
@@ -2551,9 +2630,9 @@ private:
                     if (alnsRound(repaired, cur, patrolList, np, (int)spots.size(), start, day, op) && op >= 0) {
                         DayEvaluation ev = this->evalSchedule(day, start, repaired, types, weights_);
                         opFeedback(op, ev.valid && ev.energy > bestEv.energy);
-                        if (ev.valid) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev);
+                        if (ev.valid) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev, repaired, day, start, types);
                             if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; } }
-                        else { cur = best; syncFastFromEval(bestEv); }
+                        else { cur = best; syncFastFromEval(bestEv, best, day, start, types); }
                     }
                     sinceBest /= 2;
                 }
@@ -2566,13 +2645,16 @@ private:
                         opFeedback(op, ev.valid && ev.energy > bestEv.energy);
                         if (ev.valid) {
                             if (ev.energy > bestEv.energy) { bestEv = ev; best = repaired; sinceBest = 0; }
-                            if (ev.energy >= curEv.energy) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev); }
+                            if (ev.energy >= curEv.energy) { cur = repaired; curEv = ev; curDayChains_ = ev.dayChains; syncFastFromEval(ev, repaired, day, start, types); }
                         }
                     }
                 }
             }
             Schedule cand = cur;
-            int mut = (int)rng.below(7);
+            // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
+            // jam-shift reordering targeting CROWDED/JAMMED crossings.
+            static const int MUT_SLOTS = jamMutOn() ? 8 : 7;
+            int mut = (int)rng.below(MUT_SLOTS);
             bool ok = true;
             if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
             else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
@@ -2580,6 +2662,7 @@ private:
             else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
             else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
             else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
+            else if (mut == 7) ok = mutateShiftAroundJam(cand, patrolList, np, day, start);
             else ok = mutateLocalCluster(cand, patrolList, np, start);
             if (!ok) continue;
             // same fast-gate discipline as run()
@@ -2900,6 +2983,66 @@ public:
         int a = patrol[rng.below(np)];
         if (s.len[a] == 0) return false;
         s.len[a]--;
+        return true;
+    }
+
+    // Item 3 / component 2 — JAM-SHIFT mutation (HEX_JAM_MUT=1, default OFF):
+    // find a GOTO_SPOT macro whose APSP route enters >=1 road cell with
+    // day.roadState >= CROWDED, then swap it with an ADJACENT macro in the
+    // same patrol's sequence — reordering often makes the jammed leg vanish
+    // (different entry cell each side) or defers it past better harvest
+    // order. Acceptance is the normal fastEval/Metropolis path (jam penalty
+    // of component 1 prices the crossing, so the swap survives only when the
+    // reroute is genuinely better).
+    static bool jamMutOn() {
+        static const bool on =
+            getenv("HEX_JAM_MUT") && atoi(getenv("HEX_JAM_MUT")) == 1;
+        return on;
+    }
+    bool legCrossesJam(int from, int to, const DayInfo& day) const {
+        if (from < 0 || to < 0 || from == to) return false;
+        if ((int)day.roadState.size() < this->map_->N) return false;
+        int u = from, guard = 0;
+        while (u != to && ++guard <= 4096) {
+            int h = this->ap_->hop(u, to);
+            if (h < 0) return false;
+            u = h;
+            if (u < 0 || u >= (int)day.roadState.size()) return false;
+            if (this->map_->terrain[u] == Terrain::ROAD
+                && day.roadState[u] != RoadState::CLEAR) return true;
+        }
+        return false;
+    }
+    bool mutateShiftAroundJam(Schedule& s, const int* patrol, int np,
+                              const DayInfo& day,
+                              std::span<const AgentState> start) {
+        const auto& spots = this->map_->spots;
+        // collect candidate (patrol, position) macros crossing a jam cell
+        int candA[MAX_MACRO], candI[MAX_MACRO];
+        int nc = 0;
+        for (int trial = 0; trial < 8 && nc < MAX_MACRO; ++trial) {
+            int a = patrol[rng.below(np)];
+            int cell = start[a].cell;
+            for (int i = 0; i < s.len[a] && nc < MAX_MACRO; ++i) {
+                const Macro& m = s.macro[a][i];
+                int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
+                              ? m.cell : spots[m.spot].cell;
+                if (m.kind == MacroKind::GOTO_SPOT && legCrossesJam(cell, dst, day)) {
+                    candA[nc] = a; candI[nc] = i; ++nc;
+                    break; // one candidate per sampled patrol per trial
+                }
+                cell = dst;
+            }
+        }
+        if (nc == 0) return false;
+        int pick = (int)rng.below(nc);
+        int a = candA[pick], i = candI[pick];
+        int j = i + (rng.below(2) ? 1 : -1);
+        if (j < 0 || j >= s.len[a]) return false;
+        if (s.macro[a][i].kind != MacroKind::GOTO_SPOT
+            || s.macro[a][j].kind != MacroKind::GOTO_SPOT) return false;
+        if (s.macro[a][i].spot == s.macro[a][j].spot) return false;
+        std::swap(s.macro[a][i], s.macro[a][j]);
         return true;
     }
 };

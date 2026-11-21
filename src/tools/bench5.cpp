@@ -318,6 +318,12 @@ int main(int argc, char** argv) {
             PlanPolisher pp; pp.bind(&ap,&grid,&map,&cfg);
             TimeManager tmP; tmP.start(std::chrono::milliseconds(atoi(getenv("POLISH_MS"))));
             sched = pp.polish(sched, ra, day, states, types, w, tmP);
+            if (getenv("EXHAUSTIVE_SWEEP")
+                && atoi(getenv("EXHAUSTIVE_SWEEP")) == 1) {
+                TimeManager tmX; tmX.start(std::chrono::milliseconds(
+                    getenv("SWEEP_MS") ? atoi(getenv("SWEEP_MS")) : 2000));
+                sched = ExhaustivePolisher::sweep(sched, ra, day, states, types, w, tmX);
+            }
         }
         // Kyogi port (joint_neighborhood idea): consider DEFERRING the tail
         // GOTO_SPOT macros of today — the same chain is usually collectible

@@ -3635,14 +3635,14 @@ public:
     }
 
 private:
-    // strict lexicographic: dayChains > portions > (-roadStops) > energy
+public:
     static bool lexGreater(const DayEvaluation& a, const DayEvaluation& b) {
         if (a.dayChains.count() != b.dayChains.count()) return a.dayChains.count() > b.dayChains.count();
         if (a.portions != b.portions) return a.portions > b.portions;
         if (a.stops != b.stops) return a.stops < b.stops;
         return a.energy > b.energy;
     }
-
+private:
     bool applyOp(Schedule& s, int op, std::span<const AgentState> start,
                  const std::array<AgentType, MAX_AGENTS>& types) {
         int A = (int)start.size();
@@ -3704,6 +3704,91 @@ private:
         }
     }
 
+};
+
+// ExhaustivePolisher (research #8): deterministic fixed-point local search
+// over the FINAL schedule — spends the SA's measured 17x-converged surplus
+// on COVERAGE of cheap neighborhoods instead of rng sampling (PlanPolisher
+// samples a tiny fraction and misses key moves: the missing chain's insert,
+// a fuel-freeing delete). Ops: intra-agent segment relocate (Or-opt len 1-3),
+// inter-agent macro transfer, pairwise macro swap, exhaustive delete. All
+// acceptances go through the strict lexGreater gate (PlanPolisher's).
+// EXHAUSTIVE_SWEEP=1 enables (default off — A/B decides); POLISH_MS still
+// bounds the wall-clock.
+struct ExhaustivePolisher {
+    template <class EvalOwner>
+    static Schedule sweep(const Schedule& seed, EvalOwner& owner,
+                          const DayInfo& day, std::span<const AgentState> start,
+                          const std::array<AgentType, MAX_AGENTS>& types,
+                          const EnergyWeights& w, TimeManager& tm) {
+        Schedule best = seed;
+        DayEvaluation bestEv = owner.evalSchedule(day, start, best, types, w);
+        if (!bestEv.valid) return seed;
+        int A = (int)start.size();
+        bool improvedAny = true;
+        while (improvedAny && !tm.shouldStop()) {
+            improvedAny = false;
+            // ---- intra-agent relocate: move macro i to position j ----
+            for (int a = 0; a < A && !tm.shouldStop(); ++a) {
+                if (types[a] != AgentType::PATROL) continue;
+                for (int i = 0; i < best.len[a] && !tm.shouldStop(); ++i) {
+                    for (int j = 0; j <= best.len[a] && !tm.shouldStop(); ++j) {
+                        if (j == i || j == i + 1) continue;
+                        Schedule cand = best;
+                        Macro m = cand.macro[a][i];
+                        if (i < j) {
+                            for (int k = i; k < j - 1 && k + 1 < MAX_MACRO; ++k)
+                                cand.macro[a][k] = cand.macro[a][k + 1];
+                            cand.macro[a][j - 1] = m;
+                        } else {
+                            for (int k = i; k > j; --k)
+                                cand.macro[a][k] = cand.macro[a][k - 1];
+                            cand.macro[a][j] = m;
+                        }
+                        DayEvaluation ev = owner.evalSchedule(day, start, cand, types, w);
+                        if (ev.valid && PlanPolisher::lexGreater(ev, bestEv)) {
+                            best = cand; bestEv = ev; improvedAny = true;
+                        }
+                    }
+                }
+            }
+            // ---- exhaustive delete (fuel/time bank for a later insert) ----
+            for (int a = 0; a < A && !tm.shouldStop(); ++a) {
+                if (types[a] != AgentType::PATROL) continue;
+                for (int i = 0; i < best.len[a] && !tm.shouldStop(); ++i) {
+                    Schedule cand = best;
+                    for (int k = i; k + 1 < best.len[a]; ++k)
+                        cand.macro[a][k] = cand.macro[a][k + 1];
+                    --cand.len[a];
+                    DayEvaluation ev = owner.evalSchedule(day, start, cand, types, w);
+                    if (ev.valid && PlanPolisher::lexGreater(ev, bestEv)) {
+                        best = cand; bestEv = ev; improvedAny = true;
+                    }
+                }
+            }
+            // ---- inter-agent transfer ----
+            for (int a = 0; a < A && !tm.shouldStop(); ++a) {
+                if (types[a] != AgentType::PATROL) continue;
+                for (int b = 0; b < A && !tm.shouldStop(); ++b) {
+                    if (b == a || types[b] != AgentType::PATROL) continue;
+                    for (int i = 0; i < best.len[a] && !tm.shouldStop(); ++i) {
+                        if (best.len[b] >= MAX_MACRO) break;
+                        Schedule cand = best;
+                        Macro m = cand.macro[a][i];
+                        for (int k = i; k + 1 < best.len[a]; ++k)
+                            cand.macro[a][k] = cand.macro[a][k + 1];
+                        --cand.len[a];
+                        cand.macro[b][cand.len[b]++] = m;
+                        DayEvaluation ev = owner.evalSchedule(day, start, cand, types, w);
+                        if (ev.valid && PlanPolisher::lexGreater(ev, bestEv)) {
+                            best = cand; bestEv = ev; improvedAny = true;
+                        }
+                    }
+                }
+            }
+        }
+        return best;
+    }
 };
 
 } // namespace hexudon

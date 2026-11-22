@@ -609,6 +609,11 @@ int main() {
     // ALL teams over 2 days — ours included. Passing zeros here (the old
     // bug) meant the predictor never saw our own contribution: we jammed
     // ourselves and the EOD park never learned it.
+    // research #6: Park-then-Re-SA warm-start — end-of-day short SA on
+    // tomorrow's schedule from the parked end-states; next morning it
+    // competes with the greedy anchor. Gated PARK_RESA=1 (A/B 8-6-1,
+    // wash — default off).
+    static std::optional<Schedule> resaWarm;
     while (dayDone < bi.numDays) {
         if (limitHit()) return 0;
         // current-day info (409 while in agent-selection window -> wait)
@@ -1278,6 +1283,16 @@ int main() {
             // types desyncs plans from server-side kinds and regressed scores.
             sched = ra.greedyRollout(states, day, types);
             auto ev = ra.evalSchedule(day, states, sched, types, w);
+            // research #6: compete yesterday's parked Re-SA seed against the
+            // greedy anchor — beam/SA refine whichever wins.
+            if (resaWarm.has_value() && ev.valid) {
+                DayEvaluation evW = ra.evalSchedule(day, states, *resaWarm, types, w);
+                if (evW.valid && lexBetter(evW, ev)) {
+                    printf("[rest] day %d RESA warm-start beats greedy anchor\n", dayDone);
+                    sched = *resaWarm; ev = evW;
+                }
+            }
+            resaWarm.reset();
             if (ev.valid) bestEv = ev;
             finalizeSchedule(sched, plan);
             // PRACTICE_HOLD_ANCHOR: practice servers advance days ON SUBMIT
@@ -1499,6 +1514,71 @@ int main() {
         // skip above): an earlier rejected submit stays retryable — the
         // day-gate (server already advanced) still protects against dupes.
         if (daySubmittedOk) submittedDay = dayDone;
+
+        // research #6: Park-then-Re-SA — from THIS day's final (parked +
+        // tail-mined) plan end-states, sketch tomorrow's schedule with a
+        // short SA. Parking shaped the dawn positions/fuel; matchMask
+        // carries the C1 lock. Next morning the seed competes with the
+        // greedy anchor (lexBetter gate). PARK_RESA=1 enables; A/B 15-pair
+        // was 8-6-1 (wash) so default OFF per shipping discipline.
+        resaWarm.reset();
+        if (daySubmittedOk
+            && dayDone + 1 < bi.numDays
+            && getenv("PARK_RESA") && atoi(getenv("PARK_RESA")) == 1) {
+            CoreSimulator csE;
+            SimResult rE = csE.simulate(bi.map, grid, rules, bi.cfg, day, states, plan);
+            if (rE.ok) {
+                DayInfo tmr;
+                tmr.steps = (dayDone + 1 < (int)bi.daySteps.size())
+                                ? bi.daySteps[dayDone + 1] : day.steps;
+                {
+                    std::vector<int> knownWin(bi.map.N, 0);
+                    if ((int)ownYesterdayStops.size() == bi.map.N)
+                        for (int c = 0; c < bi.map.N; ++c)
+                            knownWin[c] += ownYesterdayStops[c];
+                    tmr.roadState = trafficPred.predictRoadState(knownWin);
+                    bool predClr = true;
+                    for (RoadState rs : tmr.roadState)
+                        if (rs != RoadState::CLEAR) { predClr = false; break; }
+                    if (predClr) tmr.roadState = day.roadState;
+                }
+                // tomorrow's weight profile (mirrors the per-day block)
+                EnergyWeights wT = wBase;
+                {
+                    int dl = bi.numDays - (dayDone + 2);
+                    bool eg = egDays > 0 && dl < egDays;
+                    bool mid = !eg && egWDaily > 0
+                               && (int)matchMask.count() * 10 >= bi.map.numChains * 9;
+                    if (eg || mid) {
+                        if (egWDaily > 0) wT.wDailyChain = egWDaily;
+                    }
+                }
+                RoleAssigner<CoreSimulator> raT(bi.map, grid, rules, bi.cfg, *apToday);
+                raT.setFuelPenalty(scfg.fuelPenalty);
+                raT.setViaTable(viaTbl, viaNS);
+                raT.setMatchCollected(matchMask);
+                Schedule seed = raT.greedyRollout(rE.endStates, tmr, types);
+                DayEvaluation evT = raT.evalSchedule(tmr, rE.endStates, seed, types, wT);
+                if (evT.valid) {
+                    Annealer<CoreSimulator> anT(bi.map, grid, rules, bi.cfg, *apToday);
+                    anT.weights_ = wT;
+                    anT.setFuelPenalty(scfg.fuelPenalty);
+                    anT.setViaTable(viaTbl, viaNS);
+                    anT.setMatchCollected(matchMask);
+                    anT.setSeed(0xbeefULL + dayDone);
+                    int resaMs = getenv("PARK_RESA_MS")
+                               ? atoi(getenv("PARK_RESA_MS")) : 1000;
+                    TimeManager tmT;
+                    tmT.endBy(std::chrono::steady_clock::now()
+                              + std::chrono::milliseconds(resaMs));
+                    DayEvaluation bestT = evT;
+                    Schedule sk = anT.run(rE.endStates, tmr, types, seed, bestT,
+                                         800.0, 5.0, tmT);
+                    resaWarm = sk;
+                    logf("day %d Re-SA: warmed tomorrow schedule", dayDone);
+                }
+            }
+        }
 
         // wait for the server's day clock to advance before re-polling.
         // SHORT poll (not 0.8*daySeconds): the long blind sleep was measured

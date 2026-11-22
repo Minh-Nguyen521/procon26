@@ -218,6 +218,10 @@ int main(int argc, char** argv) {
     long long totPortions=0, totDailyTypes=0; long long totChMask=0;
     std::bitset<1024> matchMask; // chains collected so far this MATCH
     CoreSimulator cs;
+    // research #6: Park-then-Re-SA — end-of-day short SA on tomorrow's plan
+    // from the parked end-states; next morning it competes with the greedy
+    // anchor as a warm-start seed (gate PARK_RESA=1).
+    std::optional<Schedule> warmNext;
 
     int dayNo=0;
     for (const DayEntry& de : allDays) {
@@ -253,6 +257,15 @@ int main(int argc, char** argv) {
           if (getenv("MATCH_MASK")) ra.setMatchCollected(matchMask);
         Schedule sched = ra.greedyRollout(states, day, types);
         DayEvaluation ev = ra.evalSchedule(day, states, sched, types, w);
+        // research #6: compete the parked Re-SA warm seed against the
+        // greedy anchor — beam/SA then refine whichever wins.
+        if (warmNext.has_value() && ev.valid) {
+            DayEvaluation evW = ra.evalSchedule(day, states, *warmNext, types, w);
+            if (evW.valid && evW.energy > ev.energy) {
+                ev = evW; sched = *warmNext;
+                fprintf(stderr, "  RESA warm-start adopted day %d\n", dayNo);
+            }
+        }
         std::optional<Schedule> beamSched;
          {
             // beam budget knob: BEAM_MS (fixed ms, default 300). The SA
@@ -499,6 +512,44 @@ int main(int argc, char** argv) {
                 for (int c=0;c<64;++c) if (r.dayChains.test(c)) totChMask |= 1LL<<c;
                 for (int c=0;c<1024;++c) if (r.dayChains.test(c)) matchMask.set(c);
                 for (int a=0;a<A;++a) states[a]=r.endStates[a];
+                // research #6: Park-then-Re-SA — from the parked end
+                // states, spend a short SA budget sketching TOMORROW's
+                // schedule. Everything (parking shapes start cells/fuel,
+                // matchMask/stock carry over) is already post-park truth.
+                warmNext.reset();
+                if (getenv("PARK_RESA") && atoi(getenv("PARK_RESA")) == 1
+                    && dayNo < (int)allDays.size()) {
+                    DayInfo tmr; tmr.steps = allDays[dayNo].steps;
+                    tmr.roadState = allDays[dayNo].road;
+                    // tomorrow's weight profile (endgame/mid-daily shift)
+                    int dl = (int)allDays.size() - dayNo - 1;
+                    EnergyWeights wT = wBase;
+                    if (EG_DAYS > 0 && dl < EG_DAYS) {
+                        if (EG_WDAILY > 0) wT.wDailyChain = EG_WDAILY;
+                        if (EG_UDON_DIV > 1) wT.wUdon /= EG_UDON_DIV;
+                    } else if (EG_WDAILY > 0 && getenv("MID_DAILY_BOOST")
+                               && (int)matchMask.count() * 10 >= map.numChains * 9) {
+                        wT.wDailyChain = EG_WDAILY;
+                    }
+                    RoleAssigner<CoreSimulator> raT(map,grid,rules,cfg,ap);
+                    raT.setFuelPenalty(FP);
+                    raT.setViaTable(viaTbl, viaNS);
+                    if (getenv("MATCH_MASK")) raT.setMatchCollected(matchMask);
+                    Schedule seed = raT.greedyRollout(states, tmr, types);
+                    DayEvaluation evT = raT.evalSchedule(tmr, states, seed, types, wT);
+                    if (evT.valid) {
+                        Annealer<CoreSimulator> anT(map,grid,rules,cfg,ap);
+                        anT.weights_=wT; anT.setFuelPenalty(FP);
+                        anT.setSeed((getenv("BENCH_SEED") ? atoll(getenv("BENCH_SEED")) : 777) + 100*dayNo);
+                        anT.setViaTable(viaTbl, viaNS);
+                        if (getenv("MATCH_MASK")) anT.setMatchCollected(matchMask);
+                        long long ri = getenv("PARK_RESA_ITERS")
+                                     ? atoll(getenv("PARK_RESA_ITERS"))
+                                     : ITERS / 4;
+                        warmNext = anT.runCapped(states, tmr, types, seed, evT,
+                                                 800.0, 5.0, ri);
+                    }
+                }
             }
         }
     }

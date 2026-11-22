@@ -98,3 +98,15 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # Orphan-park is the strongest fix of the project (paired +142 daily/+356 srv,
 # W13-L2 p~0.002; 7-seed all-boards-positive). Live: bab7 +11/+44, b501 +15/+29,
 # aa3b +4/+13; d747/ff3e single-run dips within noise (their bench arms rose).
+
+## 2026-11-22 — research #6 Park-then-Re-SA landed (gate OFF)
+- Idea: end-of-day short SA sketches TOMORROW's schedule from the parked
+  end-states; next morning the seed competes with the greedy anchor
+  (lexBetter gate) before beam/SA refine it.
+- 15-pair A/B (live5 x seeds 1000/2000/3000): 8-6-1 W-L-T; daily sum
+  4394 vs 4392, srv +33/5296 (+0.6%) — wash, sign-test ns.
+- Per discipline: landed default OFF. Gates: PARK_RESA=1 (enable),
+  PARK_RESA_MS (live budget, default 1000ms), PARK_RESA_ITERS
+  (bench iters, default ITERS/4).
+- 10-algo list status: #6 done -> only #7 (two-phase planner, low
+  confidence) remains.

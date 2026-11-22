@@ -1283,6 +1283,48 @@ int main() {
             // types desyncs plans from server-side kinds and regressed scores.
             sched = ra.greedyRollout(states, day, types);
             auto ev = ra.evalSchedule(day, states, sched, types, w);
+            // research #7 prototype: two-phase planner — Voronoi chain
+            // partition by patrol start cell, restricted greedy competes
+            // with the free anchor (same as bench5 mirror). 25-pair A/B
+            // 12-13 (wash) -> gated HEX_TWO_PHASE=1, default OFF.
+            if (getenv("HEX_TWO_PHASE") && atoi(getenv("HEX_TWO_PHASE")) == 1
+                && ev.valid) {
+                int nPat = 0, patIdx[MAX_AGENTS];
+                for (int a = 0; a < A; ++a)
+                    if (types[a] == AgentType::PATROL) patIdx[nPat++] = a;
+                if (nPat >= 2) {
+                    static std::vector<std::bitset<1024>> part;
+                    part.assign(A, {});
+                    std::vector<int> chainCnt(A, 0);
+                    for (const Spot& s : bi.map.spots) {
+                        int sx = s.cell % bi.map.W, sy = s.cell / bi.map.W;
+                        int bestA = -1; long long bestD = LLONG_MAX;
+                        for (int k = 0; k < nPat; ++k) {
+                            int a = patIdx[k];
+                            int ax = states[a].cell % bi.map.W, ay = states[a].cell / bi.map.W;
+                            long long dd = (ax-sx)*(long long)(ax-sx) + (ay-sy)*(long long)(ay-sy);
+                            if (dd < bestD) { bestD = dd; bestA = a; }
+                        }
+                        if (bestA >= 0 && !part[bestA].test(s.chain)) {
+                            part[bestA].set(s.chain); ++chainCnt[bestA];
+                        }
+                    }
+                    bool balanced = true;
+                    for (int k = 0; k < nPat; ++k)
+                        if (chainCnt[patIdx[k]] == 0) balanced = false;
+                    if (balanced) {
+                        ra.setChainPartition(&part, A);
+                        Schedule rSched = ra.greedyRollout(states, day, types);
+                        ra.clearChainPartition();
+                        DayEvaluation rev = ra.evalSchedule(day, states, rSched, types, w);
+                        if (rev.valid && lexBetter(rev, ev)) {
+                            printf("[rest] day %d TWO_PHASE restricted rollout beats anchor\n",
+                                   dayDone);
+                            sched = rSched; ev = rev;
+                        }
+                    }
+                }
+            }
             // research #6: compete yesterday's parked Re-SA seed against the
             // greedy anchor — beam/SA refine whichever wins.
             if (resaWarm.has_value() && ev.valid) {

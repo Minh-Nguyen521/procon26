@@ -1988,6 +1988,9 @@ public:
                     // gains (seenGain branch) where chain work is exhausted,
                     // and only while stock remains: claimedCount < maxStock.
                     int curClaims = claimedCount[si];
+                    // research #7: honor a per-agent chain partition when set
+                    if (chainAllowed_ && a < chainAllowedA_
+                        && !(*chainAllowed_)[a].test(spots[si].chain)) continue;
                     if (curClaims >= 1) {
                         // allow dup only when MY chain is already collected
                         // today (pure portions top-up, zero chain opportunity
@@ -2227,6 +2230,17 @@ public:
 
     void setTuning(const SolverTuning& t) { tune_ = t; }
     SolverTuning tune_;
+
+    // research #7 (two-phase planner): per-agent allowed-chain masks for
+    // restricted construction. nullptr = unrestricted (default). Phase 1
+    // (partition) lives in the callers; greedyRollout only honors the mask.
+    void setChainPartition(const std::vector<std::bitset<1024>>* p,
+                           int nAgents) {
+        chainAllowed_ = p; chainAllowedA_ = nAgents;
+    }
+    void clearChainPartition() { chainAllowed_ = nullptr; }
+    const std::vector<std::bitset<1024>>* chainAllowed_ = nullptr;
+    int chainAllowedA_ = 0;
 };
 
 // ================= Stage 2: Macro-Action Beam Search =================

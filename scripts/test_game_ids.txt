@@ -110,3 +110,13 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   (bench iters, default ITERS/4).
 - 10-algo list status: #6 done -> only #7 (two-phase planner, low
   confidence) remains.
+
+## 2026-11-22 — research #7 two-phase planner landed (gate OFF)
+- Voronoi chain->patrol partition (nearest start-cell Euclid) + restricted
+  greedyRollout via setChainPartition; competes with free anchor (lexBetter).
+- Paired A/B live5: seeds 1000-3000 9-5-1 (+44 daily), but seeds 4000/5000
+  flipped 3-7 -> aggregate 12-13 over 25 pairs = wash / false-positive
+  pattern (same as EXHAUSTIVE_SWEEP).
+- Land gate HEX_TWO_PHASE=1 default OFF. setChainPartition machinery stays
+  (guard is 2 lines in greedyRollout) for future partition strategies.
+- 10-algo list COMPLETE (all tried; shipped: #1,#4,#9 + forensic set).

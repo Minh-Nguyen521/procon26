@@ -257,6 +257,54 @@ int main(int argc, char** argv) {
           if (getenv("MATCH_MASK")) ra.setMatchCollected(matchMask);
         Schedule sched = ra.greedyRollout(states, day, types);
         DayEvaluation ev = ra.evalSchedule(day, states, sched, types, w);
+        // research #7 prototype: two-phase planner — phase 1 partitions
+        // chains among patrols (Voronoi by start cell to chain centroid),
+        // phase 2 rolls out RESTRICTED to the partition. Competes with the
+        // free greedy anchor; winner feeds beam/SA. HEX_TWO_PHASE=1 gates.
+        if (getenv("HEX_TWO_PHASE") && atoi(getenv("HEX_TWO_PHASE")) == 1
+            && ev.valid) {
+            int nPat = 0, patIdx[MAX_AGENTS];
+            for (int a = 0; a < A; ++a)
+                if (types[a] == AgentType::PATROL) patIdx[nPat++] = a;
+            if (nPat >= 2) {
+                // chain -> nearest patrol by start-cell distance
+                static std::vector<std::bitset<1024>> part;
+                part.assign(A, {});
+                std::vector<int> chainCnt(A, 0);
+                for (auto& s : map.spots) {
+                    int sx = s.cell % map.W, sy = s.cell / map.W;
+                    int bestA = -1; long long bestD = LLONG_MAX;
+                    for (int k = 0; k < nPat; ++k) {
+                        int a = patIdx[k];
+                        int ax = states[a].cell % map.W, ay = states[a].cell / map.W;
+                        long long dd = (ax-sx)*(long long)(ax-sx) + (ay-sy)*(long long)(ay-sy);
+                        if (dd < bestD) { bestD = dd; bestA = a; }
+                    }
+                    if (bestA >= 0 && !part[bestA].test(s.chain)) {
+                        part[bestA].set(s.chain); ++chainCnt[bestA];
+                    }
+                }
+                bool balanced = true;
+                for (int k = 0; k < nPat; ++k)
+                    if (chainCnt[patIdx[k]] == 0) balanced = false;
+                if (balanced) {
+                    ra.setChainPartition(&part, A);
+                    Schedule rSched = ra.greedyRollout(states, day, types);
+                    ra.clearChainPartition();
+                    DayEvaluation rev = ra.evalSchedule(day, states, rSched, types, w);
+                    if (rev.valid) {
+                        // lexicographic compare (chains > portions > energy)
+                        auto lexKey = [](const DayEvaluation& e) {
+                            return std::make_tuple((int)e.dayChains.count(), e.portions, e.energy);
+                        };
+                        if (lexKey(rev) > lexKey(ev)) {
+                            ev = rev; sched = rSched;
+                            fprintf(stderr, "  TWO_PHASE adopted day %d\n", dayNo);
+                        }
+                    }
+                }
+            }
+        }
         // research #6: compete the parked Re-SA warm seed against the
         // greedy anchor — beam/SA then refine whichever wins.
         if (warmNext.has_value() && ev.valid) {

@@ -345,3 +345,15 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # Note: P37-in-docker identity issue reopened — both engines currently
 # resolve to the ACTIVE .env token; needs explicit per-engine assignment
 # before the next H2H remote batch (incident class: Nov-22 merge).
+
+## 2026-11-24 (cont) — cfg_07 forensics: NO-TANKER catastrophic bug FIXED
+- cfg_07 (A=3, F=290, ~1200 total steps): ours bridge heuristic sent
+  kinds [0,0,0] (no tanker) while P37+c_staged sent [0,0,1]. Result: all 3
+  patrols ran DRY by day 3-4 (per-day fuel: 224->89->40), days 4-9
+  produced NOTHING (illegal plans, whole-day loss): ours 44/130 vs P37
+  110/279. Live (rest_main) already had short-fuel override v2 handling
+  this; the OURS_BRIDGE local/H2H path did not.
+- Fix (ours_client.py): A>=3 -> K=A-1 always (tanker mandatory). Retest
+  cfg_07: ours 109/242 vs P37 110/271 — from 47% to 89% of P37 srv,
+  daily tie. Kind selection now matches P37's own choice.
+- In flight: new-seed 10-game batch (cfgs 20261130) + cfg_08/09 reruns.

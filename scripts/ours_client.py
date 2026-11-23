@@ -263,11 +263,15 @@ def main():
     n_agents = len(setting["agents"])
     n_days = len(setting["daySteps"])
 
-    # choose kinds: mirrors our live heuristic (roughly K = A - 1 on A>=4)
+    # choose kinds: mirrors our live heuristic (K = A - 1 on A>=4).
+    # FIXED (cfg_07 forensics): A=3 used to go [0,0,0] — no tanker — and
+    # ran DRY by day 3-4 on long matches (F 290 vs ~1200 total fuel demand;
+    # whole days 4-9 vanished vs P37's [0,0,1]). Without a tanker a patrol
+    # that exhausts fuel produces illegal plans and loses whole days.
     if args.kinds:
         kinds = [int(x) for x in args.kinds.split(",")]
     else:
-        if n_agents >= 4:
+        if n_agents >= 3:
             K = n_agents - 1
         else:
             K = n_agents

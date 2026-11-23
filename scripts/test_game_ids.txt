@@ -166,3 +166,23 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # P37 reference numbers came from 3-team batches (real traffic). Gap to P37
 # partly explained by traffic-free solo conditions; treat as regression
 # check only (nothing broke; small net gains across 4/5 boards).
+
+## 2026-11-23 — Phase-2 search-power A/Bs (paired live5, seeds 1000-3000/5000)
+- Shipped (default OFF): HEX_OR_MOVE (inter-route Or-transfer mutation),
+  HEX_SEG_REV (2-4 macro segment reversal), HEX_LAHC (late-acceptance
+  replacement of Metropolis), HEX_SHUF_RESTART (Fisher-Yates restart
+  diversify alternating with ALNS). Slot dispatch bug fixed (SEG-only used
+  to dispatch OrTransfer via shared slot id).
+- Verdicts: OR-move ns (W9-L6 for base, srv CI [-11,+12]); SEG-REV ns;
+  OR+SEG combo WASH at n=25 (W13-L12, both CIs cross 0); LAHC HARMFUL
+  (base W12-L3, srv +25.3 CI[+8.9,+43.6], p=0.02 -> Metropolis stays);
+  SHUF_RESTART ns-to-harmful (base +5.5 srv).
+- Beam: W256 > W64 (W4-L11 against 64) confirming live's beam_width=256;
+  W512/W1024 == W256 (quality saturates); branch 6->10 ns (+11.7 srv for
+  branch6, CI crosses 0); beam is width-limited not time-limited at these
+  settings.
+- CONCLUSION: P37's edge is NOT in SA move-set, acceptance schedule, restart
+  diversification or beam width/branch — all washed or favored OUR baseline.
+  Next lever per R1 analysis: per-day evaluation/energy shaping and
+  submission strategy (phase-3 candidates: chain deadline urgency, asymmetric
+  discount, dual-ascent pricing).

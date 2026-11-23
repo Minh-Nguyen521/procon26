@@ -2682,6 +2682,42 @@ struct Annealer : SolverBase<SimT> {
     EnergyWeights weights_;
     int fuelMargin_ = 4;
 
+    // ---- Phase-2 (R3): mutation-slot + acceptance gates (all default OFF) --
+    // OR-transfer/seg-rev add 2 slots to the uniform mutation draw; LAHC
+    // replaces the Metropolis exp() (energy scale 1e6 makes exp(d/temp)
+    // essentially a coin-flip hill climb — Burke's late acceptance keeps a
+    // FIFO of recent incumbents and accepts anything beating the oldest,
+    // giving principled escape without temperature calibration).
+    static bool orMoveOn() {
+        static const bool v = getenv("HEX_OR_MOVE") && atoi(getenv("HEX_OR_MOVE")) == 1;
+        return v;
+    }
+    static bool segRevOn() {
+        static const bool v = getenv("HEX_SEG_REV") && atoi(getenv("HEX_SEG_REV")) == 1;
+        return v;
+    }
+    static bool lahcOn() {
+        static const bool v = getenv("HEX_LAHC") && atoi(getenv("HEX_LAHC")) == 1;
+        return v;
+    }
+    static constexpr int LAHC_L = 64;          // FIFO length
+    long long lahcQueue_[LAHC_L]{};
+    int lahcPos_ = 0;                          // shared by run()/runCappedInner
+
+    void lahcInit(long long e0) {
+        for (int i = 0; i < LAHC_L; ++i) lahcQueue_[i] = e0;
+        lahcPos_ = 0;
+    }
+    // accept rule: candidate energy >= oldest queued value; on ANY evaluation
+    // (accept or reject) push the CURRENT energy so the queue tracks drift.
+    bool lahcAccept(long long candE, long long curE) {
+        long long ref = lahcQueue_[lahcPos_];
+        bool acc = candE >= ref;
+        lahcQueue_[lahcPos_] = curE;
+        lahcPos_ = (lahcPos_ + 1) % LAHC_L;
+        return acc;
+    }
+
     void setSeed(uint64_t s) { rng = Xoshiro256(s); }
 
     Schedule run(std::span<const AgentState> start, const DayInfo& day,
@@ -2695,6 +2731,7 @@ struct Annealer : SolverBase<SimT> {
         // fast-scale trackers (upgrade #3): seed from the incumbent's estimate
         if (bestEv.valid) syncFastFromEval(bestEv, best, day, start, types); else curFast_ = 0;
         bestFastScale_ = curFast_;
+        if (lahcOn()) lahcInit(bestEv.valid ? bestEv.energy : 0);
         long long iters = 0;
         long long sinceBest = 0;      // iterations since last improvement
         int patrolList[MAX_AGENTS]; int np = 0;
@@ -2751,7 +2788,11 @@ struct Annealer : SolverBase<SimT> {
             // criterion 2 (daily unique chains) outranks portions.
             // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
             // jam-shift reordering targeting CROWDED/JAMMED crossings.
-            static const int MUT_SLOTS_RUN = jamMutOn() ? 8 : 7;
+            // Phase-2 (R3): OR-transfer + seg-rev extend to 9/10 slots.
+            static const int MUT_SLOTS_RUN =
+                (jamMutOn() ? 8 : 7) + (orMoveOn() ? 1 : 0) + (segRevOn() ? 1 : 0);
+            static const int OR_SLOT_RUN = (jamMutOn() ? 8 : 7);
+            static const int SR_SLOT_RUN = OR_SLOT_RUN + (orMoveOn() ? 1 : 0);
             int mut = (int)rng.below(MUT_SLOTS_RUN);
             bool ok = true;
             if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
@@ -2761,6 +2802,8 @@ struct Annealer : SolverBase<SimT> {
             else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
             else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
             else if (mut == 7) ok = mutateShiftAroundJam(cand, patrolList, np, day, start);
+            else if (orMoveOn() && mut == OR_SLOT_RUN) ok = mutateOrTransfer(cand, patrolList, np);
+            else if (mut == SR_SLOT_RUN) ok = mutateSegReverse(cand, patrolList, np);
             else ok = mutateLocalCluster(cand, patrolList, np, start);
             if (!ok) continue;
             // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
@@ -2778,7 +2821,12 @@ struct Annealer : SolverBase<SimT> {
             DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
             if (!ev.valid) continue;
             long long d = ev.energy - curEv.energy;
-            bool accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+            // Phase-2 (R3): LAHC replaces Metropolis when HEX_LAHC=1 — the
+            // fast gate above still uses temp as a cheap prefilter (queue
+            // drift on the full-eval scale, filtering on fastEstimate scale).
+            bool accept;
+            if (lahcOn()) accept = lahcAccept(ev.energy, curEv.energy);
+            else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
             if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains;
                          curFast_ = fe.energy; }
             // Item 2 rider (lex-strict): resolve EQUAL energies
@@ -2840,13 +2888,36 @@ struct Annealer : SolverBase<SimT> {
             // then merge back into the global best afterwards.
             DayEvaluation candEv = bestEv;
             if (r > 0 && np > 0) {
-                int op = -1;
-                if (!alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                // Phase-2 (R1-#2 / proton37 multi-trial): alternate restarts
+                // between ALNS-destroy diversify (structure-preserving) and
+                // FULL SCRAMBLE diversify (Fisher-Yates each route's macros).
+                // P37's restarts re-shuffle order/noise wholesale; ALNS alone
+                // keeps too much of the incumbent basin.
+                static const bool shufOn = getenv("HEX_SHUF_RESTART")
+                                       && atoi(getenv("HEX_SHUF_RESTART")) == 1;
+                bool scrambled = false;
+                if (shufOn && (r & 1) == 0) {
                     cand = best;
-                } else {
+                    for (int a = 0; a < A; ++a) {
+                        if (types[a] != AgentType::PATROL) continue;
+                        for (int i = cand.len[a] - 1; i > 0; --i) {
+                            int j = (int)rng.below(i + 1);
+                            std::swap(cand.macro[a][i], cand.macro[a][j]);
+                        }
+                    }
                     DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
-                    if (!ev.valid) cand = best;
-                    else candEv = ev;  // diversified start's OWN energy
+                    if (ev.valid) { candEv = ev; scrambled = true; }
+                    else cand = best;
+                }
+                if (!scrambled) {
+                    int op = -1;
+                    if (!alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                        cand = best;
+                    } else {
+                        DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+                        if (!ev.valid) cand = best;
+                        else candEv = ev;  // diversified start's OWN energy
+                    }
                 }
             }
             Schedule got = run(start, day, types, cand, candEv, t0, t1, tm);
@@ -2926,12 +2997,33 @@ struct Annealer : SolverBase<SimT> {
             Schedule cand = best;
             DayEvaluation candEv = bestEv;
             if (r > 0 && np > 0) {
-                int op = -1;
-                if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                // Phase-2 (R1-#2): alternate ALNS diversify with FULL
+                // SCRAMBLE (Fisher-Yates per route) — P37 restarts shuffle
+                // order wholesale; ALNS alone preserves the incumbent basin.
+                static const bool shufOn = getenv("HEX_SHUF_RESTART")
+                                       && atoi(getenv("HEX_SHUF_RESTART")) == 1;
+                bool scrambled = false;
+                if (shufOn && (r & 1) == 0) {
+                    cand = best;
+                    for (int a = 0; a < A; ++a) {
+                        if (types[a] != AgentType::PATROL) continue;
+                        for (int i = cand.len[a] - 1; i > 0; --i) {
+                            int j = (int)rng.below(i + 1);
+                            std::swap(cand.macro[a][i], cand.macro[a][j]);
+                        }
+                    }
                     DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
-                    if (!ev.valid) cand = best;
-                    else candEv = ev;
-                } else cand = best;
+                    if (ev.valid) { candEv = ev; scrambled = true; }
+                    else cand = best;
+                }
+                if (!scrambled) {
+                    int op = -1;
+                    if (alnsRound(cand, best, patrolList, np, (int)this->map_->spots.size(), start, day, op)) {
+                        DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
+                        if (!ev.valid) cand = best;
+                        else candEv = ev;
+                    } else cand = best;
+                }
             }
             TimeManager tm; // dummy: cap governs
             Schedule got = runCappedInner(start, day, types, cand, candEv, t0, t1, tm);
@@ -3183,6 +3275,7 @@ private:
         curDayChains_ = bestEv.dayChains;
         if (bestEv.valid) syncFastFromEval(bestEv, best, day, start, types); else curFast_ = 0;
         bestFastScale_ = curFast_;
+        if (lahcOn()) lahcInit(bestEv.valid ? bestEv.energy : 0);
         long long iters = 0, sinceBest = 0;
         int patrolList[MAX_AGENTS]; int np = 0;
         for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
@@ -3226,7 +3319,11 @@ private:
             Schedule cand = cur;
             // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
             // jam-shift reordering targeting CROWDED/JAMMED crossings.
-            static const int MUT_SLOTS = jamMutOn() ? 8 : 7;
+            // Phase-2 (R3): OR-transfer + seg-rev extend to 9/10 slots.
+            static const int MUT_SLOTS =
+                (jamMutOn() ? 8 : 7) + (orMoveOn() ? 1 : 0) + (segRevOn() ? 1 : 0);
+            static const int OR_SLOT = (jamMutOn() ? 8 : 7);
+            static const int SR_SLOT = OR_SLOT + (orMoveOn() ? 1 : 0);
             int mut = (int)rng.below(MUT_SLOTS);
             bool ok = true;
             if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
@@ -3236,6 +3333,8 @@ private:
             else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
             else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
             else if (mut == 7) ok = mutateShiftAroundJam(cand, patrolList, np, day, start);
+            else if (orMoveOn() && mut == OR_SLOT) ok = mutateOrTransfer(cand, patrolList, np);
+            else if (mut == SR_SLOT) ok = mutateSegReverse(cand, patrolList, np);
             else ok = mutateLocalCluster(cand, patrolList, np, start);
             if (!ok) continue;
             // same fast-gate discipline as run()
@@ -3248,7 +3347,9 @@ private:
             DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
             if (!ev.valid) continue;
             long long d = ev.energy - curEv.energy;
-            bool accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+            bool accept;
+            if (lahcOn()) accept = lahcAccept(ev.energy, curEv.energy);
+            else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
             if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains; curFast_ = fe.energy; }
             if (ev.energy > bestEv.energy) { bestEv = ev; best = cand; sinceBest = 0; }
             else ++sinceBest;
@@ -3305,6 +3406,59 @@ public:
         }
         return true;
     }
+
+    // ---- Phase-2 (R3-#2): OR-TRANSFER mutation (HEX_OR_MOVE=1) ----
+    // Moves ONE GOTO_SPOT macro from one patrol's route to another patrol's
+    // route (at a random position). Swap (mut #0) exchanges two macros but
+    // never changes route LENGTHS; insert/remove (#1) picks uniformly-random
+    // spots ignoring geometry. Or-transfer is the classic inter-route
+    // relocate for VRP-like problems: cheap (one fastEval), changes
+    // workloads, and pairs naturally with multi-claim (a moved spot can be
+    // re-served by the 2nd patrol up to maxStock).
+    bool mutateOrTransfer(Schedule& s, const int* patrol, int np) {
+        if (np < 2) return false;
+        int a = patrol[rng.below(np)];
+        int b = patrol[rng.below(np)];
+        if (a == b) return false;
+        // pick a GOTO_SPOT in a's route
+        int idxs[MAX_MACRO]; int n = 0;
+        for (int i = 0; i < s.len[a]; ++i)
+            if (s.macro[a][i].kind == MacroKind::GOTO_SPOT) idxs[n++] = i;
+        if (n == 0 || s.len[b] + 1 >= MAX_MACRO) return false;
+        int i = idxs[rng.below(n)];
+        Macro m = s.macro[a][i];
+        // remove from a
+        for (int k = i; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k + 1];
+        --s.len[a];
+        // insert into b at a random position
+        int pos = s.len[b] ? (int)rng.below(s.len[b] + 1) : 0;
+        for (int k = s.len[b]; k > pos; --k) s.macro[b][k] = s.macro[b][k - 1];
+        s.macro[b][pos] = m;
+        ++s.len[b];
+        return true;
+    }
+
+    // ---- Phase-2 (R3-#1): SEGMENT REVERSAL mutation (HEX_SEG_REV=1) ----
+    // Reverses a contiguous run of 2-4 GOTO_SPOT macros in one route —
+    // the workhorse 2-opt* neighborhood for routing; combined with the
+    // APSP geometry it reorders visits so triangles get traced compactly
+    // (a b c -> c b a often saves steps when legs crisscross).
+    bool mutateSegReverse(Schedule& s, const int* patrol, int np) {
+        if (np < 1) return false;
+        int a = patrol[rng.below(np)];
+        if (s.len[a] < 2) return false;
+        int L = 2 + (int)rng.below(3); // 2..4
+        if (L > s.len[a]) L = s.len[a];
+        int i = (int)rng.below(s.len[a] - L + 1);
+        // only reverse if all touched macros are GOTO_SPOT (never reorder
+        // MEET_REFUEL relative to spots — its position is timing-critical)
+        for (int k = 0; k < L; ++k)
+            if (s.macro[a][i + k].kind != MacroKind::GOTO_SPOT) return false;
+        for (int k = 0; k < L / 2; ++k)
+            std::swap(s.macro[a][i + k], s.macro[a][i + L - 1 - k]);
+        return true;
+    }
+
 
     bool mutateInsertRemoveSpot(Schedule& s, const int* patrol, int np, int numSpots) {
         int a = patrol[rng.below(np)];

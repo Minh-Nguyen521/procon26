@@ -124,6 +124,9 @@ def plan_to_official(setting, plan, dayinfo):
     ags = dayinfo["agents"]
 
     def enter_cost(tgt):
+        # OFFICIAL SEMANTICS (行動詳細 walkthrough, patrol E: moving FROM a
+        # plain cell consumes the PLAIN cost; server attributes every cost to
+        # the DEPARTURE cell): this helper is only used as a fallback estimate.
         terr = cells[tgt // W][tgt % W]
         if terr == 0:
             return 2
@@ -136,6 +139,11 @@ def plan_to_official(setting, plan, dayinfo):
             if t["pos"] == tgt:
                 st = t.get("status", 0)
         return (1, 2, 4)[st] if st in (0, 1, 2) else 1
+
+    def depart_cost(src):
+        # authoritative per the 行動詳細 example: the cost of LEAVING a cell
+        # is the cell's own cost (terrain + its CURRENT traffic state).
+        return enter_cost(src)
 
     def neighbors(p):
         r, c = divmod(p, W)
@@ -162,7 +170,7 @@ def plan_to_official(setting, plan, dayinfo):
             if dcur > dist.get(u, 1 << 30):
                 continue
             for v in neighbors(u):
-                nd = dcur + (enter_cost(v) or 2)
+                nd = dcur + (depart_cost(u) or 2)
                 if nd < dist.get(v, 1 << 30):
                     dist[v] = nd
                     prev[v] = u
@@ -180,6 +188,7 @@ def plan_to_official(setting, plan, dayinfo):
     for a_i, agent_block in enumerate(plan["agents"]):
         pos = ags[a_i]["pos"]
         acts = []
+        acts_cost = []  # per-emitted-action step cost (waits: their k)
         steps_used = 0
         wait_acc = 0
         for act in agent_block["actions"]:
@@ -193,6 +202,7 @@ def plan_to_official(setting, plan, dayinfo):
                         # flush waits, then emit every hop direction
                         if wait_acc:
                             acts.append(-wait_acc)
+                            acts_cost.append(wait_acc)
                             steps_used += wait_acc
                             wait_acc = 0
                         for nxt in hops:
@@ -203,25 +213,35 @@ def plan_to_official(setting, plan, dayinfo):
                                 if nr * W + nc == nxt:
                                     found = d
                                     break
+                            cst = depart_cost(pos) or 2
                             acts.append(found)
-                            steps_used += enter_cost(nxt) or 2
+                            acts_cost.append(cst)
+                            steps_used += cst
                             pos = nxt
             else:  # WAIT
                 wait_acc += act.get("k", 1)
         if wait_acc:
             acts.append(-wait_acc)
+            acts_cost.append(wait_acc)
             steps_used += wait_acc
         rem = day_steps - steps_used
         if rem > 0:
             acts.append(-rem)
         elif rem < 0:
-            while rem < 0 and acts and acts[-1] < 0:
-                w = -acts[-1]
-                take = min(w, -rem)
-                rem += take
-                acts[-1] = -(w - take)
-                if acts[-1] == 0:
-                    acts.pop()
+            # Over-budget defense (game-00 forensics: days 2/4 REJECTED
+            # wholesale -> zero portions those days; cause: cost-model drift
+            # between solver APSP and this bridge's Dijkstra + live traffic
+            # updates). Pop actions from the tail using their recorded costs
+            # until the plan fits, then pad the remainder with a wait. Losing
+            # the tail of one agent's route beats losing the WHOLE DAY for
+            # all agents (whole-plan rejection).
+            while rem < 0 and acts:
+                rem += acts_cost.pop()
+                acts.pop()
+            if rem > 0:
+                acts.append(-rem)
+            elif rem < 0:
+                acts = [-day_steps]  # pathological fallback: idle day
         out.append(acts)
     return out
 

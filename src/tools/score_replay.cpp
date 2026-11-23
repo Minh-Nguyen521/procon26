@@ -25,6 +25,8 @@
 #include "solver/solvers.hpp"
 #include "solver/simulator_bridge.hpp"
 #include <iostream>
+#include <cstdio>
+#include <numeric>
 #include <vector>
 #include <bitset>
 
@@ -136,6 +138,14 @@ int main() {
                 sumDaily[tI]+=r.dayChains.count();
                 for(int c=0;c<1024;++c) if(r.dayChains.test(c)) matchChains[tI].set(c);
                 st[tI]=r.endStates;
+                if (getenv("REPLAY_PERDAY")) {
+                    fprintf(stderr, "PERDAY day=%d team=%s chains=%zu portions=%d fuel=[",
+                            d, tokNames[tI].c_str(), r.dayChains.count(), r.portions);
+                    for (int a = 0; a < A; ++a)
+                        fprintf(stderr, "%s%d", a?", ":"", r.endStates[a].fuel);
+                    fprintf(stderr, "] stops=%d\n", (int)r.stops.size()
+                            ? std::accumulate(r.stops.begin(), r.stops.end(), 0) : 0);
+                }
             }
         }
     }

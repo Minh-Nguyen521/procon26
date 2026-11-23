@@ -300,3 +300,21 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 - .env rewritten with verified labels: CTU1-new (id=81, exp 11-25) ACTIVE,
   CTU2 (id=82, exp 11-24 06:50) as commented backup/opponent token.
 - 10-game local H2H batch launched via nohup (/tmp/h2h10.json).
+
+## 2026-11-24 — LOCAL H2H forensics: THE root cause found & fixed
+- Local official-server H2H (3 engines, real pooled traffic) exposed a HUGE
+  gap ours vs P37: c2 55 vs 77, c3 265 vs 394 on game 0 (batch continued).
+  Cause per-day replay (REPLAY_PERDAY added to score_replay): ours had
+  ENTIRE DAYS REJECTED (err=4 NOT_ENOUGH_STEPS, days 2/4 game 0) — illegal
+  plan = ZERO harvest that day. Never visible in solo live (no jam).
+- TWO bridge bugs fixed in scripts/ours_client.py plan_to_official:
+  (1) COST MODEL: bridge charged DESTINATION-cell costs; official server
+      (行動詳細 walkthrough, patrol E leaves plain: pays plain cost)
+      attributes every cost to the DEPARTURE cell. Switched Dijkstra edge
+      weight and emission accounting to depart_cost(u).
+  (2) OVERSHOOT DEFENSE: when recomputed totals exceeded daySteps the
+      bridge could only trim trailing waits -> whole-plan rejection. Now
+      pops actions tail by recorded per-action cost, pads the remainder.
+- Post-fix game 0: 7/7 days submitted, ours c2 55->77 (TIES P37), c3
+  265->346 (P37 397). Remaining srv gap concentrated in serving depth.
+- 10-game rerun launched: /tmp/h2h10_fixed.json

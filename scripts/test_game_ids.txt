@@ -234,3 +234,19 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   sequential bench cannot adjudicate live parallel-portfolio parameters;
   such knobs need live A/B on 5 boards (expensive: ~13 min/board) or a
   wall-clock parallel bench harness.
+
+## 2026-11-23 — FINAL solo batch (engine 06e33a6, all gates OFF, R24 restored)
+# board      daily  srv     (phase1 batch for comparison)
+# d7471f1d:   286   328   (292/338)
+# aa3bb06f:   314   435   (319/426)
+# bab7743c:   306   372   (297/352)
+# ff3e79e8:   302   341   (292/354)
+# b501dcef:   283   350   (312/365)
+# TOTALS: 1491 daily / 1826 srv  (was 1512/1835)
+# Per-board deltas mixed (+9 daily bab, +9 srv aa3b; -29 daily/-15 srv b501).
+# Same binary & config both batches — the swing is LIVE-RUN VARIANCE
+# (wall-clock SA + submit-improve pipeline is nondeterministic; solo runs
+# also interact with server pacing). Point estimate spread ~±2% daily.
+# Baseline totals across BOTH post-research batches: ~1450-1512 daily,
+# 1826-1835 srv vs pre-research best 1467/1809 -> engine unchanged in
+# expectation; research phases shipped infra + negative knowledge, not gains.

@@ -289,3 +289,14 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # Gap to P37: -2.3% daily (was -6.4%), -8.5% srv (was -11.8%).
 # Swings beyond the +-2% live variance seen earlier (bab +29 srv vs prior
 # batch): consistent positive shift across 4/5 boards.
+
+## 2026-11-23 (night) — token/ledger forensics + team-id correction
+- IMPORTANT: all of today's runs played as team 81 (CTU 1) — the .env ACTIVE
+  token was CTU1-old all along (comment labels had drifted across rewrites).
+  The evening "record batch" numbers 1531/1876 are therefore TEAM 81.
+- Server practice is PER-TEAM instance: /result filters by caller token.
+  Current standings both teams: d747 T81 303/381 vs T82 300/378;
+  b501 T81 318/400 vs T82 314/384 — near-identical, no data invalidated.
+- .env rewritten with verified labels: CTU1-new (id=81, exp 11-25) ACTIVE,
+  CTU2 (id=82, exp 11-24 06:50) as commented backup/opponent token.
+- 10-game local H2H batch launched via nohup (/tmp/h2h10.json).

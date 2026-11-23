@@ -89,10 +89,14 @@ def run_pair(job):
         # CRN requires determinism: parallel SA threads draw seeds from
         # thread-scheduling (address-of xor) — force the sequential ALNS
         # chain so same-seed pairs differ ONLY by the swept env var.
-        env.setdefault("SA_SEQ_FORCE", "1")
+        # wclock mode OPTS OUT: it exists precisely to measure the live
+        # parallel-portfolio wall-clock behavior (sa_restarts, K chains).
+        if "SA_MODE" not in env or env.get("SA_MODE") != "wclock":
+            env.setdefault("SA_SEQ_FORCE", "1")
         try:
+            mode = env.get("SA_MODE", "new")
             r = subprocess.run(
-                [BENCH, "new", str(iters), str(restarts), str(fp)],
+                [BENCH, mode, str(iters), str(restarts), str(fp)],
                 input=inp,
                 capture_output=True,
                 text=True,

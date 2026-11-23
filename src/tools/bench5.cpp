@@ -368,6 +368,22 @@ int main(int argc, char** argv) {
             an.setMatchProgress(prog);
             if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
             if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
+            else if (MODE=="wclock") {
+                // Wall-clock parallel-portfolio mode: mirrors LIVE exactly —
+                // TimeManager budget in ms + runPortfolio (parallel K chains +
+                // class sweep per restart). SA_RESTARTS env / RESTARTS argv
+                // set the restart count; SA_MS env sets the wall budget
+                // (default 5000ms/day ~ live's 40s scaled for bench pace).
+                // Non-deterministic by design (CRN impossible) — paired_ab
+                // verdicts must rely on n>=25 pairs, expect wider CIs.
+                int saMs = getenv("SA_MS") ? atoi(getenv("SA_MS")) : 5000;
+                TimeManager tmS;
+                tmS.endBy(std::chrono::steady_clock::now()
+                          + std::chrono::milliseconds(saMs));
+                sched = an.runPortfolio(states, day, types, sched, ev,
+                                        endgame ? std::min(800.0, 300.0) : 800.0, 5.0,
+                                        tmS, RESTARTS);
+            }
             else sched = an.runPortfolioCapped(states, day, types, sched, ev,
                                                endgame ? std::min(800.0, 300.0) : 800.0, 5.0,
                                                ITERS, RESTARTS);

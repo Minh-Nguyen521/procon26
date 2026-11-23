@@ -250,3 +250,17 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # Baseline totals across BOTH post-research batches: ~1450-1512 daily,
 # 1826-1835 srv vs pre-research best 1467/1809 -> engine unchanged in
 # expectation; research phases shipped infra + negative knowledge, not gains.
+
+## 2026-11-23 — wclock bench mode (live-fidelity harness) + saturation verdicts
+- bench5 MODE=wclock: TimeManager ms budget + runPortfolio parallel (exact
+  live path). paired_ab SA_MODE=wclock opts out of CRN (nondeterministic
+  by design; n=25 verdicts).
+- R1vsR24 in wclock: +5.0 srv ns (vs +27.7 in sequential-capped) — the
+  live REVERT of the bench LAND-ON is vindicated; sequential artifact.
+- Sweeps at 5s/day: R24vsR12 wash; SA_MS 5s->12s NEGATIVE ns (-5.0 srv —
+  SA saturates well before 5s); BEAM_MS 300->2000 ns (beam saturates);
+  parallel-vs-sequential same-wall-budget wash.
+- GRAND CONCLUSION: the entire anchor->beam->SA pipeline is COMPUTE-
+  SATURATED at current settings on live5. Extra compute buys nothing; the
+  remaining P37 gap lives elsewhere: evaluation-representation (exact
+  polish / pricing) or multi-team traffic conditions absent from solo play.

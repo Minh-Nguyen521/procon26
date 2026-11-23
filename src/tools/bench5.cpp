@@ -15,6 +15,7 @@ int main(int argc, char** argv) {
     std::string MODE = argc > 1 ? argv[1] : "new";
     long long ITERS  = argc > 2 ? atoll(argv[2]) : 60000;
     int RESTARTS     = argc > 3 ? atoi(argv[3]) : 4;
+    if (getenv("SA_RESTARTS")) RESTARTS = atoi(getenv("SA_RESTARTS"));
     int FP           = argc > 4 ? atoi(argv[4]) : 10;
     // env override (paired_ab passes arms via env; FUEL_PENALTY mirrors the
     // live knob exposed in solver/config.hpp)

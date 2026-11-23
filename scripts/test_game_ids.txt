@@ -208,3 +208,29 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   remaining P37 gap (-3.5%daily/-10%srv solo-adjusted) is NOT reachable by
   parameter/gate tweaks — needs either a representation change (R8
   pricing/exact polish) or better live-time budget usage.
+
+## 2026-11-23 — Live-budget ladder (SA_RESTARTS env added to bench5)
+- Fixed-total-iters restart ladder: R4>R8 looked real at n=15 (srv +13.9
+  CI[+3.9,+25.1] p=0.02) but DECAYED at n=25 (+4.5, CI crosses 0) — third
+  confirmed n=15 mirage in this project (with DETOUR_INS, HEX_TWO_PHASE).
+  n=15 pairs are NOT evidence; 25 is the floor for promote.
+- R4 vs R2, R2 vs R12 at 200k: all wash. Restart count is not a lever at
+  bench budgets; live sa_restarts=24 left unchanged (wall-clock SA behaves
+  differently from iters-capped; changing without live evidence = risk).
+
+## 2026-11-23 — SA_RESTARTS deep-dive: bench LAND vs live regression REVERTED
+- Bench (iters-capped, SA_SEQ_FORCE): R1 >> R24 at every budget (60k:
+  +23.4 srv CI[+14.1,+32.9] p=0.002; 200k n=25: W21-L4 +27.7 srv CI
+  [+17.8,+37.7] p=0.0001 SPRT-H1; R1>R4, R1>R2 likewise) — a single long
+  ALNS-resettting anneal chain beats restart-splitting under a FIXED
+  iteration budget. First (and only) bench LAND-ON of the project.
+- BUT live trial (sa_restarts 24->1, 40s wall-clock): d747 291/333 (was
+  292/338), b501 299/350 (was 312/365) — WORSE on both. Root cause: live
+  runs the PARALLEL portfolio (K chains x restarts/4) + class sweep per
+  restart — 24 restarts means 24 diverse strategy classes racing in
+  parallel wall-clock; the bench ladder measured the SEQUENTIAL chain only
+  (SA_SEQ_FORCE for CRN) which is NOT what live does.
+- REVERTED: config.json sa_restarts=24 restored. LESSON: iters-capped
+  sequential bench cannot adjudicate live parallel-portfolio parameters;
+  such knobs need live A/B on 5 boards (expensive: ~13 min/board) or a
+  wall-clock parallel bench harness.

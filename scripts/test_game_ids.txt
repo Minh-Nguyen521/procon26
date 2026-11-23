@@ -186,3 +186,25 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   Next lever per R1 analysis: per-day evaluation/energy shaping and
   submission strategy (phase-3 candidates: chain deadline urgency, asymmetric
   discount, dual-ascent pricing).
+
+## 2026-11-23 — Phase-3 evaluation/strategy A/Bs (paired live5, n=15 unless noted)
+- SUPPLIER_TAIL (tanker end-of-day top-up): W6-L4-T5 wash. CLOSED.
+- HEX_URGENCY (fresh-chain gain decays with match progress): BIT-IDENTICAL
+  on live5 — C1 locks 32/32 chains on DAY 1 (spot density covers all
+  chains immediately), schedule never fires. Also wash on official sparse
+  maps (n=45, W1-L3-T41). CLOSED for live format; documented in solvers.hpp.
+- DETOUR_INS=1 (detour-if-near insertion): n=15 W11-L4 both CIs positive
+  looked promising — EXTENDED to n=25: EVAPORATED (W13-L12, all CIs cross
+  0). Textbook n=15 false positive (R10 protocol worked as designed).
+  Aggressive params (radius 3 / extra 6) also wash. CLOSED.
+- PARK_RESA (park-then-re-SA warm start): W10-L5 ns. CLOSED (default OFF).
+- NO_EOD negative control: EOD joint-park optimizer measures NEAR-WASH
+  (W6-L7 disabling it) — the incumbent machinery contributes little on
+  live5 either; engine is at a broad local optimum of the current
+  representation.
+- OVERALL (phase 1-3): 15+ ideas tested with paired protocol; ZERO promoted.
+  Every axis (fuel policy, roles, move-set, acceptance, restarts, beam,
+  traffic, urgency, parking, detours) sits at/near its local optimum. The
+  remaining P37 gap (-3.5%daily/-10%srv solo-adjusted) is NOT reachable by
+  parameter/gate tweaks — needs either a representation change (R8
+  pricing/exact polish) or better live-time budget usage.

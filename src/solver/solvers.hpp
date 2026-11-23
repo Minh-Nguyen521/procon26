@@ -1787,6 +1787,31 @@ public:
     double dayPhaseBias_ = 1.0;
     long long fuelPenalty_ = 0;
 
+    // ---- Phase-3 (R4): chain-new URGENCY decay ----
+    // A fresh chain found early is worth MORE than one found on day 9:
+    // collecting a chain unlocks criterion-2 daily re-collection for every
+    // REMAINING day (~25-30 daily-chain value per future day). With a flat
+    // 40000 both days weigh the same, so day-9 fresh chains can displace
+    // two known-chain collections that pay TODAY. HEX_URGENCY=1 scales the
+    // greedy tier-1 gain by (0.55 + 0.45*daysLeftRatio): day-1 fresh =
+    // 40000, last-day fresh = 22000 (still >> tier-2 2000 so C1 ordering
+    // never inverts within a day).
+    // VERDICT (live5 paired, 15 pairs): BIT-IDENTICAL — live-format boards
+    // reach 32/32 chains on DAY 1 (spot density covers everything), so the
+    // urgency schedule never fires. Closed for the live format; could
+    // matter on sparse maps (reopen if a board ever ends day-1 with
+    // <100% chain coverage in the fixture set).
+    void setMatchProgress(double ratio) { // 0 on day 1 … 1 on final day
+        matchProgress_ = ratio < 0 ? 0 : (ratio > 1 ? 1 : ratio);
+    }
+    double matchProgress_ = 0;
+    long long urgencyScaleFresh(long long base) const {
+        static const bool urgOn = getenv("HEX_URGENCY")
+                               && atoi(getenv("HEX_URGENCY")) == 1;
+        if (!urgOn) return base;
+        return (long long)((0.55 + 0.45 * (1.0 - matchProgress_)) * (double)base);
+    }
+
 };
 
 
@@ -2049,7 +2074,7 @@ public:
                     // agent's day plan → top bonus (criterion 1 driver)
                     if (!this->matchCollected_.test(spots[si].chain)
                         && !seen[a].test(spots[si].chain))
-                        gain = 40000;
+                        gain = this->urgencyScaleFresh(40000);
                     else if (seen[a].test(spots[si].chain))
                         // this agent already has chain today — pure PORTIONS
                         // tier. 1 made revisits nearly free to skip, leaving

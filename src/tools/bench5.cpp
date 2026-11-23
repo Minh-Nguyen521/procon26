@@ -275,6 +275,8 @@ int main(int argc, char** argv) {
          RoleAssigner<CoreSimulator> ra(map,grid,rules,cfg,apToday);
           ra.setFuelPenalty(fpToday);
           ra.setDayPhaseBias(biasToday);
+          double prog = allDays.empty() ? 0.0 : (double)(dayNo - 1) / (double)allDays.size();
+          ra.setMatchProgress(prog);
           ra.setViaTable(viaTbl, viaNS);
           if (getenv("MATCH_MASK")) ra.setMatchCollected(matchMask);
         Schedule sched = ra.greedyRollout(states, day, types);
@@ -349,6 +351,7 @@ int main(int argc, char** argv) {
             TimeManager tmB; tmB.start(std::chrono::milliseconds(beamMs));
             BeamSearch<CoreSimulator> bs(map,grid,rules,cfg,apToday);
             bs.weights_=w; bs.setFuelPenalty(fpToday); bs.setViaTable(viaTbl, viaNS);
+            bs.setMatchProgress(prog);
             if (getenv("MATCH_MASK")) bs.setMatchCollected(matchMask);
             DayEvaluation bev;
             Schedule bsc = bs.run(states, day, types, sched, bw, bb, tmB, bev);
@@ -361,6 +364,7 @@ int main(int argc, char** argv) {
             // same seed set => only the swept param differs, killing SA noise)
             an.setSeed(getenv("BENCH_SEED") ? atoll(getenv("BENCH_SEED")) + dayNo : 777 + dayNo);
             an.setViaTable(viaTbl, viaNS);
+            an.setMatchProgress(prog);
             if (getenv("MATCH_MASK")) an.setMatchCollected(matchMask);
             if (MODE=="old") sched = an.runCapped(states, day, types, sched, ev, 800.0, 5.0, ITERS);
             else sched = an.runPortfolioCapped(states, day, types, sched, ev,

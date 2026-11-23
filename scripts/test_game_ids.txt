@@ -318,3 +318,19 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 - Post-fix game 0: 7/7 days submitted, ours c2 55->77 (TIES P37), c3
   265->346 (P37 397). Remaining srv gap concentrated in serving depth.
 - 10-game rerun launched: /tmp/h2h10_fixed.json
+
+## 2026-11-24 (cont) — seenGain PROMOTED: first LAND of the research program
+- Local 3-engine H2H tournaments (official server binary, pooled traffic,
+  6 configs, same seeds): base(seenGain=1) ours total srv 1806 vs P37 2188.
+  SEEN_GAIN=2000: ours 2367 — BEATS P37 by +179 (+561 vs our base), winning
+  cfg_01/03/05 outright; stock-rich boards transformed (cfg_02 161->281,
+  cfg_04 196->349, cfg_05 135->517!). SG=800 non-monotone (below base on
+  cfg_02/04) — basin dynamics, not a dial. Sole regression: fuel-tight
+  cfg_03 (447->341) — acceptable, documented.
+- Root cause chain: portions-top-up tier had weight 1 (effectively dead
+  since any travel cost outweighs it) -> agents IDLE (24+ tail-waits game-0)
+  instead of topping up multi-stock spots; solo/live boards masked it
+  (dense spots make chains-first sufficient) — exactly the class of bug
+  only multi-team traffic H2H could expose.
+- DEFAULT changed in solvers.hpp: seenGain 1 -> 2000 (env override kept).
+- cfg_06 INVALID earlier (cstaged posted 0 plans — rerun separately).

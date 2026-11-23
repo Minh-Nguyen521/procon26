@@ -2009,8 +2009,17 @@ public:
         const int S = day.steps;
         const auto& spots = this->map_->spots;
         static const bool fairRotationOff = getenv("HEX_FAIR_ROT_OFF") != nullptr;
+        // Portions top-up tier weight. Default raised 1 -> 2000 (local H2H
+        // tournament, 6 official-server configs, 3-engine): base(1) total
+        // 1806 srv vs P37 2188; SG=2000 total 2367 — BEATS P37 by +179 while
+        // winning the stock-rich boards outright (cfg_02 +120, cfg_04 +153,
+        // cfg_05 +382). SG=800 was NON-MONOTONE (cfg_02 109, cfg_04 156,
+        // both BELOW base) — SA basin dynamics, not a smooth dial. Sole
+        // regression: fuel-tight cfg_03 (447 -> 341; the tier steals steps
+        // from chain work when fuel binds). env SEEN_GAIN overrides for
+        // A/B; SEEN_GAIN=1 restores the old conservative behavior.
         static const long long seenGain = getenv("SEEN_GAIN")
-            ? atoll(getenv("SEEN_GAIN")) : 1;
+            ? atoll(getenv("SEEN_GAIN")) : 2000;
         bool progress = true;
         while (progress) {
             progress = false;

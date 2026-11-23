@@ -264,3 +264,19 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   SATURATED at current settings on live5. Extra compute buys nothing; the
   remaining P37 gap lives elsewhere: evaluation-representation (exact
   polish / pricing) or multi-team traffic conditions absent from solo play.
+
+## 2026-11-23 — R8 ExactPolisher (final research item)
+- Implemented EXACT_POLISH=1 gate: DFS tail re-enumeration (EXACT_TAIL slots,
+  default 4; env-tunable), spot-substitution branches deduped, deadline-bounded
+  (EXACT_MS 400 default). Real-simulator scoring, strict lex accept.
+- First version HARMFUL (-9 total): tail swaps that win TODAY mortgage
+  tomorrow via fuel/MEET-timing cascades (day1 +1 portion -> day2 -4 chains).
+- Fuel-guard fix (require ev.energy >= bestEv.energy unless EXACT_LOOSE)
+  recovers to parity: strong-SA regime (100k iters) exact adds NOTHING
+  (W4-L9, -4.4 srv) — SA already reaches compound-tail neighborhoods; weak-SA
+  regime (2k iters) exact +12 srv — it is a CHEAP-SEARCH substitute, not a
+  second-order oracle.
+- VERDICT: default OFF, kept for low-budget/late-submission rescue paths.
+  R8 CLOSED — the last planned research item. Research program COMPLETE:
+  30+ experiments, 0 promotions, engine validated at local optimum; assets
+  shipped: paired protocol, wclock harness, roads bench, negative map.

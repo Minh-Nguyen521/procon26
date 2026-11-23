@@ -1557,6 +1557,7 @@ public:
     // match-wide collected-chain mask (kyogi globalBrands port)
     void setMatchCollected(const std::bitset<1024>& m) { matchCollected_ = m; }
     const std::bitset<1024>& matchCollected() const { return matchCollected_; }
+    const GameMap* mapPtr() const { return map_; }
     void setFuelPenalty(long long fp) { fuelPenalty_ = fp; }
     long long fuelPenalty() const { return fuelPenalty_; }
 
@@ -3949,6 +3950,92 @@ private:
 // acceptances go through the strict lexGreater gate (PlanPolisher's).
 // EXHAUSTIVE_SWEEP=1 enables (default off — A/B decides); POLISH_MS still
 // bounds the wall-clock.
+// ============ ExactPolisher (phase-final R8): end-of-day exact tail re-assignment
+// Motivation: every SA/beam/parameter axis measured compute-SATURATED
+// (wclock sweeps all wash), so residual value can only come from reaching
+// SECOND-ORDER structure that local search cannot. The macro TAIL of each
+// patrol's route is re-enumerated exactly: each GOTO_SPOT in the last
+// EXACT_TAIL slots may be swapped for any other spot (DFS over branches,
+// deduped, deadline-bounded => anytime). Scores use the REAL simulator so
+// acceptance is sound; keep-if-strictly-lex-better like PlanPolisher.
+// The pairwise swap mutator in SA only reaches 1-swap neighborhoods slowly;
+// this enumerates ALL tail substitutions at once (compound 2-4-opt).
+// Gate: EXACT_POLISH=1, budget EXACT_MS (default 400).
+struct ExactPolisher {
+    static constexpr int EXACT_TAIL = 4; // tail slots re-enumerated
+    static int tailOverride() { return getenv("EXACT_TAIL") ? atoi(getenv("EXACT_TAIL")) : EXACT_TAIL; }
+
+    template <class EvalOwner>
+    Schedule polish(const Schedule& seed, EvalOwner& owner,
+                    const DayInfo& day, std::span<const AgentState> start,
+                    const std::array<AgentType, MAX_AGENTS>& types,
+                    const EnergyWeights& w, TimeManager& tm) {
+        Schedule best = seed;
+        DayEvaluation bestEv = owner.evalSchedule(day, start, best, types, w);
+        if (!bestEv.valid) return seed;
+        const GameMap* map = owner.mapPtr();
+        const auto& spots = map->spots;
+        int A = (int)start.size();
+
+        for (int a = 0; a < A && !tm.shouldStop(); ++a) {
+            if (types[a] != AgentType::PATROL) continue;
+            int L = best.len[a];
+            if (L <= 0) continue;
+            int tl = tailOverride(); int from = L > tl ? L - tl : 0;
+
+            struct Frame { int idx; Schedule sched; };
+            std::vector<Frame> stack;
+            stack.push_back({from, best});
+            while (!stack.empty() && !tm.shouldStop()) {
+                Frame f = stack.back(); stack.pop_back();
+                int idx = f.idx;
+                if (idx >= (int)f.sched.len[a]) {
+                    if (idx == (int)f.sched.len[a]) {
+                        DayEvaluation ev = owner.evalSchedule(day, start, f.sched, types, w);
+                        if (!ev.valid) continue;
+                        // STRICT mode: today's lex gain must ALSO not hurt
+                        // the full energy (fuel/position carry-over lives in
+                        // energy). A tail swap that wins today but mortgages
+                        // tomorrow's coverage is rejected — observed: +1
+                        // portion today cost 9 total (stranded-fuel cascades
+                        // through MEET timing). EXACT_LOOSE=1 disables the
+                        // energy guard for comparison.
+                        static const bool loose = getenv("EXACT_LOOSE")
+                                              && atoi(getenv("EXACT_LOOSE")) == 1;
+                        bool lexUp = PlanPolisher::lexGreater(ev, bestEv);
+                        bool enOk = loose || ev.energy >= bestEv.energy;
+                        if (lexUp && enOk) { bestEv = ev; best = f.sched; }
+                    }
+                    continue;
+                }
+                Frame keep = f;
+                keep.idx = idx + 1;
+                stack.push_back(keep);
+                if (f.sched.macro[a][idx].kind == MacroKind::GOTO_SPOT) {
+                    int orig = f.sched.macro[a][idx].spot;
+                    for (int si = 0; si < (int)spots.size(); ++si) {
+                        if (si == orig) continue;
+                        if (spots[si].maxStock <= 0) continue;
+                        bool dup = false;
+                        for (int k = from; k < idx; ++k)
+                            if (f.sched.macro[a][k].kind == MacroKind::GOTO_SPOT
+                                && f.sched.macro[a][k].spot == si) { dup = true; break; }
+                        if (dup) continue;
+                        Frame g = f;
+                        g.sched.macro[a][idx].spot = si;
+                        g.idx = idx + 1;
+                        stack.push_back(g);
+                    }
+                }
+            }
+        }
+        if (getenv("EXACT_DEBUG"))
+            fprintf(stderr, "[exact] chains=%zu portions=%d\n",
+                    bestEv.dayChains.count(), bestEv.portions);
+        return best;
+    }
+};
+
 struct ExhaustivePolisher {
     template <class EvalOwner>
     static Schedule sweep(const Schedule& seed, EvalOwner& owner,

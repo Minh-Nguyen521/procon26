@@ -416,6 +416,15 @@ int main(int argc, char** argv) {
                 sched = *beamSched;
             }
         }
+        // ExactPolisher (R8): exhaustive tail re-substitution, compound
+        // 2-4-opt neighborhoods the SA cannot compose. Deadline-bounded.
+        if (getenv("EXACT_POLISH") && atoi(getenv("EXACT_POLISH")) == 1) {
+            ExactPolisher ep;
+            TimeManager tmE;
+            tmE.start(std::chrono::milliseconds(
+                getenv("EXACT_MS") ? atoi(getenv("EXACT_MS")) : 400));
+            sched = ep.polish(sched, ra, day, states, types, w, tmE);
+        }
         // imports/04 plan polish: macro-level moves re-scored with the REAL
         // simulator; accept-only-if-strictly-better. Gate: POLISH_MS env.
         if (getenv("POLISH_MS")) {

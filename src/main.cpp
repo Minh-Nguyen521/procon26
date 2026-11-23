@@ -71,7 +71,22 @@ int main(int argc, char** argv) {
     rules.layout = scfg.offsetType;
 
     std::istream& in = std::cin;
+    // Accept both formats: leading "MAP H W" (bench5/conv_replay style) and
+    // bare "H W". A failed int-extract of "MAP" poisoned the whole stream:
+    // H=0/W=1/A=0 then exploded under -O1+ (SIGSEGV via giant stack bzero).
+    {
+        std::string peek;
+        in >> peek;
+        if (peek != "MAP") {
+            // not the header: the first token was H itself — push it back
+            for (size_t i = 0; i < peek.size(); ++i) in.unget();
+        }
+    }
     int H, W; in >> H >> W;
+    if (!in || H <= 0 || W <= 0) {
+        std::cerr << "[solver] bad or missing map header\n";
+        return 1;
+    }
     GameMap map = parseMapBody(in, H, W);
     Config cfg; // core unknowns: F_max, thresholds (TODO fill from final spec)
     HexGrid grid(map, rules.layout);
@@ -143,12 +158,25 @@ int main(int argc, char** argv) {
             // Stage 0: role assignment (once, before day 1).
             if (!assigned) {
                 tmRole.start(std::chrono::milliseconds(scfg.roleAssignmentLimitMs));
-                RoleAssigner<CoreSimulator> roleAssigner(map, grid, rules, cfg, apToday);
-                int K = roleAssigner.assign(states, day, types, scfg.tuning(), w, tmRole);
-                for (int a = 0; a < A; ++a)
-                    states[a].type = types[a];
-                assigned = true;
-                (void)K;
+                // HEXUDON_KINDS: externally-locked agent kinds (e.g. by the
+                // official-server bridge) override the solver's own choice
+                // — plans must match the server's locked role assignment.
+                if (const char* forced = getenv("HEXUDON_KINDS")) {
+                    int a = 0;
+                    for (const char* p = forced; *p && a < A; ++p) {
+                        if (*p == ',' || *p == ' ') continue;
+                        types[a] = (*p == '1') ? AgentType::REFUEL
+                                               : AgentType::PATROL;
+                        states[a].type = types[a];
+                        ++a;
+                    }
+                } else {
+                    RoleAssigner<CoreSimulator> roleAssigner(map, grid, rules, cfg, apToday);
+                    int K = roleAssigner.assign(states, day, types, scfg.tuning(), w, tmRole);
+                    for (int a = 0; a < A; ++a)
+                        states[a].type = types[a];
+                    (void)K;
+                }
             }
 
             tmSolve.start(std::chrono::milliseconds(usable));

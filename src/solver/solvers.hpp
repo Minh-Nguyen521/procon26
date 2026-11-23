@@ -212,8 +212,49 @@ struct PlanCompiler {
         }
         size_t undoSize = plan.perAgent[agent].size();
         int u = cur;
+        // R1-#7 (proton37 port): fuel-weighted hop selection. P37's Dijkstra
+        // uses key step*4 + fuel*fw letting paths trade steps vs fuel; ours
+        // always follows min-STEPS hops (tie-broken by fuel only WITHIN the
+        // equal-steps class), so on mountainous boards every leg pays full
+        // fuel even when a +1-step plain detour halves the burn.
+        // PAIRED VERDICT (live5 x seeds 1000-3000, 15 pairs, iters=100k):
+        //   fw=8/slack=0 : base wins W10-L5, base +10.3 srv / +5.4 daily
+        //   fw=4/slack=1 : same pattern (aa3b: 377/319 -> 375/308)
+        // On the LIVE format (F=101, steps are the scarce resource) trading
+        // steps for fuel LOSES lexicographically — P37's fw trick presumably
+        // pays off only on tight-fuel formats. KEEP DEFAULT OFF; do not
+        // reopen without a new map format changing the fuel/steps ratio.
+        static const long long hopFw = getenv("HOP_FUEL_WEIGHT")
+            ? atoll(getenv("HOP_FUEL_WEIGHT")) : 0;
         while (u != dst) {
-            int v = ap->hop(u, dst);
+            int v;
+            if (hopFw > 0 && isPatrol) {
+                // among neighbours still ON a min-steps path (ap->steps
+                // guard below rejects wrong ones), prefer the cheapest fuel
+                const int need = ap->steps(u, dst);
+                v = -1; long long bestKey = LLONG_MAX;
+                for (int d = 0; d < HexGrid::NUM_DIRS; ++d) {
+                    int n = grid->neighbor(u, d);
+                    if (n < 0) continue;
+                    int rest = ap->steps(n, dst);
+                    if (rest < 0) continue;
+                    RoadState rs = (dayCtx && (int)dayCtx->roadState.size() > u)
+                                 ? dayCtx->roadState[u] : RoadState::CLEAR;
+                    auto [cs, cf] = grid->cost(u, rs);
+                    // HOP_SLACK: allow up to this many EXTRA steps vs the
+                    // min-steps path (P37 trades steps<->fuel freely); the
+                    // paired live5 A/B showed slack=0 is harmful (W10-L5 FOR
+                    // the base) — larger slacks are the actual P37 flavor.
+                    static const int hopSlack = getenv("HOP_SLACK")
+                        ? atoi(getenv("HOP_SLACK")) : 0;
+                    if (rest + cs > need + hopSlack) continue;
+                    long long key = (long long)cf * hopFw + rest;
+                    if (key < bestKey) { bestKey = key; v = n; }
+                }
+                if (v < 0) v = ap->hop(u, dst); // safety: fall back
+            } else {
+                v = ap->hop(u, dst);
+            }
             if (v < 0) { plan.perAgent[agent].resize(undoSize); return -1; }
             if (isPatrol) {
                 // charge fuel under the CURRENT day's road state (was wrongly

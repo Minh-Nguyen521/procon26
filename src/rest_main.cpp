@@ -553,6 +553,28 @@ int main() {
             }
         }
         printf("[rest] role assignment: %d patrol, %d refuel\n", K, A - K);
+        // R1-#3 (proton37 port): P37 runs EXACTLY ONE refueler (2 only for
+        // >=9 agents) after measuring that a spare tanker forfeits a whole
+        // patrol's worth of servings. On fuel-rich boards our empirical
+        // table can still pick 2+ refuelers; ONE_REFUELER=1 caps K at
+        // A-1 ONLY when per-patrol demand comfortably fits the fuel budget
+        // (tight-F boards keep rendezvous redundancy).
+        if (getenv("ONE_REFUELER") && atoi(getenv("ONE_REFUELER")) == 1
+            && A >= 3 && K < A - 1) {
+            long long totalSteps = 0;
+            for (int s : bi.daySteps) totalSteps += s;
+            long long demandPerPatrol =
+                (totalSteps * 3 / 2) / std::max(1, A - 1);
+            if (demandPerPatrol <= (long long)bi.cfg.F_max) {
+                K = A - 1;
+                RoleAssigner<CoreSimulator>::fillTypes(types, A, K);
+                printf("[rest] ONE_REFUELER: demand/patrol=%lld <= F_max=%d -> K=%d\n",
+                       demandPerPatrol, bi.cfg.F_max, K);
+            } else {
+                printf("[rest] ONE_REFUELER: skipped (demand/patrol=%lld > F_max=%d)\n",
+                       demandPerPatrol, bi.cfg.F_max);
+            }
+        }
         // refine-POST: only if the refined K differs from what we already
         // claimed pre-boot AND the window may still be open (400 harmless).
         if (K != preSelectedK) {

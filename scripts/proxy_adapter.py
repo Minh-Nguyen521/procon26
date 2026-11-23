@@ -11,10 +11,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UP = "https://hexudon.hairbui76.id.vn"
 GAME_ID = sys.argv[1] if len(sys.argv) > 1 else ""
-TOKEN = ""
-for line in open(os.path.join(os.path.dirname(__file__), "..", ".env")):
-    if line.startswith("HEXUDON_TOKEN="):
-        TOKEN = line.strip().split("=", 1)[1]
+# Token precedence: PROXY_TOKEN env (set by opponent runners so the OPPONENT
+# plays as its OWN team) -> HEXUDON_TOKEN in ../.env. Defaulting both clients
+# to the same token merges them into ONE team on the result board (Nov-22
+# incident: P37 batch played as OUR team, scores merged).
+TOKEN = os.environ.get("PROXY_TOKEN", "")
+if not TOKEN:
+    for line in open(os.path.join(os.path.dirname(__file__), "..", ".env")):
+        if line.startswith("HEXUDON_TOKEN="):
+            TOKEN = line.strip().split("=", 1)[1]
 
 _state = {"n_agents": 0, "last_day": None}
 

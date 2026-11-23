@@ -138,6 +138,10 @@ inline SolverConfig loadSolverConfig(const std::string& jsonText) {
     if (const char* e = getenv("W_CHAIN")) c.wChain = atoll(e);
     if (const char* e = getenv("POSITION_BONUS")) c.positionBonus = atoll(e);
     if (const char* e = getenv("SA_RESTARTS")) c.saRestartCount = atoi(e);
+    // Phase-1 (R9-P2): live config.json carries fuel_penalty=50, stale from
+    // the F40-era default of 200 (never A/B'd on F=468 live boards). Expose
+    // FUEL_PENALTY env so paired_ab.py can sweep 50/200/400 live-format.
+    if (const char* e = getenv("FUEL_PENALTY")) c.fuelPenalty = atoll(e);
     return c;
 }
 

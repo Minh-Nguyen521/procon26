@@ -1,0 +1,97 @@
+{
+ "meta": {
+  "__note": "WARNING: result endpoint is per-team INSTANCE-latest; old/new batches share the SAME instances -> old-batch numbers were OVERWRITTEN by new batch. Only 'new' rows valid."
+ },
+ "games": {
+  "aa3bb06f-69be-48a0-abb0-065c92612ca1": {
+   "ours_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 314,
+    "total_servings": 413,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   },
+   "p37_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 319,
+    "total_servings": 458,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   }
+  },
+  "b501dcef-1270-4e22-aa91-5f41127dd76e": {
+   "ours_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 305,
+    "total_servings": 359,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   },
+   "p37_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 318,
+    "total_servings": 400,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   }
+  },
+  "bab7743c-ea00-4926-a1cc-ef8233a06b08": {
+   "ours_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 305,
+    "total_servings": 351,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   },
+   "p37_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 319,
+    "total_servings": 421,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   }
+  },
+  "d7471f1d-387d-48c4-9c51-066b2003feb6": {
+   "ours_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 275,
+    "total_servings": 311,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   },
+   "p37_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 304,
+    "total_servings": 362,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   }
+  },
+  "ff3e79e8-2b70-4b50-b60b-bcd750ff88cd": {
+   "ours_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 286,
+    "total_servings": 324,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   },
+   "p37_latest": {
+    "distinct_types": 32,
+    "cumulative_daily_types": 311,
+    "total_servings": 371,
+    "cumulative_response_time": 0.0,
+    "missed_selection": false,
+    "days_submitted": 55
+   }
+  }
+ }
+}

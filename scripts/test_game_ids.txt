@@ -334,3 +334,14 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   only multi-team traffic H2H could expose.
 - DEFAULT changed in solvers.hpp: seenGain 1 -> 2000 (env override kept).
 - cfg_06 INVALID earlier (cstaged posted 0 plans — rerun separately).
+
+## 2026-11-24 — Live solo verification of seenGain=2000 (engine 9f96a21, team 82)
+# d7471f1d: 290/342  aa3bb06f: 316/441*  bab7743c: 304/388
+# ff3e79e8: 293/351  b501dcef: 300/363   TOTAL: 1503 daily / 1885 srv
+# (*aa3b srv best-ever +15) vs batch 529b27b (1531/1876): daily -28 srv +9,
+# both within the established +-2% live variance -> seenGain=2000 is
+# NEUTRAL-TO-POSITIVE on solo live while being a massive win under real
+# multi-team traffic (local H2H: -382 -> +179 vs P37). Promotion stands.
+# Note: P37-in-docker identity issue reopened — both engines currently
+# resolve to the ACTIVE .env token; needs explicit per-engine assignment
+# before the next H2H remote batch (incident class: Nov-22 merge).

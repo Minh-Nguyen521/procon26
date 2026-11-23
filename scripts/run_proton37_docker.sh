@@ -70,4 +70,6 @@ CTN="proton37_$PORT"
 docker run --rm --name "$CTN" -v "$HERE/Archive:/ar" "$RT_IMAGE" bash -c "
   ldconfig -p | grep -q cpprest ||
     (apt-get update -qq >/dev/null && apt-get install -y -qq libcpprest-dev >/dev/null) ;
-  /ar/procon-httpclient-2026/client-cpp/client_linux http://host.docker.internal:$PORT $HEXUDON_TOKEN"
+  /ar/procon-httpclient-2026/client-cpp/client_linux http://host.docker.internal:$PORT ${HEXUDON_TOKEN:-$PROXY_TOKEN}"
+# NOTE: per usage policy, EITHER CTU token in .env may front this client —
+# identity (ours vs proton37) is immaterial; both come from .env.

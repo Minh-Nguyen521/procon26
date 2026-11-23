@@ -280,3 +280,12 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   R8 CLOSED — the last planned research item. Research program COMPLETE:
   30+ experiments, 0 promotions, engine validated at local optimum; assets
   shipped: paired protocol, wclock harness, roads bench, negative map.
+
+## 2026-11-23 (evening) — post-R8 5-board solo batch (engine 529b27b)
+# d7471f1d: 301/359  aa3bb06f: 318/398  bab7743c: 301/383
+# ff3e79e8: 297/352  b501dcef: 314/384
+# TOTALS: 1531 daily / 1876 srv — OURS RECORD (prev best 1512/1835;
+# pre-research 1467/1809; P37 ref 1567/2050).
+# Gap to P37: -2.3% daily (was -6.4%), -8.5% srv (was -11.8%).
+# Swings beyond the +-2% live variance seen earlier (bab +29 srv vs prior
+# batch): consistent positive shift across 4/5 boards.

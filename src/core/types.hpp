@@ -41,7 +41,10 @@ struct GameMap {
     std::vector<Spot> spots;              // danh sách spot
     int numChains = 0;                    // số chuỗi nhượng quyền
     std::vector<int> agentStartCells;     // vị trí ban đầu
-    // TODO: bổ sung trường khi có hướng dẫn cuối cùng
+    // OPTIONAL carried fuels per agent (H2H bug #6): the stdio bridge sends
+    // real overnight fuel (official format does NOT reset). Empty = assume
+    // F_max (solo live / bench behavior unchanged).
+    std::vector<int> agentStartFuels;
 
     int row(int cell) const { return cell / W; }
     int col(int cell) const { return cell % W; }

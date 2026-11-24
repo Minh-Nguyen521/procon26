@@ -375,3 +375,23 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   (2) no overshoot trim, (3) seenGain dead tier, (4) A=3 no tanker,
   (5) road-state format desync. All invisible to solo live + offline
   benches — H2H-under-traffic is the only probe that catches them.
+
+## 2026-11-24 (final session batch) — mổ cfg_07b: bugs #6 & #7 caught
+- bug #6 (SEMANTIC): stdio protocol had NO fuel carry — solver assumed
+  F_max every day while the official format never resets fuel; patrols at
+  9/104 fuel got routes needing 50+ -> NOT_ENOUGH_FUEL whole-day rejects
+  (cfg_07b days 2-4/6 zero). Fix: bridge sends "FUELS ..." keyword line;
+  main.cpp parses optional agentStartFuels into start states. cfg_03b
+  days 8-9 revived: 351 -> 412 srv.
+- bug #7 (PARSER REGRESSION, pre-existing!): main.cpp's MAP-header peek
+  used MULTIPLE unget() — istream guarantees only ONE putback; any map
+  with multi-digit H (all 32x32 boards!) silently set badbit and failed
+  "bad or missing map header". 2x2 parsed, 32x32 didn't. Caused earlier
+  "rc=1" mysteries incl. solver_crash-like exits in prior sessions.
+  Fix: read token into string, decide, no unget.
+- cfg_07 residual (STILL OPEN): fuel mismatches persist on jammed days
+  despite fixes (solver-sim vs server diverge on fuel accounting via
+  different tie-broken paths with different per-hop fuel; bridge Dijkstra
+  may pick a different equal-steps path than the solver APSP). Days 1,4-6
+  still err=5. Next lever: make bridge route() follow the solver's hops
+  (emit waypoints) or add fuel-slack trimming in the encoder.

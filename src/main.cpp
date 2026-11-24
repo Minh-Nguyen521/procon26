@@ -35,6 +35,21 @@ GameMap parseMapBody(std::istream& in, int H, int W) {
     for (const auto& s : m.spots) m.numChains = std::max(m.numChains, s.chain + 1);
     int A; in >> A;
     for (int a = 0; a < A; ++a) { int c; in >> c; m.agentStartCells.push_back(c); }
+    // FUELS (H2H bug #6): the bridge re-invokes the solver EVERY DAY and
+    // sends carried fuel as a KEYWORD line right after positions (official
+    // format: fuel does NOT reset overnight). Keyword avoids ambiguity
+    // with the numeric F_max line that follows. Optional (back-compat):
+    // absent -> empty vector -> callers assume F_max.
+    {
+        std::string peek;
+        if (in >> peek) {
+            if (peek == "FUELS") {
+                for (int a = 0; a < A; ++a) { int f; in >> f; m.agentStartFuels.push_back(f); }
+            } else {
+                for (size_t i = 0; i < peek.size(); ++i) in.unget();
+            }
+        }
+    }
     return m;
 }
 
@@ -72,17 +87,23 @@ int main(int argc, char** argv) {
 
     std::istream& in = std::cin;
     // Accept both formats: leading "MAP H W" (bench5/conv_replay style) and
-    // bare "H W". A failed int-extract of "MAP" poisoned the whole stream:
-    // H=0/W=1/A=0 then exploded under -O1+ (SIGSEGV via giant stack bzero).
+    // bare "H W". Read the first token INTO A STRING then decide — multiple
+    // unget() on an istream is UB (only ONE putback is guaranteed): ungetting
+    // "32" twice silently set badbit and rejected every map whose H had more
+    // than one digit (probe: "2 2" parsed, "32 32" did not).
+    int H, W;
     {
-        std::string peek;
-        in >> peek;
-        if (peek != "MAP") {
-            // not the header: the first token was H itself — push it back
-            for (size_t i = 0; i < peek.size(); ++i) in.unget();
+        std::string first;
+        in >> first;
+        if (first == "MAP") {
+            in >> H >> W;
+        } else {
+            // std::stoi unavailable (exceptions disabled): manual parse
+            H = 0;
+            for (char c : first) if (c >= '0' && c <= '9') H = H * 10 + (c - '0'); else { H = 0; break; }
+            in >> W;
         }
     }
-    int H, W; in >> H >> W;
     if (!in || H <= 0 || W <= 0) {
         std::cerr << "[solver] bad or missing map header\n";
         return 1;
@@ -98,7 +119,10 @@ int main(int argc, char** argv) {
 
     std::vector<AgentState> states(A);
     for (int a = 0; a < A; ++a)
-        states[a] = {map.agentStartCells[a], cfg.F_max, AgentType::PATROL};
+        states[a] = {map.agentStartCells[a],
+                     (int)((size_t)a < map.agentStartFuels.size()
+                           ? map.agentStartFuels[a] : cfg.F_max),
+                     AgentType::PATROL};
 
     // ---- BOOT PRECOMPUTE (before any per-day clock starts) ----
     // Day 1 always has all-CLEAR roads (no traffic history), so the day-1 APSP

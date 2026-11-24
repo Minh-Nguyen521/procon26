@@ -90,6 +90,11 @@ def state_to_stdin(setting, dayinfo, prev_positions, prev_fuel):
     ags = dayinfo["agents"]
     lines.append(str(len(ags)))
     lines.append(" ".join(str(a["pos"]) for a in ags))
+    # CARRIED FUEL (bug #6): official format does NOT reset fuel overnight;
+    # the solver must know each agent's true fuel or it plans routes on fuel
+    # that isn't there (whole-day NOT_ENOUGH_FUEL rejections). KEYWORD line
+    # so the C++ parser can distinguish it from the numeric F_max line.
+    lines.append("FUELS " + " ".join(str(a.get("fuel", 0)) for a in ags))
     lines.append(str(p["fuelLimits"]))
     lines.append(f"DAYS {len(p['daySteps'])}")
     lines.append(" ".join(map(str, p["daySteps"])))

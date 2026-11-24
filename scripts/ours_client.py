@@ -99,9 +99,15 @@ def state_to_stdin(setting, dayinfo, prev_positions, prev_fuel):
     lines.append(f"DAY {steps}")
     tf = {t["pos"]: t["status"] for t in dayinfo.get("traffics", [])}
     if any(v != 0 for v in tf.values()):
-        lines.append(
-            " ".join(f"{pos}:{st}" for pos, st in tf.items() if st != 0) + " END"
-        )
+        # FORMAT FIX: the solver's parseDay expects "ROADSTATES pos st pos st
+        # ... END" (space-separated pairs, leading keyword) — the old
+        # "pos:st pos:st END" emission desynced the parser (it read pairs
+        # off-by-one and silently classified everything CLEAR), so the
+        # solver planned against CLEAR roads while the server applied jams:
+        # step-budget overruns -> whole-day rejections and mid-day fuel
+        # exhaustion (cfg_03b: patrol@2 fuel day7, days 8-9 vanished).
+        toks = [f"{pos} {st}" for pos, st in tf.items() if st != 0]
+        lines.append("ROADSTATES " + " ".join(toks) + " END")
     else:
         lines.append("NONE")
     return "\n".join(lines) + "\n"

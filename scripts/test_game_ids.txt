@@ -357,3 +357,21 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   cfg_07: ours 109/242 vs P37 110/271 — from 47% to 89% of P37 srv,
   daily tie. Kind selection now matches P37's own choice.
 - In flight: new-seed 10-game batch (cfgs 20261130) + cfg_08/09 reruns.
+
+## 2026-11-24 (cont) — NEW-SEED H2H validation + 2 more transport bugs fixed
+- Fresh 10 configs (gen50 seed 20261130, unseen) local H2H: after all fixes
+  ours competitive — sample: cfg_01 -23, cfg_02 WIN +29, cfg_04 WIN +9,
+  cfg_03 (pre-fix) -65, cfg_05 -54. No more catastrophic blow-outs.
+- cfg_03 autopsy exposed bug #5 (worst class yet): bridge emitted road
+  states as "pos:st END" but parseDay expects "ROADSTATES pos st ... END"
+  — parser read pairs OFF-BY-ONE and classified everything CLEAR, so the
+  solver ALWAYS planned on clear roads while the server applied pooled
+  3-team jams. Symptoms: whole-day step overruns (reject), mid-day fuel
+  death (patrol@2 fuel, days 8-9 vanish). Fixed emission format.
+  Retest cfg_03: 56/351 -> 62/412 (P37 70/424): gap -65 -> -12.
+- Also raised local config fuel_reserve_margin 4 -> 10 (jam fuel doubles
+  hop costs; 4 was thin insurance under traffic reality).
+- Full transport-bug tally of the H2H campaign: (1) dest-vs-depart cost,
+  (2) no overshoot trim, (3) seenGain dead tier, (4) A=3 no tanker,
+  (5) road-state format desync. All invisible to solo live + offline
+  benches — H2H-under-traffic is the only probe that catches them.

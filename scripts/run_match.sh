@@ -17,7 +17,7 @@ GAME_ID="${1:-${HEXUDON_GAME_ID:-}}"
 # team id from JWT payload (works for any team/token; no hardcoding)
 TEAM_ID=$(python3 -c "
 import base64,json,re,sys
-t=re.search(r'HEXUDON_TOKEN=([\\w.-]+)', open('$ENV_FILE').read()).group(1)
+t=re.search(r'^HEXUDON_TOKEN=([\\w.-]+)', open('$ENV_FILE').read(), re.M).group(1)
 p=t.split('.')[1]; p+='='*(-len(p)%4)
 print(json.loads(base64.urlsafe_b64decode(p))['id'])")
 export HEXUDON_TEAM_ID="$TEAM_ID"

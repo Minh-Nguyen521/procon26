@@ -395,3 +395,21 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   may pick a different equal-steps path than the solver APSP). Days 1,4-6
   still err=5. Next lever: make bridge route() follow the solver's hops
   (emit waypoints) or add fuel-slack trimming in the encoder.
+
+## 2026-11-24 (final) — live solo 5-board batch AFTER all 7 H2H fixes
+# board      daily  srv    vs best-ever ours  vs P37 ref (min)
+# d7471f1d:   274   310   (303/381)          (297/376)
+# aa3bb06f:   306   408   (319/441)          (320/479)
+# bab7743c:   301   360   (311/388)          (317/411)
+# ff3e79e8:   280   327   (302/354)          (308/371)
+# b501dcef:   307   373   (318/400)          (315/382)
+# TOTALS: 1468 daily / 1778 srv — REGRESSION vs best-known batch (1531/1876)
+# and vs previous seenGain batch (1503/1885): -35 daily / -107 srv.
+# Suspects: (a) live variance band is wide (+-2-3%), (b) seenGain=2000 plus
+# fuel_reserve_margin=10 could overshoot on fuel-tight live boards (the
+# local-A/B lesson: tier steals steps when fuel binds), (c) run_match.sh
+# displayed team 81 (commented-token regex bug #8, fixed: display-only —
+# engine correctly played team 82 as API detail confirmed).
+# ACTION REQUIRED: A/B on live: margin 10 vs 4, seenGain default vs 2000 —
+# the local-promoted values were tuned for TRAFFIC arenas; live boards are
+# near-traffic-free (solo), where P37 refs still stand.

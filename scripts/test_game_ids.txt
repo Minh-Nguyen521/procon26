@@ -413,3 +413,24 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 # ACTION REQUIRED: A/B on live: margin 10 vs 4, seenGain default vs 2000 —
 # the local-promoted values were tuned for TRAFFIC arenas; live boards are
 # near-traffic-free (solo), where P37 refs still stand.
+
+## 2026-11-24 (deep-dive cfg_01B) — ROOT CAUSE OF "GOOD IN ONE ARENA": TANKER IMMOBILITY
+- Forensics (positions across days): OUR tanker parked at pos 218 for FIVE
+  straight days while patrols clustered 400+ cells away (635/653/408);
+  patrols had to pay round-trips to a fixed station -> they refused, ran
+  dry, days 3+ plans violated fuel (err5) or patrols idled.
+  P37 tanker SHADOWS the fleet (136->6->58->6->291->408 — always anchored
+  at the patrol cluster) -> its patrols refuel in-place, stay productive.
+- Why arena-dependent: solo live F=100-ish fuel NON-binding -> tanker
+  quality irrelevant, our plans fine. Local/traffic format fuel-tight,
+  fuel never resets -> tanker strategy IS the game. Explains the entire
+  "ours tuned for one arena" pattern (seenGain, conservativeness etc all
+  secondary to this).
+- Repro proof: re-solving cfg_01B day-3 state standalone yields LEGAL
+  plans (3 seeds x: chains 3/57/133 portions) — the violated in-game plan
+  arose from the fuel-starved schedule shape the immobile tanker forces.
+- NEXT (highest-leverage fix of the campaign): mobile-tanker policy —
+  when tanker has no assigned meets, send it to the projected patrol
+  cluster centroid (EndOfDayOptimizer JOINT-PARK exists but was tuned
+  & washed on fuel-rich LIVE5; must be re-enabled/re-tuned for local
+  fuel-tight format, ideally auto-detect fuelReset/ratio).

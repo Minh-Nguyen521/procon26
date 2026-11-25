@@ -287,11 +287,17 @@ int main(int argc, char** argv) {
             // trailing idle time to top patrols AT THEIR END CELLS — exactly
             // the mobile-serve policy, already implemented & battle-tested
             // (wash on fuel-rich LIVE5 = irrelevant there by design).
-            // Gate TANKER_SHADOW=0 disables.
+            // Gate TANKER_SHADOW=1 enables. DEFAULT OFF: cfg_04B A/B
+            // (same config, same day): shadow ON 24/191, OFF 48/431 — the
+            // trailing-idle top-up COMPETES with PROACTIVE_MEET for the
+            // same tanker time and strands far-cluster patrols (near
+            // clusters get refilled, far ones starve every day: signature
+            // 3 patrols @ 30-39 fuel for days). PROACTIVE_MEET (mid-day,
+            // position-aware) is the policy that composes with all clusters.
             {
-                static const bool shadowOff = getenv("TANKER_SHADOW")
-                                           && atoi(getenv("TANKER_SHADOW")) == 0;
-                if (!shadowOff) {
+                static const bool shadowOn = getenv("TANKER_SHADOW")
+                                          && atoi(getenv("TANKER_SHADOW")) == 1;
+                if (shadowOn) {
                     SupplierTailOptimizer sto;
                     sto.ap = &apToday; sto.grid = &grid; sto.map = &map; sto.cfg = &cfg;
                     DayPlan patched = plan;

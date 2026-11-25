@@ -468,3 +468,18 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   but massively closed. Tanker-shadow/proactive-meet in-game application
   bug (SupplierTail inert on game-path) remains OPEN — repro applies,
   game doesn't; highest-value next fix.
+
+## 2026-11-24 (late) — TANKER_SHADOW verdict: HARMFUL, default OFF; PM unresolved
+- Root-cause chain proven by A/B on cfg_04B (same config same day):
+  shadow ON 24/191 vs OFF 48/431 (P37 56/491): SupplierTail's trailing-idle
+  top-up COMPETES with PROACTIVE_MEET for tanker time and strands far-
+  cluster patrols (3 patrols stuck at 30-39 fuel for days while near
+  clusters get refilled every evening). TANKER_SHADOW now default OFF.
+- PROACTIVE_MEET-alone verify (cfg 01-04 rerun): mixed vs same-day runs
+  (01: 255 vs 415 old-arm1; 02/03 much better; 04: 351 vs 431 no-shadow).
+  Per-config run-to-run variance is now demonstrably +-100+ srv with all
+  combos overlapping => SINGLE-RUN CONFIG RE-TESTS ARE USELESS. All
+  tanker-policy verdicts must come from >=25-game paired tournaments.
+- Open truth so far: engine w/ fixes >> pre-campaign engine (paired +95,
+  and vs P37 -800-class -> -200..-400 aggregate); remaining tanker-policy
+  choice (PM on/off, shadow off) needs the big-N protocol.

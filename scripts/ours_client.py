@@ -10,7 +10,7 @@ Usage: ours_client.py --base-url http://127.0.0.1:8080 --token token-ours
                        --solver build-cmake/hexudon_solver --config config.json
 """
 
-import argparse, json, subprocess, sys, time, urllib.request, urllib.error
+import argparse, json, os, subprocess, sys, time, urllib.request, urllib.error
 
 # Official-server direction tables (probed Nov-22 on the simplified
 # procon-server): 0=top-left, 1=top-right, 2=right, 3=bottom-right,
@@ -300,6 +300,14 @@ def main():
         if cur >= n_days:
             break
         stdin_data = state_to_stdin(setting, d, None, None)
+        # SOLVER_INPUT_TRACE: dump per-day stdin for offline divergence
+        # replay (SupplierTail applies in standalone repros but not on the
+        # game path; compounding REJECT-day state desync suspected).
+        if os.environ.get("SOLVER_INPUT_TRACE"):
+            
+
+            with open(f"{os.environ['SOLVER_INPUT_TRACE']}/day{cur}.stdin", "w") as f:
+                f.write(stdin_data)
         r = subprocess.run(
             [args.solver, args.config],
             input=stdin_data,

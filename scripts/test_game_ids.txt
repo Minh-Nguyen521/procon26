@@ -454,3 +454,17 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 - Ledger honesty note: setB/setC tournaments (7/10 each) still pending;
   totals so far unfavorable (-407/-552 at checkpoints) — do NOT trust
   single-config re-tests; final verdict needs the full batches.
+
+## 2026-11-24 (night) — DIAGNOSTIC PAIRED: is the current engine worse?
+- Same 6 set-A configs, same day, both arms: gates-OFF (pre-campaign
+  behavior) vs FULL current engine: 1707 vs 1802 srv (+95 for current);
+  per-config swing ±100-167 (cfg_03 +167, cfg_04 -102) => H2H single runs
+  are FAR noisier than the +179/-556 checkpoint swings suggested.
+- VERDICT: campaign fixes NET POSITIVE (+95 head-to-head on old configs);
+  the "getting worse" impression was noise + harder set-C configs.
+  H2H verdicts need >=25 games per round (bench protocol lesson holds).
+- Honest standing vs P37 on traffic arenas after all fixes: roughly
+  -200..-400 srv aggregate (was -800 class pre-campaign). Still behind
+  but massively closed. Tanker-shadow/proactive-meet in-game application
+  bug (SupplierTail inert on game-path) remains OPEN — repro applies,
+  game doesn't; highest-value next fix.

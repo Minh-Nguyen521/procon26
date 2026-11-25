@@ -279,6 +279,32 @@ int main(int argc, char** argv) {
                 SimResult r2 = cs.simulate(map, grid, rules, cfg, day, states, patched);
                 if (r2.ok) plan = patched; // keep patch only if simulator accepts
             }
+            // ---- TANKER SHADOW (cfg_01B forensics fix): our tanker parked
+            // at a FIXED station 5 days straight while patrols clustered
+            // 400+ cells away; they refused round-trips, ran dry, days
+            // became fuel-illegal. P37's tanker shadows the fleet (136->6->
+            // 58->6->291->408). SupplierTailOptimizer reuses the tanker's
+            // trailing idle time to top patrols AT THEIR END CELLS — exactly
+            // the mobile-serve policy, already implemented & battle-tested
+            // (wash on fuel-rich LIVE5 = irrelevant there by design).
+            // Gate TANKER_SHADOW=0 disables.
+            {
+                static const bool shadowOff = getenv("TANKER_SHADOW")
+                                           && atoi(getenv("TANKER_SHADOW")) == 0;
+                if (!shadowOff) {
+                    SupplierTailOptimizer sto;
+                    sto.ap = &apToday; sto.grid = &grid; sto.map = &map; sto.cfg = &cfg;
+                    DayPlan patched = plan;
+                    if (sto.apply(day, states, types, rules, patched, cs)) {
+                        SimResult r3 = cs.simulate(map, grid, rules, cfg, day, states, patched);
+                        if (r3.ok) {
+                            plan = patched;
+                            if (getenv("TANKER_DEBUG"))
+                                fprintf(stderr, "[solver] TANKER_SHADOW applied day %d\n", dayNo);
+                        }
+                    }
+                }
+            }
             SimResult rFinal = cs.simulate(map, grid, rules, cfg, day, states, plan);
             if (rFinal.ok) for (int a = 0; a < A; ++a) states[a] = rFinal.endStates[a];
             else plan.perAgent.assign(A, {});

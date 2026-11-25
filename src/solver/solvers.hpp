@@ -2039,6 +2039,52 @@ public:
             }
              int a = pick;
              if (a < 0) break;
+             // ---- PROACTIVE MEET (cfg_01B forensics fix #2) ----
+             // The recovery MEET further below only fires when NO affordable
+             // spot remains — i.e., after the patrol has already stranded
+             // itself mid-map (H2H cfg_01B: patrols hit 47-69 fuel every
+             // evening, then following days turned fuel-illegal). P37
+             // refills mid-morning proactively. Insert a MEET BEFORE the
+             // greedy picks its next distant spot whenever the tank is
+             // below ~1/3 of F_max AND the patrol hasn't met today; the
+             // same nearest-spot rendezvous + refueler-reach feasibility
+             // as recovery. Gate PROACTIVE_MEET=0 disables (A/B).
+             {
+                 static const bool pmOff = getenv("PROACTIVE_MEET")
+                                        && atoi(getenv("PROACTIVE_MEET")) == 0;
+                 bool metToday = false;
+                 for (int m = 0; m < sched.len[a]; ++m)
+                     if (sched.macro[a][m].kind == MacroKind::MEET_REFUEL) { metToday = true; break; }
+                 if (!pmOff && !metToday && hasRefueler(types, A)
+                     && fuel[a] * 3 < this->cfg_->F_max
+                     && sched.len[a] < MAX_MACRO && !done[a]) {
+                     int near = -1, nd = INT_MAX;
+                     for (int si = 0; si < (int)spots.size(); ++si) {
+                         int dst = spots[si].cell;
+                         int d = this->ap_->steps(cell[a], dst);
+                         if (d < 0 || d >= nd) continue;
+                         if (this->ap_->fuel(cell[a], dst) > fuel[a]) continue;
+                         nd = d; near = si;
+                     }
+                     bool rr = false;
+                     if (near >= 0) {
+                         int mc = spots[near].cell, mt = t[a] + nd;
+                         for (int r = 0; r < A && !rr; ++r) {
+                             if (types[r] != AgentType::REFUEL) continue;
+                             int eta = this->ap_->steps(start[r].cell, mc);
+                             if (eta >= 0 && eta <= mt + 1) rr = true;
+                         }
+                     }
+                     if (near >= 0 && rr && t[a] + nd + 1 <= S) {
+                         sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
+                         t[a] += nd + 1;
+                         cell[a] = spots[near].cell;
+                         fuel[a] = this->cfg_->F_max;
+                         progress = true;
+                         continue; // re-enter the greedy loop with a full tank
+                     }
+                 }
+             }
              {
                 int best = -1; long long bestGain = 0;
                 for (int si = 0; si < (int)spots.size(); ++si) {

@@ -434,3 +434,23 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   cluster centroid (EndOfDayOptimizer JOINT-PARK exists but was tuned
   & washed on fuel-rich LIVE5; must be re-enabled/re-tuned for local
   fuel-tight format, ideally auto-detect fuelReset/ratio).
+
+## 2026-11-24 (tanker campaign, WIP — UNRESOLVED)
+- Wired SupplierTailOptimizer into stdio main (TANKER_SHADOW, default ON;
+  default OFF via =0) + PROACTIVE_MEET greedy insertion (meet when fuel <
+  F_max/3 before picking next distant spot; reuses recovery rendezvous
+  feasibility). Both build green, tests pass.
+- cfg_01B re-runs: 48/227 and 48/245 vs P37 84/494-507 — NOT FIXED. New
+  hard evidence: tanker plan in-game = 0 moves + a single -130 wait (never
+  departs) while a standalone repro of the same day DOES apply the tail
+  walk (moves=32). TANKER_DEBUG prints absent => the game-path supplier
+  tail never applied; server REJECTED days 3-4 directly (not a replay
+  artifact this time).
+- OPEN: why the bridge-game invocation diverges from repro (candidate:
+  per-day stdin states evolve differently across REJECTED days; once day
+  plan is rejected the carried positions/fuel desync and every later day
+  compounds). Next session: dump bridge stdin per day (tee solver input),
+  replay game offline day-by-day until divergence.
+- Ledger honesty note: setB/setC tournaments (7/10 each) still pending;
+  totals so far unfavorable (-407/-552 at checkpoints) — do NOT trust
+  single-config re-tests; final verdict needs the full batches.

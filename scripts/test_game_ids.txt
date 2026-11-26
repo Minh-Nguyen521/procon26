@@ -585,3 +585,27 @@ VERDICT 10-GAME (cfg_00-09, consistency binary vs OFF baseline):
 (Note: HEX_INTERCEPT proposal from 3-agent debate was superseded by these
 smaller root-cause fixes — judge's "rendezvous-on-trajectory" aimed at the
 wrong layer; the real defects were inter-phase timing consistency.)
+
+================================================================================
+2026-11-26 URGENCY TANKER ALLOCATION + TRIM FIX — FIRST POSITIVE BATCH
+================================================================================
+
+3 changes (all co-validating in one 6-config batch on the HARDEST boards
+K=2/tight/starved: cfg_00/02/03/05/09/10 vs OFF baseline):
+  1. HEX_URGENT (default ON): Phase-2 duty sort by patrol fuel-AT-rendezvous
+     (lowest first) instead of earliest-meet-time — P37 claiming analog.
+  2. HEX_LATECAP=12: S-patience duties with arrival skew > 12 steps go
+     unconfirmed (latent flaw EXPOSED by urgency: one last-meet duty with
+     huge patience hogged the tanker the WHOLE day — cfg_03 day4 tanker
+     parked 0..65 while 4 patrols starved).
+  3. BRIDGE TRIM FIX (#11 encoding bug): overshoot pop removed refill-
+     critical trailing WAITS wholesale (patrol kept walking, server err=5
+     while rFinal had passed the UNTRIMMED plan). Now: shrink tail wait
+     size first, pop moves only if still over.
+
+RESULTS (ours-only): mean +6.8, W/L 4-2 — FIRST positive batch of the
+campaign. K=2 hard cores flipped: cfg_02 -27->+2, cfg_09 -35->+0,
+cfg_10 -29->+5 (ours +35 absolute). Paired margin +8.7.
+RESIDUAL: cfg_05 8 REJECTs / cfg_03 5 REJECTs — a multi-agent/big-map
+reject class remains (next front: allocation when 2+ dawn-starved patrols
+contend; probe with trace05-style audit).

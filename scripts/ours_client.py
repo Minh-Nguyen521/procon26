@@ -239,14 +239,29 @@ def plan_to_official(setting, plan, dayinfo):
         if rem > 0:
             acts.append(-rem)
         elif rem < 0:
-            # Over-budget defense (game-00 forensics: days 2/4 REJECTED
-            # wholesale -> zero portions those days; cause: cost-model drift
-            # between solver APSP and this bridge's Dijkstra + live traffic
-            # updates). Pop actions from the tail using their recorded costs
-            # until the plan fits, then pad the remainder with a wait. Losing
-            # the tail of one agent's route beats losing the WHOLE DAY for
-            # all agents (whole-plan rejection).
+            # OVERSHOOT TRIM (cfg_00 day1 REJECT forensics 2026-11-26): the
+            # old trim popped (action, cost) pairs wholesale — popping the
+            # trailing WAIT removed a REFILL RENDEZVOUS overlap (patrol parked
+            # for the tanker), so the patrol kept walking unbeknownst to the
+            # fuel model and died on the server (err=5) while our rFinal had
+            # validated the UNTRIMMED plan. Waits are step-flexible: SHRINK
+            # the last wait's size first; only if no wait remains, pop moves
+            # from the tail (each popped move restores its cost).
             while rem < 0 and acts:
+                last = acts[-1]
+                if last < 0:  # trailing wait: shrink by min(deficit, size)
+                    take = min(-last, -rem)
+                    last += take  # less negative = shorter wait
+                    rem += take
+                    if last == 0:
+                        acts.pop()
+                        acts_cost.pop()
+                    else:
+                        acts[-1] = last
+                        acts_cost[-1] = -last
+                    if rem >= 0:
+                        break
+                    continue
                 rem += acts_cost.pop()
                 acts.pop()
             if rem > 0:

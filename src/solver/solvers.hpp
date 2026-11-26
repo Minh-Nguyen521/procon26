@@ -284,7 +284,7 @@ struct PlanCompiler {
     //  3) Emit patrol plans with actual refills (truncate legs that exceed
     //     fuel/steps without the refill); emit refuel plans driving duty to
     //     duty with sync WAITS covering the patrol's idle step (BOTH_IDLE).
-    struct MeetEv { int t; int patrol; int idx; int cell; };
+    struct MeetEv { int t; int patrol; int idx; int cell; int fuelAt; };  // fuelAt: patrol fuel at the rendezvous (urgency key)
     struct Duty { int patrolWaitEnd; int cell; };
 
     bool compile(const DayInfo& day, std::span<const AgentState> start,
@@ -342,7 +342,7 @@ struct PlanCompiler {
                 // the plan stayed technically legal).
                 if (f > fuel) break;
                 if (m.kind == MacroKind::MEET_REFUEL)
-                    evs[nEv++] = {t + d, a, i, dst};
+                    evs[nEv++] = {t + d, a, i, dst, fuel - f};   // fuel remaining ON ARRIVAL = urgency
                 else
                     claimMask[m.spot] = 1; // detour-if-near: served by plan
                 t += d + meetWait;
@@ -354,7 +354,18 @@ struct PlanCompiler {
             provEndT[a] = t;
         }
         // ---- Phase 2: chronological MEET assignment ----
-        std::sort(evs, evs + nEv, [](const MeetEv& x, const MeetEv& y){ return x.t < y.t; });
+        // URGENCY-AWARE (P37 claiming analog, cfg_05 forensics): a single
+        // tanker facing several dawn-starved patrols cannot serve everyone;
+        // serving by earliest-meet-time stranded the thirstiest patrols
+        // (fuel-brittle itineraries, audit 2026-11-26). Sort by fuel AT the
+        // rendezvous first (lowest served first), time only as tie-break.
+        // Gate: HEX_URGENT=1 (default on; set 0 to fall back to old order).
+        static const bool urgentSort = getenv("HEX_URGENT")
+            ? atoi(getenv("HEX_URGENT")) == 1 : true;
+        std::sort(evs, evs + nEv, [&](const MeetEv& x, const MeetEv& y){
+            if (urgentSort && x.fuelAt != y.fuelAt) return x.fuelAt < y.fuelAt;
+            return x.t < y.t;
+        });
         int rfCell[MAX_AGENTS], rfFree[MAX_AGENTS], nDuty[MAX_AGENTS];
         Duty duties[MAX_AGENTS][MAX_MACRO];
         for (int r = 0; r < MAX_AGENTS; ++r) { rfCell[r] = -1; rfFree[r] = 0; nDuty[r] = 0; }
@@ -395,6 +406,18 @@ struct PlanCompiler {
                 for (int q = ev.idx + 1; q < sched.len[pat]; ++q)
                     if (sched.macro[pat][q].kind == MacroKind::MEET_REFUEL) { isLastMeet = false; break; }
                 int patience = (ev.t == 0 || isLastMeet) ? S : 0;
+                // PATIENCE CAP (cfg_03 day4 regression, urgency sort exposed
+                // it): an S-patience duty that arrives LATE forces the patrol
+                // to WAIT (t + (arr - t) + 1) and the TANKER's duty finish to
+                // stretch to the patrol's real window — one such early event
+                // consumed the tanker's whole day (tanker parked at ag0's cell
+                // 0..65, 4 patrols unfueled). Cap effective patience so a
+                // late tanker never books a >LATECAP rendezvous it cannot
+                // serve cheaply: events beyond the cap go unconfirmed and
+                // leave the tanker's schedule for nearer duties.
+                static const int lateCap = getenv("HEX_LATECAP")
+                    ? atoi(getenv("HEX_LATECAP")) : 12;
+                if (patience == S && arrive - ev.t > lateCap) continue;
                 if (arrive > ev.t + patience) continue;   // must overlap patrol's wait
                 int wait = ev.t + 1 - arrive;
                 if (wait < 1) wait = 1;

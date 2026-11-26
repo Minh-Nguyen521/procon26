@@ -551,3 +551,37 @@ STATE OF ENGINE vs P37 after all fixes:
   tanker POLICY (drive-by sweep) is the bottleneck, not tanker COUNT.
   Heuristic reverted to K=A-1 floor + ALL-PATROL-on-loose (TAU_KINDS gate
   stays for the loose class only; 2-TANKER branch removed).
+
+================================================================================
+2026-11-26 CONSISTENCY FIXES (Phase-1/Phase-2 timing sync) + AUDITS
+================================================================================
+
+TWO CONSISTENCY BUGS (audit via scripts/missed_meet_audit.py on cfg_05 days
+2-4 traces, 3 SA samples each):
+  BUG C1 (Phase-1 line ~335): MEET legs were EXEMPT from the fuel check
+    ("about to refuel anyway") — but the refill is AT DESTINATION; patrol
+    must survive the trip. Phantom fuel resets -> emitPath died mid-leg ->
+    rest-of-day silently dropped (p0 died 3/3 days walking to its own
+    CONFIRMED meet; plan stayed "legal").
+  BUG C2 (duties[].patrolWaitEnd from NOMINAL ev.t): tanker idled to the
+    nominal window end; patrol's REAL arrival could be later (hop-chain vs
+    APSP) -> day2 audit caught 4 lone-idle windows (tanker parked, nobody came).
+    FIX: tanker emission rescans already-emitted patrol plans (patrols emit
+    before tankers) and extends idleEnd to the LATEST patrol WAIT at the
+    duty cell.
+  POST-FIX AUDIT: lone-idle 4 -> 0-2; p0 dead-every-day -> sporadic SA
+  variance. Residual: fuel-brittle itineraries (whole day rides on an early
+  meet that one tanker cannot serve to all dawn-starved patrols).
+
+VERDICT 10-GAME (cfg_00-09, consistency binary vs OFF baseline):
+  ours-only mean -3.9, W/L 2-4-4, paired margin -6.8 => WITHIN NOISE.
+  Fixes KEPT for semantics honesty (prevent death class), NOT a score win.
+  This CLOSES the transport/consistency front conclusively: the residual
+  -11.6/config gap is TANKER POLICY QUALITY, specifically single-tanker
+  ALLOCATION PRIORITY (Phase-2 serves by earliest-meet-time; P37 serves by
+  lowest-forecast-fuel-first with claiming). NEXT: urgency-sorted duty
+  assignment in Phase-2.
+
+(Note: HEX_INTERCEPT proposal from 3-agent debate was superseded by these
+smaller root-cause fixes — judge's "rendezvous-on-trajectory" aimed at the
+wrong layer; the real defects were inter-phase timing consistency.)

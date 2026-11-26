@@ -332,7 +332,15 @@ struct PlanCompiler {
                 if (f < 0) break;
                 int meetWait = (m.kind == MacroKind::MEET_REFUEL) ? 1 : 0;
                 if (t + d + meetWait > S) break;
-                if (f > fuel && m.kind != MacroKind::MEET_REFUEL) break;
+                // MEET legs are NO LONGER exempt from the fuel check.
+                // The old exemption assumed "about to refuel anyway", but the
+                // refill happens AT DESTINATION — the patrol must first
+                // SURVIVE the trip. Exempted MEETs let Phase-1 continue with
+                // a phantom fuel reset while emitPath died mid-leg (cfg_05
+                // audit: p0 died 3 days in a row walking to its own
+                // CONFIRMED meet; whole rest-of-day silently dropped while
+                // the plan stayed technically legal).
+                if (f > fuel) break;
                 if (m.kind == MacroKind::MEET_REFUEL)
                     evs[nEv++] = {t + d, a, i, dst};
                 else
@@ -463,7 +471,42 @@ struct PlanCompiler {
                     // duties[..].patrolWaitEnd is the ABSOLUTE end of the
                     // patrol's idle step; idle here until past it so the
                     // BOTH_IDLE overlap is guaranteed, however early we arrive.
+                    // ARRIVAL-SKEW FIX (cfg_05 day2 audit: 4 lone-idle windows
+                    // — tanker parked at duty cells no patrol ever reached at
+                    // the nominal time): the patrol's REAL arrival at the duty
+                    // cell can be later than Phase-1's nominal ev.t (hop-chain
+                    // vs APSP, detours). Patrols are emitted BEFORE tankers in
+                    // this loop, so replay the SERVED patrol's emitted plan to
+                    // find when it ACTUALLY stands on dst, and idle past that.
                     int idleEnd = duties[a][i].patrolWaitEnd;
+                    {
+                        // find which patrol this duty serves: scan patrol
+                        // plans for a WAIT segment on dst (the served patrol
+                        // parks there for us); take the latest such segment
+                        // START as the real rendezvous time.
+                        int realEnd = -1;
+                        for (int p = 0; p < a; ++p) {
+                            if (types[p] != AgentType::PATROL) continue;
+                            int pc = start[p].cell;
+                            int pt = 0;
+                            for (const Action& act : out.perAgent[p]) {
+                                if (act.kind == Action::MOVE) {
+                                    auto [cs, cf_] = grid->cost(pc, day.roadState[pc]);
+                                    pt += cs;
+                                    pc = act.target;
+                                    (void)cf_;
+                                } else {
+                                    // multiple patrols may park at the same
+                                    // rendezvous spot — serve the window of
+                                    // the LATEST one so no waiter misses.
+                                    if (pc == dst && pt + act.k > realEnd)
+                                        realEnd = pt + act.k;
+                                    pt += act.k;
+                                }
+                            }
+                        }
+                        if (realEnd > idleEnd) idleEnd = realEnd;   // patrol parks LATER than nominal
+                    }
                     if (t >= idleEnd) break;          // missed window entirely
                     int wait = idleEnd - t;
                     if (wait < 1) wait = 1;

@@ -262,7 +262,40 @@ int main(int argc, char** argv) {
                 plan.perAgent.assign(A, {}); // safe fallback: no actions (forced wait)
             } else {
                 SimResult r = cs.simulate(map, grid, rules, cfg, day, states, plan);
-                if (!r.ok) plan.perAgent.assign(A, {});
+                if (!r.ok) {
+                    // Graceful degradation (cfg_04B deadlock fix): a failed
+                    // WHOLE-plan simulate used to void ALL agents' day (6
+                    // identical frozen days while only 1 patrol stranded).
+                    // Retry with per-agent salvage: keep the prefix of each
+                    // agent's compiled path that the simulator still
+                    // accepts — drop only the offending agent's tail.
+                    DayPlan salvaged = plan;
+                    bool changed = true;
+                    while (changed && !cs.simulate(map, grid, rules, cfg, day,
+                                                  states, salvaged).ok) {
+                        changed = false;
+                        // find the deepest planned move among agents and cut
+                        // the busiest offender's tail (heuristic: the agent
+                        // with most remaining steps is likeliest the illegal
+                        // one — usually the fuel-stranded patrol)
+                        int worstA = -1, worstSteps = -1;
+                        for (int a = 0; a < A; ++a) {
+                            int st = 0;
+                            for (const Action& act : salvaged.perAgent[a])
+                                st += (act.kind == Action::MOVE) ? 1 : act.k;
+                            if (st > worstSteps) { worstSteps = st; worstA = a; }
+                        }
+                        if (worstA < 0 || worstSteps <= 0) break;
+                        if (!salvaged.perAgent[worstA].empty()) {
+                            salvaged.perAgent[worstA].pop_back();
+                            changed = true;
+                        }
+                    }
+                    if (cs.simulate(map, grid, rules, cfg, day, states, salvaged).ok)
+                        plan = salvaged;
+                    else
+                        plan.perAgent.assign(A, {});
+                }
             }
             // ---- End-of-day optimizer: position for tomorrow & avoid parking
             // on Road cells (cuts self-inflicted congestion). Patch + re-validate.

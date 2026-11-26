@@ -282,11 +282,41 @@ def main():
     if args.kinds:
         kinds = [int(x) for x in args.kinds.split(",")]
     else:
-        if n_agents >= 3:
+        # TAU-AWARE KINDS (pm50 stratified batch, cfg_08 forensics): a board
+        # with loose whole-match fuel (τ = ΣdaySteps·c̄ / (K_patrol·F_max)
+        # < 1.2) gains nothing from dedicating an agent to refueling — ours
+        # ran K=A-1 there and LOST -9 c2 to P37 with fuel never binding
+        # (τ=0.73). Conversely every fuel-tight board needs the tanker
+        # (τ>=1.2: keep K=A-1; cfg_07-style dry-death otherwise).
+        tau = 0.0
+        try:
+            mp = setting.get("map", {})
+            cells = mp.get("cells", [])
+            flat = []
+            for row in cells:
+                if isinstance(row, str):
+                    flat.extend(int(c) if c.isdigit() else 0 for c in row)
+                elif isinstance(row, list):
+                    flat.extend(row)
+            # departure-cell fuel pricing: plain 1, road/mountain/pond-ish 2
+            cbar = sum(1 if int(t) == 0 else 2 for t in flat) / max(1, len(flat))
+            ds = setting.get("daySteps", [])
+            F = setting.get("fuelLimits") or 0
+            # K under the default A-1 rule (needed for the ratio denominator)
+            Kn = max(1, n_agents - 1) if n_agents >= 3 else n_agents
+            if F and Kn:
+                tau = sum(ds) * cbar / (Kn * F)
+        except Exception:
+            tau = 0.0
+        if n_agents >= 3 and 0 < tau < 1.2 and os.environ.get("TAU_KINDS", "0") == "1":
+            kinds = [0] * n_agents  # all patrol: fuel is non-binding
+        elif n_agents >= 3:
             K = n_agents - 1
+            kinds = [0] * K + [1] * (n_agents - K)
         else:
-            K = n_agents
-        kinds = [0] * K + [1] * (n_agents - K)
+            kinds = [0] * n_agents
+        if os.environ.get("TAU_KINDS_DEBUG"):
+            print(f"[ours-bridge] tau={tau:.2f} kinds={kinds}", file=sys.stderr)
     select_kinds(args.base_url, args.token, kinds)
     print(f"[ours-bridge] kinds={kinds}", file=sys.stderr)
 
@@ -304,8 +334,6 @@ def main():
         # replay (SupplierTail applies in standalone repros but not on the
         # game path; compounding REJECT-day state desync suspected).
         if os.environ.get("SOLVER_INPUT_TRACE"):
-            
-
             with open(f"{os.environ['SOLVER_INPUT_TRACE']}/day{cur}.stdin", "w") as f:
                 f.write(stdin_data)
         r = subprocess.run(

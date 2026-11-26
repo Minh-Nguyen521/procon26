@@ -119,6 +119,10 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
                 if (cell[a] != cell[r]) continue;
                 if (rules.refill == RefillMode::BOTH_IDLE) {
                     if (!isMoving(a) && !isMoving(r)) { fuel[a] = cfg.F_max; break; }
+                } else if (rules.refill == RefillMode::PATROL_IDLE) {
+                    // refill probe 2026-11-25: standing patrol receives;
+                    // moving tanker may serve. Moving patrol gets NOTHING.
+                    if (!isMoving(a)) { fuel[a] = cfg.F_max; break; }
                 } else {
                     fuel[a] = cfg.F_max; break;
                 }

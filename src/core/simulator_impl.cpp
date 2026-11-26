@@ -99,6 +99,9 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
                 for (const auto& rs : res.timelines[r]) {
                     if (rs.cell != seg.cell) continue;
                     if (rules.refill == RefillMode::BOTH_IDLE && (seg.moving || rs.moving)) continue;
+                    // PATROL_IDLE (refill probe 2026-11-25): only a STANDING
+                    // patrol receives; the tanker may be moving through.
+                    if (rules.refill == RefillMode::PATROL_IDLE && seg.moving) continue;
                     int t0 = std::max(seg.t0, rs.t0);
                     int t1 = std::min(seg.t1, rs.t1);
                     if (t1 <= t0) continue;

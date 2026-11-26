@@ -2008,6 +2008,48 @@ public:
         }
         const int S = day.steps;
         const auto& spots = this->map_->spots;
+        // ---- Tanker duty ledger (P37 'claimedBy' analog, forensics fix) ----
+        // The old feasibility checks measured tanker ETA from its DAWN cell,
+        // ignoring duties already booked this rollout — two distant clusters
+        // BOTH pass the check while the interleaved tour fits neither
+        // (cfg_04B: 3 patrols @ 30-39 fuel for 4 days, tanker parked idle).
+        // Ledger tracks each tanker's last rendezvous cell / free time /
+        // duty count; every MEET insertion books through bookMeet() so the
+        // greedy's fuel model stays consistent with compile Phase-2 (same
+        // turnaround gap of 2 steps between consecutive duties).
+        int tkCellArr[MAX_AGENTS], tkFreeArr[MAX_AGENTS], tkDutyArr[MAX_AGENTS];
+        for (int r = 0; r < A; ++r) {
+            tkCellArr[r] = start[r].cell;
+            tkFreeArr[r] = 0;
+            tkDutyArr[r] = 0;
+        }
+        // Best tanker (by finish time, tie-break fewer duties) for a
+        // rendezvous at cell mc that must overlap the patrol's idle step
+        // ending at mt+1. Books the winner and returns its index, or -1 if
+        // no tanker can make the window (caller must NOT insert the MEET).
+        auto bookMeet = [&](int mc, int mt) -> int {
+            int bestR = -1, bestFin = INT_MAX;
+            for (int r = 0; r < A; ++r) {
+                if (types[r] != AgentType::REFUEL) continue;
+                int eta = this->ap_->steps(tkCellArr[r], mc);
+                if (eta < 0) continue;
+                int gap = (tkDutyArr[r] > 0) ? 2 : 0;
+                int arrive = tkFreeArr[r] + eta + gap;
+                if (arrive > mt + 1) continue;
+                int fin = std::max(arrive, mt) + 1;
+                if (fin <= S && (fin < bestFin
+                                 || (fin == bestFin && bestR >= 0
+                                     && tkDutyArr[r] < tkDutyArr[bestR]))) {
+                    bestFin = fin; bestR = r;
+                }
+            }
+            if (bestR >= 0) {
+                tkCellArr[bestR] = mc;
+                tkFreeArr[bestR] = bestFin;
+                ++tkDutyArr[bestR];
+            }
+            return bestR;
+        };
         static const bool fairRotationOff = getenv("HEX_FAIR_ROT_OFF") != nullptr;
         // Portions top-up tier weight. Default raised 1 -> 2000 (local H2H
         // tournament, 6 official-server configs, 3-engine): base(1) total
@@ -2058,31 +2100,37 @@ public:
                  if (!pmOff && !metToday && hasRefueler(types, A)
                      && fuel[a] * 3 < this->cfg_->F_max
                      && sched.len[a] < MAX_MACRO && !done[a]) {
-                     int near = -1, nd = INT_MAX;
-                     for (int si = 0; si < (int)spots.size(); ++si) {
-                         int dst = spots[si].cell;
-                         int d = this->ap_->steps(cell[a], dst);
-                         if (d < 0 || d >= nd) continue;
-                         if (this->ap_->fuel(cell[a], dst) > fuel[a]) continue;
-                         nd = d; near = si;
-                     }
-                     bool rr = false;
-                     if (near >= 0) {
-                         int mc = spots[near].cell, mt = t[a] + nd;
-                         for (int r = 0; r < A && !rr; ++r) {
-                             if (types[r] != AgentType::REFUEL) continue;
-                             int eta = this->ap_->steps(start[r].cell, mc);
-                             if (eta >= 0 && eta <= mt + 1) rr = true;
-                         }
-                     }
-                     if (near >= 0 && rr && t[a] + nd + 1 <= S) {
-                         sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
-                         t[a] += nd + 1;
-                         cell[a] = spots[near].cell;
-                         fuel[a] = this->cfg_->F_max;
-                         progress = true;
-                         continue; // re-enter the greedy loop with a full tank
-                     }
+                      int near = -1; long long nrCost = LLONG_MAX;
+                      for (int si = 0; si < (int)spots.size(); ++si) {
+                          int dst = spots[si].cell;
+                          int d = this->ap_->steps(cell[a], dst);
+                          if (d < 0 || t[a] + d + 1 > S) continue;
+                          if (this->ap_->fuel(cell[a], dst) > fuel[a]) continue;
+                          // rendezvous cost = worst(patrol leg, tanker leg):
+                          // prefer cells the tanker can also reach early —
+                          // intercept-friendly, not merely patrol-nearest.
+                          long long tc = LLONG_MAX;
+                          for (int r = 0; r < A; ++r) {
+                              if (types[r] != AgentType::REFUEL) continue;
+                              int eta = this->ap_->steps(tkCellArr[r], dst);
+                              if (eta >= 0) tc = std::min(tc, (long long)eta);
+                          }
+                          long long cost = std::max<long long>(d, tc);
+                          if (cost < nrCost) { nrCost = cost; near = si; }
+                      }
+                      int bookedR = -1;
+                      if (near >= 0)
+                          bookedR = bookMeet(spots[near].cell, t[a]
+                                             + this->ap_->steps(cell[a], spots[near].cell));
+                      if (near >= 0 && bookedR >= 0) {
+                          int nd = this->ap_->steps(cell[a], spots[near].cell);
+                          sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
+                          t[a] += nd + 1;
+                          cell[a] = spots[near].cell;
+                          fuel[a] = this->cfg_->F_max;
+                          progress = true;
+                          continue; // re-enter the greedy loop with a full tank
+                      }
                  }
              }
              {
@@ -2125,6 +2173,13 @@ public:
                     if (d < 0 || t[a] + d > S) continue;
                     int f = this->ap_->fuel(cell[a], dst);
                     if (f > fuel[a]) continue;
+                    // SAFETY GATE (cfg_02 day-8 postmortem): when fuel after
+                    // the leg would fall under the reserve margin AND we have
+                    // no tanker coverage yet, the leg is only admissible if
+                    // we can still book an intercept for it — defer that to
+                    // the post-pick MEET booking below (which retires the
+                    // patrol when unbookable AND unsafe). Here we just
+                    // require the leg to be strictly affordable.
                     long long gain;
                     // chain still missing from BOTH match collection and this
                     // agent's day plan → top bonus (criterion 1 driver)
@@ -2173,33 +2228,33 @@ public:
                     // recovery MEET at the NEAREST spot instead of dying: the
                     // refueler tops us up and we re-enter the loop next pass.
                     if (hasRefueler(types, A) && sched.len[a] < MAX_MACRO && !done[a]) {
-                        // only if a refueler can physically REACH the rendezvous
-                        // before we finish waiting there (mirror of the Phase-2
-                        // duty assignment feasibility, evaluated inline)
-                        int near = -1, nd = INT_MAX;
+                        // nearest AFFORDABLE spot as rendezvous, ranked by
+                        // rendezvous cost (worst of patrol/tanker leg) —
+                        // then BOOKED through the duty ledger so the tanker
+                        // model matches compile Phase-2 exactly.
+                        int near = -1; long long nrCost = LLONG_MAX;
                         for (int si = 0; si < (int)spots.size(); ++si) {
                             int dst = spots[si].cell;
                             int d = this->ap_->steps(cell[a], dst);
-                            if (d < 0 || d >= nd) continue;
+                            if (d < 0 || t[a] + d + 1 > S) continue;
                             // must be able to physically reach the rendezvous
                             if (this->ap_->fuel(cell[a], dst) > fuel[a]) continue;
-                            nd = d; near = si;
-                        }
-                        bool refuelerReachable = false;
-                        if (near >= 0) {
-                            int meetCell = spots[near].cell;
-                            int meetTime = t[a] + nd;      // patrol arrives at meetCell
-                            for (int r = 0; r < A && !refuelerReachable; ++r) {
+                            long long tc = LLONG_MAX;
+                            for (int r = 0; r < A; ++r) {
                                 if (types[r] != AgentType::REFUEL) continue;
-                                // refueler spawns at its last known cell — greedy
-                                // doesn't track refuelers; use duty-free estimate
-                                // from ITS start: reachable if it can arrive by
-                                // meetTime+1 using full-day slack (compile refines).
-                                int eta = this->ap_->steps(start[r].cell, meetCell);
-                                if (eta >= 0 && eta <= meetTime + 1) refuelerReachable = true;
+                                int eta = this->ap_->steps(tkCellArr[r], dst);
+                                if (eta >= 0) tc = std::min(tc, (long long)eta);
                             }
+                            long long cost = std::max<long long>(d, tc);
+                            if (cost < nrCost) { nrCost = cost; near = si; }
                         }
-                        if (near >= 0 && refuelerReachable && t[a] + nd + 1 <= S) {
+                        int bookedR = (near >= 0)
+                            ? bookMeet(spots[near].cell,
+                                       t[a] + this->ap_->steps(cell[a], spots[near].cell))
+                            : -1;
+                        int nd = (near >= 0)
+                            ? this->ap_->steps(cell[a], spots[near].cell) : -1;
+                        if (near >= 0 && bookedR >= 0) {
                             sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
                             t[a] += nd + 1;
                             cell[a] = spots[near].cell;
@@ -2240,14 +2295,9 @@ public:
                                     parked = h;
                                 }
                                 if (parked != cell[a] && t[a] + walked + 1 <= S) {
-                                    // rendezvous feasibility from refueler start
-                                    bool rr = false;
-                                    for (int r = 0; r < A && !rr; ++r)
-                                        if (types[r] == AgentType::REFUEL) {
-                                            int eta = this->ap_->steps(start[r].cell, parked);
-                                            if (eta >= 0 && eta <= t[a] + walked + 1) rr = true;
-                                        }
-                                    if (rr) {
+                                    // rendezvous booked through the duty ledger
+                                    int bookedR = bookMeet(parked, t[a] + walked);
+                                    if (bookedR >= 0) {
                                         sched.macro[a][sched.len[a]++] =
                                             {MacroKind::MEET_REFUEL, 0, (int16_t)parked};
                                         t[a] += walked + 1;
@@ -2305,8 +2355,30 @@ public:
                 }
                 if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin + jamPad
                     && hasRefueler(types, A)) {
-                    sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
-                    fuel[a] = this->cfg_->F_max;
+                    // Book the intercept through the duty ledger: the tanker
+                    // meets us AT the spot we're heading to (patrol waits 1
+                    // there), so the macro order stays GOTO-then-refuel.
+                    int bookedR = bookMeet(dst, t[a] + d);
+                    if (bookedR >= 0) {
+                        sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
+                        fuel[a] = this->cfg_->F_max;
+                        credit[a] += 1;
+                    } else if (fuel[a] - this->ap_->fuel(cell[a], dst)
+                               < this->ap_->fuel(cell[a], dst)) {
+                        // CONSERVATIVE FALLBACK (cfg_02 day-8 postmortem):
+                        // tanker can't serve us AND taking this leg leaves us
+                        // below the leg's own cost (can't even crawl back) —
+                        // attempting it strands the patrol mid-map (server
+                        // REJECTED the whole day). Retire this patrol from
+                        // greedy expansion; keep the legal prefix.
+                        done[a] = true;
+                        break;
+                    } else {
+                        // leg is affordable even unrefueled AND leaves enough
+                        // to reach safety later — take it without refuel.
+                        sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best, -1};
+                        fuel[a] -= this->ap_->fuel(cell[a], dst);
+                    }
                 } else {
                     sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best, -1};
                     fuel[a] -= this->ap_->fuel(cell[a], dst);
@@ -2337,9 +2409,16 @@ public:
                 int meetSpot = -1;
                 for (int si = 0; si < (int)spots.size(); ++si)
                     if (spots[si].cell == cell[a]) { meetSpot = si; break; }
-                if (meetSpot < 0) continue;   // compiler meets only AT spots
-                if (t[a] + 1 > S) continue;
-                sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, meetSpot, -1};
+                 if (meetSpot < 0) continue;   // compiler meets only AT spots
+                 if (t[a] + 1 > S) continue;
+                 // BOOK through the ledger (cfg_02 postmortem): unbooked
+                 // end-of-day MEETs desync the greedy fuel model from
+                 // compile Phase-2 — the tanker sits idle while the patrol
+                 // assumes an overnight refill that never comes.
+                 if (bookMeet(cell[a], t[a]) >= 0) {
+                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, meetSpot, -1};
+                     fuel[a] = this->cfg_->F_max;
+                 }
             }
         }
         return sched;

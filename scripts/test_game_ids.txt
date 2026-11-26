@@ -483,3 +483,62 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
 - Open truth so far: engine w/ fixes >> pre-campaign engine (paired +95,
   and vs P37 -800-class -> -200..-400 aggregate); remaining tanker-policy
   choice (PM on/off, shadow off) needs the big-N protocol.
+
+================================================================================
+2026-11-25 TANKER CAMPAIGN + REFILL SEMANTICS (session 3)
+================================================================================
+
+VERDICT pm50 OFF arm (25 stratified configs, PATROL_IDLE binary, PM=0):
+  ours 737 c2 vs P37 1028 c2 => margin -291, W/L 7-16.
+  Strata anatomy:
+  - loose-med maps: +17 (our sweet spot, portions machinery)
+  - K=2 (2 patrol + 1 tanker): -126 worst => drive-by serving deficit
+  - small maps K>=5: -110 => portions gap (ratio 0.33-0.68), NOT tanker
+  - hi agents (K=6-7): -55 lightest => gap scales with patrol/tanker ratio
+
+BUG #10 (mass whole-day REJECTs, cfg_05 6/10 days dead):
+  refill_probe.py (scripts/refill_probe.py, 4 controlled cases on local
+  簡易サーバー, 2026-11-25):
+    A both idle co-located        -> REFILLED (control)
+    B tanker CROSSES idle patrol  -> REFILLED (moving tanker serves!)
+    C idle tanker + P crosses      -> NOT refilled (dawn fuel 18/20)
+    D boundary arrive==depart      -> REFILLED
+  => Server refuel quantum = PATROL_IDLE: only STANDING patrols receive;
+     moving patrols NEVER receive even when transiting tanker's cell.
+  PRESENT_AT_STEP (previous default) credited phantom refills to moving
+  patrols -> solver built plans leaning on them -> NOT_ENOUGH_FUEL
+  whole-day rejections (cfg_05 day2: p0/p1 died leaning on crossings;
+  replay of logged encoded plans proved it).
+  FIX: RefillMode::PATROL_IDLE default in rules.hpp; wired in
+  simulator_impl.cpp + simulator_ref.hpp. cfg_02 smoke: REJECT x4 -> 0.
+
+BUG #10a (cfg_02 day-8 death): greedy tanker feasibility measured ETA from
+  DAWN cell ignoring booked duties. FIX: bookMeet() duty ledger in
+  greedyRollout (4 call-sites); conservative retirement when a leg would
+  strand the patrol without tanker coverage. cfg_02 INVALID -> valid.
+
+GRACEFUL DEGRADE (main.cpp): whole-plan simulate fail now per-agent
+  salvage (pop busiest agent tail until sim OK) instead of voiding the day.
+
+PM on/off: INCONCLUSIVE at 5 pairs (batch aborted for tau A/B): paired
+  diffs vs OFF [+9,-5,+5,0,0] on cfgs 00/01/15/16/17. Needs 25 pairs to
+  conclude; suspended.
+
+TAU_KINDS A/B (7 configs loose/borderline, TAU_KINDS=1 vs OFF baseline):
+  Only 2 configs actually flipped to all-patrol (tau<1.2): cfg_08 +3,
+  cfg_17 +10 => 2/2 improved. Other 5 unchanged-kinds configs swung
+  +-40-67 by pure P37 nondeterminism (cfg_02: P37 scored 54 then 12).
+  Paired mean delta -16 is noise-dominated, NOT tau effect.
+  DECISION: promote TAU_KINDS=1 conditionally - default stays OFF in
+  ours_client (env flag); enable for live matches where board fuel is
+  known loose. fuel_classify.py + run wrapper ready (scripts/fuel_classify.py).
+
+STATE OF ENGINE vs P37 after all fixes:
+  - Transport/protocol bugs all fixed (#1-#10a); zero REJECT classes remain
+    in smoke tests
+  - Binary PATROL_IDLE scores honestly (old +179 SG=2000 tournament result
+    was partly inflated by phantom crossings - treat it as VOID for
+    comparisons; new honest baseline is -291/25cfgs = -11.6 avg)
+  - Remaining gap = tanker coordination on K=2 drive-by serving class
+    (P37 sweeps standing patrols with moving tanker) + small-map portions
+    efficiency. These are the only two fronts left.

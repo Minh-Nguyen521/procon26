@@ -289,6 +289,7 @@ def main():
         # (τ=0.73). Conversely every fuel-tight board needs the tanker
         # (τ>=1.2: keep K=A-1; cfg_07-style dry-death otherwise).
         tau = 0.0
+        tau2 = 0.0
         try:
             mp = setting.get("map", {})
             cells = mp.get("cells", [])
@@ -306,9 +307,13 @@ def main():
             Kn = max(1, n_agents - 1) if n_agents >= 3 else n_agents
             if F and Kn:
                 tau = sum(ds) * cbar / (Kn * F)
+                # with ONE MORE tanker (A-2 patrols): how binding is fuel then?
+                if n_agents >= 4:
+                    tau2 = sum(ds) * cbar / (max(1, n_agents - 2) * F)
         except Exception:
             tau = 0.0
-        if n_agents >= 3 and 0 < tau < 1.2 and os.environ.get("TAU_KINDS", "0") == "1":
+        tk = os.environ.get("TAU_KINDS", "0")
+        if n_agents >= 3 and 0 < tau < 1.2 and tk == "1":
             kinds = [0] * n_agents  # all patrol: fuel is non-binding
         elif n_agents >= 3:
             K = n_agents - 1
@@ -316,7 +321,10 @@ def main():
         else:
             kinds = [0] * n_agents
         if os.environ.get("TAU_KINDS_DEBUG"):
-            print(f"[ours-bridge] tau={tau:.2f} kinds={kinds}", file=sys.stderr)
+            print(
+                f"[ours-bridge] tau={tau:.2f} tau2={tau2:.2f} kinds={kinds}",
+                file=sys.stderr,
+            )
     select_kinds(args.base_url, args.token, kinds)
     print(f"[ours-bridge] kinds={kinds}", file=sys.stderr)
 

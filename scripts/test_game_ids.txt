@@ -542,3 +542,12 @@ STATE OF ENGINE vs P37 after all fixes:
   - Remaining gap = tanker coordination on K=2 drive-by serving class
     (P37 sweeps standing patrols with moving tanker) + small-map portions
     efficiency. These are the only two fronts left.
+
+2-TANKER HEURISTIC A/B (2026-11-26, TAU_KINDS=1 tau2>=1.0, 8 worst-loss
+  configs vs OFF baseline): paired margin deltas [5,-23,-55,-4,-9,10,-10,2],
+  mean -10.5, W/L 3-5 => NOT PROMOTED. Ours-only delta mean +0.75: the 2nd
+  tanker is NEUTRAL for our engine — P37 wins with 2TK because of its
+  intercept-ahead claiming (supplyCandidates), not the headcount. Confirms
+  tanker POLICY (drive-by sweep) is the bottleneck, not tanker COUNT.
+  Heuristic reverted to K=A-1 floor + ALL-PATROL-on-loose (TAU_KINDS gate
+  stays for the loose class only; 2-TANKER branch removed).

@@ -20,10 +20,21 @@ GameMap parseMapBody(std::istream& in, int H, int W) {
     std::string tok;
     for (int i = 0; i < m.N; ++i) {
         in >> tok;
-        if (tok == "PLAIN" || tok == "P") m.terrain[i] = Terrain::PLAIN;
-        else if (tok == "MOUNTAIN" || tok == "M") m.terrain[i] = Terrain::MOUNTAIN;
-        else if (tok == "POND" || tok == "~") m.terrain[i] = Terrain::POND;
-        else if (tok == "ROAD" || tok == "R") m.terrain[i] = Terrain::ROAD;
+        // TEXT names AND official numeric cell codes. H2H root cause
+        // (2026-11-26, cfg_05 8/10 rejects): the bridge sends the OFFICIAL
+        // integer map (0=plain,1=road,2=mountain,3=pond) but only the text
+        // names were recognized — every numeric token fell through and left
+        // the whole board PLAIN, so the solver under-priced road/mountain
+        // fuel (2 vs 1) and stepped through ponds; CoreSimulator validated
+        // against the same fantasy map while the SERVER charged real prices:
+        // patrols exhausted fuel mid-plan -> whole-day REJECT (rev -1) and,
+        // because server fuel drains faster than modeled, every subsequent
+        // day compounded (frozen dawn state). cf_05 day2 evidence: ag0 burned
+        // 25 true fuel with 21 in the tank while our sim said 19/21.
+        if (tok == "PLAIN" || tok == "P" || tok == "0") m.terrain[i] = Terrain::PLAIN;
+        else if (tok == "MOUNTAIN" || tok == "M" || tok == "2") m.terrain[i] = Terrain::MOUNTAIN;
+        else if (tok == "POND" || tok == "~" || tok == "3") m.terrain[i] = Terrain::POND;
+        else if (tok == "ROAD" || tok == "R" || tok == "1") m.terrain[i] = Terrain::ROAD;
     }
     int numSpots; in >> numSpots;
     for (int i = 0; i < numSpots; ++i) {
@@ -49,6 +60,14 @@ GameMap parseMapBody(std::istream& in, int H, int W) {
                 for (size_t i = 0; i < peek.size(); ++i) in.unget();
             }
         }
+        // F_max (differential-audit D2, 2026-11-26): the integer AFTER the
+        // FUELS line is the match fuelLimit. It used to fall into the day
+        // loop's tag stream and get DISCARDED — Config kept its default 50,
+        // so confirmed MEETs 'refilled' patrols to 50 on a 210-fuel board
+        // (a downgrade!) and every cfg->F_max threshold (F_max/4, *3/4)
+        // scaled to fiction. Optional for back-compat: absent -> keep 50.
+        int fmax;
+        if (in >> fmax) m.fuelLimit = fmax;
     }
     return m;
 }
@@ -110,6 +129,9 @@ int main(int argc, char** argv) {
     }
     GameMap map = parseMapBody(in, H, W);
     Config cfg; // core unknowns: F_max, thresholds (TODO fill from final spec)
+    // audit D2: bridge-sent fuelLimit overrides the fictional default 50 —
+    // refill credit + all F_max-relative thresholds must use the REAL value.
+    if (map.fuelLimit > 0) cfg.F_max = map.fuelLimit;
     HexGrid grid(map, rules.layout);
     static ApspTables ap; // 18MB — BSS, never on the stack
 

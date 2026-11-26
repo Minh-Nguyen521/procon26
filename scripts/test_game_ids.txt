@@ -624,3 +624,75 @@ MCTS RESEARCH VERDICT (2026-11-26): SKIP ALL 5 candidates — eval is exact
   (compiled whole-day submission => no game tree), SA fast-gate dominates
   playout-based search ~50x on same budget. MCTS only becomes relevant if
   the format ever switches to per-turn reactive submission.
+
+MAP-CODE PARSE FIX — ROOT CAUSE OF ALL RESIDUAL REJECTS (2026-11-26):
+  SYMPTOM: cfg_05 8/10 whole-day REJECTs (rev -1, frozen dawn state d2-9),
+  cfg_02 7, cfg_03 2-5, cfg_00 3, cfg_09 1, cfg_10 1. GET-replay of posted
+  plans under server semantics showed FUEL<0 mid-plan for MULTIPLE patrols
+  every rejected day — e.g. cfg_05 d2 ag0 dies t=43 @150->122 with dawn
+  fuel 21 (plan burns 25+), then the server freezes state (dawn fuels 21/
+  19/24/23 persist d2-9) and every later plan inherits the poisoned starts.
+  ROOT CAUSE: parseMapBody (src/main.cpp:21) only matched TEXT terrain
+  names (PLAIN/M/~/R); the H2H bridge (state_to_stdin) sends the OFFICIAL
+  NUMERIC map (0=plain,1=road,2=mountain,3=pond). Every numeric token fell
+  through all branches => whole board parsed as PLAIN. Solver + rFinal
+  CoreSimulator then priced every hop at 1 fuel/2 steps (and walked
+  through PONDS), while the server charges road/mountain fuel=2 (jams up
+  to 4 steps): emitted plans routinely under-fueled by 2x => server-side
+  NOT_ENOUGH_FUEL, whole-day reject. This ALSO explains the historic
+  "day-1 starves everyone" pattern: server drained 2x the modeled fuel, so
+  dawn fuel collapsed and the confirmed-meet story was downstream noise.
+  FORENSICS PITFALL (documented so we don't repeat it): /tmp/trace05v2/
+  day*.stdin came from a DIFFERENT run than logs_05/records.json — its
+  dawn positions (534 538...) don't match the record GETs (364 421...);
+  comparing plans against the wrong starts shows fake "teleports".
+  Geometry was NEVER wrong: server = even-rows-shifted-right = engine
+  EVEN_R = config (ours_client.py's "ODD-R" table comment is a MISLABEL;
+  its table is even-shifted and matches the server, verified by decoding
+  P37's 10/10-accepted plans).
+  FIX: src/main.cpp parseMapBody now accepts numeric codes alongside text
+  names (0=PLAIN,1=ROAD,2=MOUNTAIN,3=POND). Offline E2E (record GETs,
+  fixed solver, bridge encode, strict server-semantics replay): cfg_05
+  10/10 days OK (was 8 FUELVIOL days).
+  LIVE VERDICT (driver reruns, ports 18081/18082, 0 REJECTs all configs):
+    cfg_05 ours 14/70/330  (was 14/28/128; cstaged 14/33/87, p37 14/28/125)
+    cfg_02 ours  9/54/124  (was  9/27/ 58; p37 9/90/210)
+    cfg_10 ours 12/72/199  (was 12/36/ 97; p37 12/113/235)
+    cfg_03 ours  6/60/288  (was  6/36/140; p37 6/60/227)
+  c2/c3 MORE THAN DOUBLE with 0 rejects; no early-retirement regression
+  risk (allocation untouched). cfg_02/10 vs p37 still behind on c2 (54 vs
+  90, 72 vs 113) — now a genuine planning-quality gap, not legality.
+
+================================================================================
+2026-11-27 BUGS #12/#13 — THE H2H BLOCKERS (3-agent forensics verdict)
+================================================================================
+
+BUG #12 (CRITICAL): parseMapBody recognized ONLY text terrain names but the
+  bridge sends OFFICIAL NUMERIC codes (0=plain,1=road,2=mtn,3=pond) — every
+  token fell through => ENTIRE BOARD PARSED AS PLAIN. Solver AND its rFinal
+  CoreSimulator validated on the same fantasy map: all hops priced 1 fuel,
+  ponds walkable. Server charged real prices (road/mtn=2) => patrols ~2x
+  under-fueled => whole-day REJECTs, compounding daily (frozen dawn state).
+  THIS was the true cause behind every prior 'reject storm' (cfg_05 8/10
+  days, cfg_02 7, cfg_00 3) — death-march/salvage theories were symptoms on
+  the fantasy map.
+  FIX: main.cpp parseMapBody accepts numeric codes alongside text.
+
+BUG #13 (HIGH): cfg.F_max never parsed — the fuelLimits integer after the
+  FUELS line dropped into the day-loop tag stream and was discarded; Config
+  kept default 50. Confirmed MEETs 'refilled' patrols to 50 on F=210 boards
+  (a DOWNGRADE); all F_max-relative thresholds (F_max/4, *3/4) fictional.
+  FIX: GameMap.fuelLimit parsed in parseMapBody; main.cpp applies to Config.
+
+VALIDATION (6 hardest configs, ours-only vs old OFF baseline):
+  cfg_00 +10, cfg_02 +63, cfg_03 +30, cfg_05 +59, cfg_09 +35, cfg_10 +82
+  => mean +46.5, W/L 6-0, REJECTs 0 (was 22).
+  Margins vs P37: -1->+9, -27->+27, -23->-12, +39->+98, -35->+0, -29->+60
+  => 4 wins + 1 draw of 6. First time the engine ever beats P37 on its
+  strongest class (K=2 tight boards).
+
+NOTE: ALL PRIOR H2H VERDICTS ARE SUSPECT — they were measured on the
+  fantasy-plain map (both engines equally affected through the bridge, so
+  relative verdicts are directionally meaningful, but absolute margins were
+  distorted). The paired 25-config full batch must be rerun on this binary
+  as the FIRST trustworthy baseline.

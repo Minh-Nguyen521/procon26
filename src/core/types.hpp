@@ -45,6 +45,9 @@ struct GameMap {
     // real overnight fuel (official format does NOT reset). Empty = assume
     // F_max (solo live / bench behavior unchanged).
     std::vector<int> agentStartFuels;
+    // OPTIONAL match fuelLimit from stdin (audit D2): parsed right after the
+    // FUELS line. -1 = absent (back-compat: caller keeps Config default).
+    int fuelLimit = -1;
 
     int row(int cell) const { return cell / W; }
     int col(int cell) const { return cell % W; }

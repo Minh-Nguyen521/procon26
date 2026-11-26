@@ -609,3 +609,18 @@ cfg_10 -29->+5 (ours +35 absolute). Paired margin +8.7.
 RESIDUAL: cfg_05 8 REJECTs / cfg_03 5 REJECTs — a multi-agent/big-map
 reject class remains (next front: allocation when 2+ dawn-starved patrols
 contend; probe with trace05-style audit).
+
+RETIRE-ON-FAILED-BOOKING: REVERTED (6-config A/B, retire vs trim-fix runs):
+  cfg_02 +29->+0 (-29), cfg_10 +35->+0 (-35): retiring the patrol when its
+  meet can't be booked forfeits viable itineraries — WORSE than letting emit
+  salvage cut what it can't afford. cfg_05's 8-reject class UNAFFECTED by
+  retire (it's a server-side fuel-attr divergence distinct from death-
+  marches; eta-diag instrumentation kept in tree for the next attempt).
+  BEST CONFIG REMAINS: urgency + LATECAP=12 + bridge trim-shrink (+6.8
+  ours-only, 4-2, K=2 flips cfg_02/09/10).
+
+MCTS RESEARCH VERDICT (2026-11-26): SKIP ALL 5 candidates — eval is exact
+  + deterministic (13us CoreSimulator), no intra-day observation points
+  (compiled whole-day submission => no game tree), SA fast-gate dominates
+  playout-based search ~50x on same budget. MCTS only becomes relevant if
+  the format ever switches to per-turn reactive submission.

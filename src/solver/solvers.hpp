@@ -426,7 +426,16 @@ struct PlanCompiler {
                 if (finish < bestFinish) { bestFinish = finish; bestR = r; bestArrive = arrive; }
             }
             if (bestR < 0) {
-                if (dbg) fprintf(stderr, "  [meet UNCONFIRMED] p%d idx=%d cell=%d t=%d\n", ev.patrol, ev.idx, ev.cell, ev.t);
+                if (dbg) {
+                    // eta diagnostics: why couldn't any tanker serve?
+                    for (int r = 0; r < A; ++r) {
+                        if (types[r] != AgentType::REFUEL) continue;
+                        int eta = ap->steps(rfCell[r], ev.cell);
+                        fprintf(stderr, "    [eta diag] p%d idx=%d cell=%d t=%d fuelAt=%d r=%d from=%d eta=%d free=%d\n",
+                                ev.patrol, ev.idx, ev.cell, ev.t, ev.fuelAt, r, rfCell[r], eta, rfFree[r]);
+                    }
+                    fprintf(stderr, "  [meet UNCONFIRMED] p%d idx=%d cell=%d t=%d\n", ev.patrol, ev.idx, ev.cell, ev.t);
+                }
                 continue;
             }
             if (dbg) fprintf(stderr, "  [meet CONFIRMED] p%d idx=%d cell=%d t=%d r=%d arrive=%d\n", ev.patrol, ev.idx, ev.cell, ev.t, bestR, bestArrive);

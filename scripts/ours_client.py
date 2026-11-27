@@ -328,7 +328,16 @@ def main():
         except Exception:
             tau = 0.0
         tk = os.environ.get("TAU_KINDS", "0")
-        if n_agents >= 3 and 0 < tau < 1.2 and tk == "1":
+        # PER-DAY PEAK GATE (cfg_08 A/B 2026-11-27): tau aggregates the whole
+        # match, but fuel binds WITHIN a day — cfg_08 (F=208, daySteps
+        # [190,89,213,104,107]) has tau=0.82 "loose" yet day0 alone needs
+        # ~190*1.46=277 fuel > F; TAU_KINDS=1 all-patrol ran agents dry
+        # (fuel<=5 by day3, day4 only 5/11 chains, portions 353->184) and
+        # FLIPPED a winning board to a loss vs P37. All-patrol additionally
+        # requires every single day to be survivable per-patrol:
+        # max(daySteps)*cbar < F.
+        peak_ok = bool(ds) and F and max(ds) * cbar < F
+        if n_agents >= 3 and 0 < tau < 1.2 and peak_ok and tk == "1":
             kinds = [0] * n_agents  # all patrol: fuel is non-binding
         elif n_agents >= 3:
             K = n_agents - 1
@@ -377,6 +386,12 @@ def main():
             )
             plans = [[] for _ in range(n_agents)]
         else:
+            # FINAL_PLAN_DUMP passthrough (cfg_24 reject forensics): the solver
+            # dumps [fpd] lines on stderr; capture_output swallowed them, so
+            # isolated reruns couldn't bisect solver-JSON vs posted plan.
+            for _ln in r.stderr.splitlines():
+                if _ln.startswith("[fpd]"):
+                    print(_ln, file=sys.stderr)
             plan = json.loads(r.stdout.strip().splitlines()[-1])
             plans = plan_to_official(setting, plan, d)
         try:

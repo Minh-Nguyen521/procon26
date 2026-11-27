@@ -43,6 +43,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
     int A = (int)start.size();
     std::vector<int> fuel(A), cell(A);
     std::vector<int> ai(A, 0), rem(A, 0), mv(A, -1);
+    std::vector<int> moveSpan(A, 0); // full step count of the in-flight move
     std::vector<char> arrivedPending(A, 0); // MOVE hoàn tất ở cuối step trước
 
     for (int a = 0; a < A; ++a) { fuel[a] = start[a].fuel; cell[a] = start[a].cell; }
@@ -108,7 +109,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
                 if (t + cs > day.steps) { res.errorCode = SimError::NOT_ENOUGH_STEPS; res.badAgent = a; res.badActionIdx = ai[a]; return res; }
                 if (isPatrol(a) && fuel[a] < cf) { res.errorCode = SimError::NOT_ENOUGH_FUEL; res.badAgent = a; res.badActionIdx = ai[a]; return res; }
                 if (isPatrol(a)) fuel[a] -= cf;
-                rem[a] = cs; mv[a] = v;
+                rem[a] = cs; mv[a] = v; moveSpan[a] = cs;
             }
         }
         // c) Nạp nhiên liệu.
@@ -121,8 +122,21 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
                     if (!isMoving(a) && !isMoving(r)) { fuel[a] = cfg.F_max; break; }
                 } else if (rules.refill == RefillMode::PATROL_IDLE) {
                     // refill probe 2026-11-25: standing patrol receives;
-                    // moving tanker may serve. Moving patrol gets NOTHING.
-                    if (!isMoving(a)) { fuel[a] = cfg.F_max; break; }
+                    // moving tanker may serve. A moving patrol gets NOTHING
+                    // mid-move — EXCEPT the DEPARTURE step of its move
+                    // (cfg_24 chain-forensics 2026-11-27): the patrol still
+                    // occupies the departure cell the step the move begins,
+                    // and the server grants that refill BEFORE the move's
+                    // fuel is charged. (b) already charged the cost, so
+                    // reimburse it: fuel = F_max + cost_in_flight keeps the
+                    // same post-charge state the server reaches.
+                    bool justDeparted = isMoving(a) && rem[a] == moveSpan[a];
+                    if (!isMoving(a) || justDeparted) {
+                        int bonus = 0;
+                        if (justDeparted)
+                            bonus = grid.cost(cell[a], day.roadState[cell[a]]).second;
+                        fuel[a] = cfg.F_max + bonus; break;
+                    }
                 } else {
                     fuel[a] = cfg.F_max; break;
                 }

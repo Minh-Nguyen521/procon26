@@ -101,7 +101,18 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
                     if (rules.refill == RefillMode::BOTH_IDLE && (seg.moving || rs.moving)) continue;
                     // PATROL_IDLE (refill probe 2026-11-25): only a STANDING
                     // patrol receives; the tanker may be moving through.
-                    if (rules.refill == RefillMode::PATROL_IDLE && seg.moving) continue;
+                    // cfg_24 chain-forensics 2026-11-27 (10/10-day dawn-fuel
+                    // sync vs the local server): a patrol's MOVE DEPARTURE
+                    // step still grants a refill — the patrol occupies the
+                    // departure cell at step seg.t0 (empirical: day5 a5 was
+                    // refilled exactly at its departure step 17; every other
+                    // model missed the server's dawn fuel). Move-INTERIOR
+                    // steps (t0, t1) grant nothing.
+                    if (rules.refill == RefillMode::PATROL_IDLE && seg.moving) {
+                        if (rs.t0 <= seg.t0 && rs.t1 > seg.t0)
+                            refillTimes[a].push_back(-(seg.t0 + 1));
+                        continue;
+                    }
                     int t0 = std::max(seg.t0, rs.t0);
                     int t1 = std::min(seg.t1, rs.t1);
                     if (t1 <= t0) continue;
@@ -109,7 +120,17 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
                 }
             }
         }
-        std::sort(refillTimes[a].begin(), refillTimes[a].end());
+        // Sort by DECODED step: negative entries encode PRE-CHARGE departure
+        // refills (time = -(x+1)); a raw sort would place them before smaller
+        // positive times and strand later refill applications (edgecases
+        // stress caught this as spurious NOT_ENOUGH_FUEL).
+        std::sort(refillTimes[a].begin(), refillTimes[a].end(),
+                  [](int x, int y) {
+                      int tx = x < 0 ? -(x + 1) : x;
+                      int ty = y < 0 ? -(y + 1) : y;
+                      if (tx != ty) return tx < ty;
+                      return x < y;
+                  });
     }
 
     // --- Bước 3: mô phỏng nhiên liệu patrol theo thời gian ---
@@ -121,9 +142,21 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         size_t ri = 0; // con trỏ trong refillTimes[a]
         const auto& rt = refillTimes[a];
         for (const auto& seg : res.timelines[a]) {
-            // Áp các lần nạp TRƯỚC thời điểm bắt đầu segment (nạp ở step t xảy ra
-            // sau khi trừ nhiên liệu của lệnh bắt đầu ở step t, nên dùng < chặt).
-            while (ri < rt.size() && rt[ri] < seg.t0) { fuel = cfg.F_max; ++ri; }
+            // Áp các lần nạp TRƯỚC thời điểm bắt đầu segment. Nạp xảy ra ở
+            // step t được áp dụng sau khi trừ nhiên liệu của lệnh bắt đầu
+            // ở step t (nạp 'thường'). Riêng nạp DEPARTURE-STEP của chính
+            // segment MOVE này (mã hóa âm trong refillTimes) áp TRƯỚC khi
+            // trừ chi phí — đúng ngữ nghĩa server (cfg_24 forensics:
+            // patrol đứng ở ô xuất phát đúng step khởi hành, được nạp trước
+            // khi trừ fuel của chính lệnh đó).
+            while (ri < rt.size()) {
+                int x = rt[ri];
+                bool preCharge = x < 0;
+                int tx = preCharge ? -(x + 1) : x;
+                if (tx > seg.t0) break;
+                if (tx == seg.t0 && !preCharge && seg.moving) break;
+                fuel = cfg.F_max; ++ri;
+            }
             if (!seg.moving) continue;
             int cfuel = grid.cost(seg.cell, day.roadState[seg.cell]).second;
             if (fuel < cfuel) {
@@ -161,7 +194,14 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         size_t ri = 0;
         const auto& rt = refillTimes[a];
         for (const auto& seg : res.timelines[a]) {
-            while (ri < rt.size() && rt[ri] < seg.t0) { fuel = cfg.F_max; ++ri; }
+            while (ri < rt.size()) {
+                int x = rt[ri];
+                bool preCharge = x < 0;
+                int tx = preCharge ? -(x + 1) : x;
+                if (tx > seg.t0) break;
+                if (tx == seg.t0 && !preCharge && seg.moving) break;
+                fuel = cfg.F_max; ++ri;
+            }
             if (!seg.moving) continue;
             fuel -= grid.cost(seg.cell, day.roadState[seg.cell]).second;
         }

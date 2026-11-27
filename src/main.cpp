@@ -367,6 +367,14 @@ int main(int argc, char** argv) {
                 }
             }
             SimResult rFinal = cs.simulate(map, grid, rules, cfg, day, states, plan);
+            // FINAL_PLAN_DUMP: tees the exact emitted JSON + sim verdict to
+            // stderr (bridged matches capture it via ours.log) so post-mortems
+            // can bisect bridge encoding against the sim-validated plan.
+            if (getenv("FINAL_PLAN_DUMP")) {
+                fprintf(stderr, "[fpd] day=%d ok=%d err=%d\n", dayNo,
+                        (int)rFinal.ok, (int)rFinal.errorCode);
+                fprintf(stderr, "[fpd] %s\n", serializePlanResponse(plan, 1).c_str());
+            }
             if (rFinal.ok) for (int a = 0; a < A; ++a) states[a] = rFinal.endStates[a];
             else plan.perAgent.assign(A, {});
             emit(plan);

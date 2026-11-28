@@ -2680,9 +2680,15 @@ struct BeamSearch : SolverBase<SimT> {
         // a far chain looks identical to one dawdling near cheap spots until
         // it lands. Record each agent's last in-flight gain to discount it in
         // the rank score (state.cpp:363-396 equivalent). pendT<0 = banked.
-        std::array<long long, MAX_AGENTS> pendG{};
-        std::array<int16_t, MAX_AGENTS> pendT{};
-    };
+         std::array<long long, MAX_AGENTS> pendG{};
+         std::array<int16_t, MAX_AGENTS> pendT{};
+         // BEAM_FARM (route-mining: beam structurally cannot revisit — the
+         // single biggest farm-loop blocker): per-spot claim count + last
+         // claim time so a node may re-expand a spot after a REGEN gap or
+         // while its stock lasts (cap = maxStock * claims/day allowance).
+         std::array<uint8_t, 128> claimedCnt{};
+         std::array<int16_t, 128> lastClaimT{};
+     };
 
     // Incremental node score: mirrors EnergyWeights without simulation.
     [[gnu::always_inline]] inline long long nodeScore(const BeamNode& n) const {
@@ -2741,20 +2747,41 @@ struct BeamSearch : SolverBase<SimT> {
                  // candidate next macros: top-branch spots by gain/step
                  struct Cand { int spot; long long gain; bool inj; };
                  Cand cands[24]; int nC = 0;
-                 for (int si = 0; si < (int)spots.size() && nC < 24; ++si) {
-                     if (node.claimed.test(si)) continue;
-                     int dst = spots[si].cell;
-                     int d = this->ap_->steps(node.cell[a], dst);
-                     if (d < 0 || node.t[a] + d > S) continue;
-                     int f = this->ap_->fuel(node.cell[a], dst);
-                     if (f > node.fuel[a]) continue;
-                     // chain-aware gain: new-day-chain dominates (objective 1&2),
-                     // repeat-chain scaled by density only
-                     long long g = node.dayChains.test(spots[si].chain)
-                                 ? 100000 / (d + 1)
-                                 : 100000000 / (d + 1);
-                     cands[nC++] = {si, g, false};
-                 }
+                  static const bool beamFarm = []() {
+                      const char* e = getenv("BEAM_FARM");
+                      return e && atoi(e) == 1;
+                  }();
+                  static const int farmGate = []() {
+                      const char* e = getenv("REGEN_STEPS");
+                      return e ? std::max(1, atoi(e)) : 60;
+                  }();
+                  for (int si = 0; si < (int)spots.size() && nC < 24; ++si) {
+                      bool revisit = node.claimed.test(si);
+                      if (revisit && !beamFarm) continue;
+                      if (revisit) {
+                          // stock/regen-bounded revisit: cap claims per spot
+                          // per day and enforce a REGEN gap since the last
+                          // claim (mirrors simulator_impl stockTake).
+                          int cap = std::max(1, spots[si].maxStock)
+                                  * std::max(1, S / farmGate + 1);
+                          if (node.claimedCnt[si] >= cap) continue;
+                          if (node.t[a] - (int)node.lastClaimT[si] < farmGate
+                              && node.lastClaimT[si] > 0) continue;
+                      }
+                      int dst = spots[si].cell;
+                      int d = this->ap_->steps(node.cell[a], dst);
+                      if (d < 0 || node.t[a] + d > S) continue;
+                      int f = this->ap_->fuel(node.cell[a], dst);
+                      if (f > node.fuel[a]) continue;
+                      // chain-aware gain: new-day-chain dominates (objective 1&2),
+                      // repeat-chain scaled by density only
+                      long long g = revisit
+                                  ? 100000 / (d + 1)   // portion-only farm hop (seenGain analog)
+                                  : (node.dayChains.test(spots[si].chain)
+                                  ? 100000 / (d + 1)
+                                  : 100000000 / (d + 1));
+                      cands[nC++] = {si, g, false};
+                  }
                  // P37 brand-first injection (state.cpp:193-196 "chain chưa lấy
                  // hôm nay:最近傍 spot LUÔN là candidate"): for every chain not
                  // yet taken today, mark its nearest affordable spot as
@@ -2889,6 +2916,8 @@ struct BeamSearch : SolverBase<SimT> {
                             c2.seen[a].set(spots[si].chain);
                             c2.dayChains.set(spots[si].chain);
                             c2.claimed.set(si);
+                            c2.claimedCnt[si]++;
+                            c2.lastClaimT[si] = c2.t[a];
                             c2.portions++;
                             if (lambda_ > 0) {
                                 c2.pendG[a] = node.dayChains.test(spots[si].chain) ? 1000 : 1000000;
@@ -2908,13 +2937,15 @@ struct BeamSearch : SolverBase<SimT> {
                     } else {
                         child.fuel[a] -= (int16_t)this->ap_->fuel(child.cell[a], dst);
                     }
-                    child.sched.macro[a][child.sched.len[a]++] = mk;
-                    child.t[a] += (int16_t)d;
-                    child.cell[a] = (int16_t)dst;
-                    child.seen[a].set(spots[si].chain);
-                    child.dayChains.set(spots[si].chain);
-                    child.claimed.set(si);
-                    child.portions++;
+                     child.sched.macro[a][child.sched.len[a]++] = mk;
+                     child.t[a] += (int16_t)d;
+                     child.cell[a] = (int16_t)dst;
+                     child.seen[a].set(spots[si].chain);
+                     child.dayChains.set(spots[si].chain);
+                     child.claimed.set(si);
+                     child.claimedCnt[si]++;
+                     child.lastClaimT[si] = child.t[a];
+                     child.portions++;
                     // pending-lookahead bookkeeping: this macro's gain banks at
                     // arrival child.t[a]; remember it until then (discounted
                     // in nodeScore while pendT > frontier time).

@@ -976,3 +976,10 @@ changes needed for the 3 boards.
 # crowd MEETs -> worse mid-game. Both flipped default OFF (opt-in env). Offline paired live5: WASH (p=0.88).
 # P37_TIME_SCALE patch in Archive/procon37 (beam saturates ~6s regardless — time NOT its limiter).
 # STACK_HARVEST sim (stock-counter regen model) kept OFF-default: live solo d7471f1d 314 vs 314 (no effect solo).
+
+# 2026-11-29 noise-calibration: baseline live solo d7471f1d THIRD run = 286/273 vs 314/269 runs 1-2.
+# Live solo noise band on this board ~286-314 (±28) => prior single-run verdicts (GUIDED 295,
+# PARK 295, BEAM_FARM 297) are IN-band, NOT verified-harmful. Need paired multi-run A/B on live.
+# BEAM_FARM implemented (claimedCnt+lastClaimT in BeamNode, revisit gain 100000/(d+1), REGEN gap
+# + maxStock*(S/gate+1) cap): offline live5 paired WASH; live solo 297/285 (mid-band, c2 best).
+# KEEP default OFF; candidate for paired live tournament when 2 games can run alternately.

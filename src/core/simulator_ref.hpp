@@ -14,6 +14,7 @@
 #include "hexgrid.hpp"
 #include <vector>
 #include <algorithm>
+#include <cstdlib>
 
 namespace hexudon {
 
@@ -48,11 +49,38 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
 
     for (int a = 0; a < A; ++a) { fuel[a] = start[a].fuel; cell[a] = start[a].cell; }
 
+    // REGENERATION MODEL — same as simulator_impl.cpp (h2h 087d9b9a: server
+    // regenerates spot stock after a time cooldown; static maxStock caps and
+    // per-agent dedup were both wrong).
+    const int REGEN_STEPS = []() {
+        const char* e = getenv("REGEN_STEPS");
+        return e ? std::max(1, atoi(e)) : 60;
+    }();
+    const bool STACK_HARVEST = []() {
+        const char* e = getenv("STACK_HARVEST");
+        return e && atoi(e) == 1;
+    }();
+    std::vector<int> spotLastTaken(map.spots.size(), -REGEN_STEPS * 4);
     std::vector<int> spotStock(map.spots.size());
-    for (size_t i = 0; i < map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
-    std::vector<std::vector<char>> visited(A, std::vector<char>(map.spots.size(), 0));
+    std::vector<int> spotDrainStep(map.spots.size(), -(1 << 28));
+    for (int i = 0; i < (int)map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
     std::vector<int> spotAtCell(map.N, -1);
     for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell[map.spots[i].cell] = i;
+
+    auto stockTake = [&](int si, int step) {
+        if (STACK_HARVEST) {
+            int cap = map.spots[si].maxStock;
+            int period = std::max(1, REGEN_STEPS / std::max(1, cap));
+            spotStock[si] = std::min(cap, spotStock[si] + (step - spotDrainStep[si]) / period);
+            spotDrainStep[si] = step;
+            if (spotStock[si] <= 0) return false;
+            spotStock[si]--;
+            return true;
+        }
+        if (step - spotLastTaken[si] < REGEN_STEPS) return false;
+        spotLastTaken[si] = step;
+        return true;
+    };
 
     auto isPatrol = [&](int a) { return start[a].type == AgentType::PATROL; };
     auto isMoving = [&](int a) { return rem[a] > 0 && mv[a] >= 0; };
@@ -64,9 +92,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
             arrivedPending[a] = 0;
             if (!isPatrol(a)) continue;
             int si = spotAtCell[cell[a]];
-            if (si < 0 || visited[a][si] || spotStock[si] <= 0) continue;
-            visited[a][si] = 1;
-            spotStock[si]--;
+            if (si < 0 || !stockTake(si, t)) continue;
             res.harvest.push_back({a, si, t});
             res.dayChains.set(map.spots[si].chain);
             res.portions++;
@@ -77,9 +103,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
         for (int a = 0; a < A; ++a) {
             if (!isPatrol(a)) continue;
             int si = spotAtCell[cell[a]];
-            if (si >= 0 && !visited[a][si] && spotStock[si] > 0) {
-                visited[a][si] = 1;
-                spotStock[si]--;
+            if (si >= 0 && stockTake(si, 0)) {
                 res.harvest.push_back({a, si, 0});
                 res.dayChains.set(map.spots[si].chain);
                 res.portions++;

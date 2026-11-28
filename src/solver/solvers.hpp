@@ -1587,8 +1587,17 @@ public:
         SimResult r = adapter_.sim.simulate(*map_, *grid_, *rules_, *cfg_, today,
                         std::vector<AgentState>(startToday.begin(), startToday.end()), plan);
         if (!r.ok) return LLONG_MIN;
-        // today counts at full weight
-        long long total = w.wChain * (long long)r.dayChains.count()
+        // today counts at full weight.
+        // DOUBLE-COUNT FIX (5-agent research B2; match 2dd1ab59: c3 580 vs
+        // 919): crediting ALL of today's dayChains at BOTH wChain and
+        // wDailyChain prices every touch at wChain(=1e6) even AFTER the
+        // chain is match-collected — novelty is binary, and the future-days
+        // branch below (newChains vs seen) already priced it correctly.
+        // Only chains NEW TO THE MATCH earn wChain today.
+        int newToday = 0;
+        for (int c = 0; c < 1024; ++c)
+            if (r.dayChains.test(c) && !matchCollected_.test(c)) ++newToday;
+        long long total = w.wChain * (long long)newToday
                         + w.wDailyChain * (long long)r.dayChains.count()
                         + w.wUdon * r.portions;
         std::vector<AgentState> st = r.endStates;
@@ -1861,6 +1870,10 @@ public:
     // 1.0 = neutral (default). >1 biases daily-chain re-collection.
     void setDayPhaseBias(double b) { dayPhaseBias_ = b; }
     double dayPhaseBias_ = 1.0;
+    // A3 (servings-first): set by the greedy itself when every chain the
+    // current agent can reach today is already in its plan — portion-farm
+    // escalation knob (see tier ladder).
+    bool allReachableChainsCovered_ = false;
     long long fuelPenalty_ = 0;
 
     // ---- Phase-3 (R4): chain-new URGENCY decay ----
@@ -2062,13 +2075,21 @@ public:
             types[a] = (a < K) ? AgentType::PATROL : AgentType::REFUEL;
     }
 
+    // Optional deadline: greedy is full-effort and UNBOUNDED by default —
+    // on 30s live windows an oversized board can eat the whole day before
+    // the anchor submit (match 087d9b9a: days 1/5/9 froze at 3 types because
+    // greedy consumed the window). Pass a TimeManager to break early with a
+    // partial-but-valid schedule (agents are independent; partial = fine).
     Schedule greedyRollout(std::span<const AgentState> start, const DayInfo& day,
-                           const std::array<AgentType, MAX_AGENTS>& types) {
+                           const std::array<AgentType, MAX_AGENTS>& types,
+                           TimeManager* anchorTm = nullptr) {
         int A = (int)start.size();
         Schedule sched;
         sched.clear(A);
         BitBoard claimed; // spots taken today
         std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
+        std::array<int, 128> lastClaimStep{};
+        lastClaimStep.fill(-1000); // REGEN model: -inf so first visit passes
         std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
         std::array<int, MAX_AGENTS> cell{}, fuel{}, t{}, credit{};
         std::array<bool, MAX_AGENTS> done{};
@@ -2135,11 +2156,33 @@ public:
         // regression: fuel-tight cfg_03 (447 -> 341; the tier steals steps
         // from chain work when fuel binds). env SEEN_GAIN overrides for
         // A/B; SEEN_GAIN=1 restores the old conservative behavior.
+        // A2 (5-agent servings-first research): default 2000 -> 5000.
+        // Sparse-repeat forensics (2dd1ab59): we paid 13-17 steps/serving
+        // on sparse chain re-touches vs 6 on dense farming — the 2000 tier
+        // lost every marginal comparison inside SA acceptance. 5000 keeps
+        // chain tiers dominant while letting dense farm loops win marginal
+        // picks; SEEN_GAIN env still overrides for A/B.
         static const long long seenGain = getenv("SEEN_GAIN")
-            ? atoll(getenv("SEEN_GAIN")) : 2000;
+            ? atoll(getenv("SEEN_GAIN")) : 5000;
         bool progress = true;
         while (progress) {
+            if (anchorTm && anchorTm->shouldStop()) {
+                // window closing: submit what we have NOW rather than lose
+                // the whole day to an unfinished greedy
+                break;
+            }
             progress = false;
+            // A3 coverage check (once per pass, O(chains)): are all chains
+            // already in SOME agent's day plan? Then chain tiers are moot —
+            // portions escalation fires for every agent's picks.
+            {
+                BitBoard coveredToday;
+                for (int a2 = 0; a2 < A; ++a2)
+                    coveredToday.orWith(seen[a2]);
+                this->allReachableChainsCovered_ =
+                    coveredToday.count() >= this->map_->numChains
+                    || (int)this->matchCollected_.count() >= this->map_->numChains;
+            }
             int pick = -1; int pickCost = INT_MAX;
             if (fairRotationOff) {
                 // legacy: lowest-time patrol decides (old round-robin behavior)
@@ -2237,11 +2280,42 @@ public:
                     if (chainAllowed_ && a < chainAllowedA_
                         && !(*chainAllowed_)[a].test(spots[si].chain)) continue;
                     if (curClaims >= 1) {
-                        // allow dup only when MY chain is already collected
-                        // today (pure portions top-up, zero chain opportunity
-                        // cost) AND the spot still has stock for me.
+                        // REVISIT POLICY (58924333 telemetry: 33 goto max vs
+                        // P37's ~50 pickups on 131-step days; regen ceiling in
+                        // our own boot log reads 60/spot/day): the server
+                        // regenerates stock after ~60 steps; allow claims up
+                        // to the REGEN budget (S/60+1 per spot). The SPACING
+                        // guard below mirrors the simulator's cooldown — a
+                        // revisit arriving sooner than REGEN_STEPS after the
+                        // previous claim yields NOTHING, so don't book it.
                         if (!seen[a].test(spots[si].chain)) continue;
-                        if (curClaims >= (int)spots[si].maxStock) continue;
+                        // REGEN_STEPS env mirrors the simulator knob so
+                        // greedy spacing and sim cooldown move in lockstep
+                        // during a paired A/B sweep.
+                        static const int REGEN_GATE = []() {
+                            const char* e = getenv("REGEN_STEPS");
+                            return e ? std::max(1, atoi(e)) : 60;
+                        }();
+                        // STACK_HARVEST: the stock-counter sim replaces the
+                        // binary cooldown with per-slot regen; the greedy gate
+                        // becomes "stock remains at arrival time" approximated
+                        // by the regenCap. The regenCap under stock model:
+                        // maxStock + (S/REGEN_GATE)*maxStock-ish is too loose;
+                        // use maxStock * (S/REGEN_GATE + 1) — bookings still
+                        // bounded, SA validates against the real sim.
+                        if (curClaims >= 1) {
+                            if (getenv("STACK_HARVEST") && atoi(getenv("STACK_HARVEST")) == 1) {
+                                int cap = spots[si].maxStock * (day.steps / REGEN_GATE + 1);
+                                if (curClaims >= cap) continue;
+                                // no spacing guard: stock model credits
+                                // closely-spaced & stacked arrivals alike
+                            } else {
+                                int regenCap = day.steps / REGEN_GATE + 1;
+                                if (curClaims >= regenCap) continue;
+                                int arrT = t[a] + this->ap_->steps(cell[a], spots[si].cell);
+                                if (arrT < lastClaimStep[si] + REGEN_GATE) continue;
+                            }
+                        }
                     }
                     int dst = spots[si].cell;
                     int d = this->ap_->steps(cell[a], dst);
@@ -2256,6 +2330,12 @@ public:
                     // patrol when unbookable AND unsafe). Here we just
                     // require the leg to be strictly affordable.
                     long long gain;
+                    // 5-AGENT RESEARCH (servings-first redesign, 2dd1ab59:
+                    // 580 vs 919): P37 guarantees coverage via STRUCTURAL
+                    // tiers and farms portions as residual objective at
+                    // 100:1 pricing; our old ladder priced fresh chains
+                    // 20:1 over portions in greedy but 1100:1 in SA energy,
+                    // starving c3 every day chains were "on the way".
                     // chain still missing from BOTH match collection and this
                     // agent's day plan → top bonus (criterion 1 driver)
                     if (!this->matchCollected_.test(spots[si].chain)
@@ -2263,23 +2343,29 @@ public:
                         gain = this->urgencyScaleFresh(40000);
                     else if (seen[a].test(spots[si].chain))
                         // this agent already has chain today — pure PORTIONS
-                        // tier. 1 made revisits nearly free to skip, leaving
-                        // stock on the board (h2h: 1660 vs asa 2043 portions
-                        // on fuel-tight). Env: SEEN_GAIN tunes it (0=legacy).
+                        // tier. A2: raised 2000->5000 (post-coverage farming
+                        // must beat marginal chain re-touches: sparse-repeat
+                        // analysis showed us paying 13-17 steps/serving on
+                        // sparse spots vs 6 on dense — the old 2000 lost
+                        // those comparisons inside SA acceptance). Env
+                        // SEEN_GAIN overrides for A/B (0=legacy).
                         gain = seenGain;
                     else
-                        // known chain, fresh today (criterion 2). late in the
-                        // match criterion-1 gains are exhausted — daily-chain
-                        // re-collection becomes the dominant lex value, so
-                        // scale this tier by dayPhaseBias_ (1.0 default).
-                        // A/B NOTE: asahikawa's coop_daily_brand port (zero
-                        // tier-2 for chains another patrol already plans to
-                        // touch today: tried gains 1/300/800) won +1 daily on
-                        // the rich practice map but LOST 3-6 daily on SF2/
-                        // FINAL (pick-order cascades outweigh diversification
-                        // when fuel binds). Reverted; revisit as a beam-level
-                        // tie-break, not a greedy gate.
+                        // known chain, fresh today (criterion 2). B3: the
+                        // MARGINAL c2 value of a daily touch is binary —
+                        // it is decisive for the chain's FIRST touch today
+                        // and worthless for repeats; with all-chains-daily
+                        // being table stakes (both teams hit 15/15 every
+                        // day), this tier only needs to beat a farm loop
+                        // briefly, not dominate. dayPhaseBias_ escalates it
+                        // in the endgame as before.
                         gain = (long long)(2000 * this->dayPhaseBias_);
+                    // A3 coverage-satisfied escalation: once every chain
+                    // this agent can reach today is already in its own
+                    // plan, chain-tier distinctions are moot — double the
+                    // portions tier so dense-zone farming wins the pick.
+                    if (gain == seenGain && this->allReachableChainsCovered_)
+                        gain *= 2;
                     // pass-through mining: routes that graze free spots on the
                     // way get extra credit (server harvests on move-through)
                     int curSpot = -1;
@@ -2388,6 +2474,48 @@ public:
                     }
                     // no recovery possible: exclude from further selection
                     done[a] = true;
+                    // PARK-BY-SPOT (d7471f1d route-mining forensics: our
+                    // agents parked at dawn cells for whole days 4-6 while
+                    // P37 rotated rest near due spots; every spot of ours
+                    // waited 4-6 days vs P37's <=3). With steps and fuel
+                    // left, walk to the FARTHEST-spread spot the agent can
+                    // still afford — tomorrow starts there instead of at a
+                    // stranded dawn cell. Harvest from the hop is handled
+                    // by the simulator cooldown/stock model; if it yields,
+                    // pure profit. Gate: PARK_NEXT=1 (default ON; 0 to A/B).
+                    static const bool parkNext = []() {
+                        const char* e = getenv("PARK_NEXT");
+                        return e && atoi(e) == 1; // OFF by default: live d7471f1d 295 vs 314 (goto↑ but c3↓ — repositioning burns fuel, crowds MEETs)
+                    }();
+                    if (parkNext && types[a] == AgentType::PATROL
+                        && sched.len[a] < MAX_MACRO
+                        && t[a] + 2 <= S && fuel[a] > 1) {
+                        int bestSi = -1; long long bestKey = -1;
+                        for (int si = 0; si < (int)spots.size(); ++si) {
+                            int c2 = spots[si].cell;
+                            if (c2 == cell[a]) continue;
+                            int d2 = this->ap_->steps(cell[a], c2);
+                            if (d2 < 0 || t[a] + d2 > S) continue;
+                            if (this->ap_->fuel(cell[a], c2) > fuel[a]) continue;
+                            // prefer far, unclaimed-today spots: a long
+                            // repositioning hop covers tomorrow's perimeter
+                            bool claimedToday = false;
+                            for (int k = 0; k < sched.len[a]; ++k)
+                                if (sched.macro[a][k].kind == MacroKind::GOTO_SPOT
+                                    && (int)sched.macro[a][k].spot == si) { claimedToday = true; break; }
+                            long long key = (long long)d2 * (claimedToday ? -1 : 1);
+                            if (key > bestKey) { bestKey = key; bestSi = si; }
+                        }
+                        if (bestSi >= 0) {
+                            int c2 = spots[bestSi].cell;
+                            int d2 = this->ap_->steps(cell[a], c2);
+                            int f2 = this->ap_->fuel(cell[a], c2);
+                            sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, bestSi, -1};
+                            t[a] += d2;
+                            fuel[a] -= f2;
+                            cell[a] = c2;
+                        }
+                    }
                     bool anyLeft = false;
                     for (int b = 0; b < A; ++b)
                         if (!done[b] && sched.len[b] < MAX_MACRO) anyLeft = true;
@@ -2463,6 +2591,7 @@ public:
                 seen[a].set(spots[best].chain);
                 claimed.set(best);
                 if (best < 128) ++claimedCount[best];
+                if (best < 128) lastClaimStep[best] = t[a];
                 claimedBy[a].set(best);
                 // soft MAPF spreading: this spot's area is now contested
                 if (contested[dst] < 3) contested[dst] += 1;
@@ -2958,7 +3087,8 @@ struct Annealer : SolverBase<SimT> {
     Schedule run(std::span<const AgentState> start, const DayInfo& day,
                  const std::array<AgentType, MAX_AGENTS>& types,
                  Schedule best, DayEvaluation& bestEv,
-                 double t0, double t1, TimeManager& tm) {
+                 double t0, double t1, TimeManager& tm,
+                 long long* movesTried = nullptr) {
         int A = (int)start.size();
         Schedule cur = best;
         DayEvaluation curEv = bestEv;
@@ -2968,6 +3098,7 @@ struct Annealer : SolverBase<SimT> {
         bestFastScale_ = curFast_;
         if (lahcOn()) lahcInit(bestEv.valid ? bestEv.energy : 0);
         long long iters = 0;
+        long long saMovesTried = 0; // telemetry: mutation proposals this run
         long long sinceBest = 0;      // iterations since last improvement
         int patrolList[MAX_AGENTS]; int np = 0;
         for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
@@ -2984,6 +3115,8 @@ struct Annealer : SolverBase<SimT> {
         double logRatio = std::log(t1 / t0);
         while (!tm.shouldStop()) {
             ++iters;
+            ++saMovesTried;
+            if (movesTried) *movesTried = saMovesTried;
             if ((iters & 1023) == 0) {
                 // time-normalised geometric cooling: temp(t) = t0*(t1/t0)^frac
                 auto now = std::chrono::steady_clock::now();
@@ -3112,10 +3245,36 @@ struct Annealer : SolverBase<SimT> {
                           Schedule best, DayEvaluation& bestEv,
                           double t0, double t1, TimeManager& tm, int restarts) {
         if (restarts <= 1) return run(start, day, types, best, bestEv, t0, t1, tm);
+        // BUDGET SLICING (58924333 funnel: restarts=1 every day — the first
+        // run() consumed the WHOLE tm budget so the diversification loop was
+        // dead config). Slice the remaining time per restart so each gets a
+        // fair share; the last restart absorbs the remainder.
         int A = (int)start.size();
         int patrolList[MAX_AGENTS]; int np = 0;
         for (int a = 0; a < A; ++a) if (types[a] == AgentType::PATROL && np < MAX_AGENTS) patrolList[np++] = a;
-        for (int r = 0; r < restarts && !tm.shouldStop(); ++r) {
+        // SA FUNNEL TELEMETRY (loss-diagnosis logging): how many restarts ran,
+        // how many IMPROVED over the entry seed, and the best portions seen.
+        // If restarts rarely improve, the neighborhood/exploration is weak —
+        // the LLM reads this to decide between seeding/temperature changes.
+        int saRestartsDone = 0, saImprovements = 0;
+        long long saMovesTotal = 0;
+        DayEvaluation entryEv = bestEv;
+        long long entryMs = tm.elapsedMs();
+        // per-restart deadline: remaining wall-time divided among restarts
+        auto portfolioDeadline = tm.deadline();
+        long long remainMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                portfolioDeadline - std::chrono::steady_clock::now()).count();
+        long long sliceMs = std::max<long long>(remainMs / restarts, 50);
+        for (int r = 0; r < restarts; ++r) {
+            ++saRestartsDone;
+            TimeManager tmR;
+            if (r + 1 < restarts) {
+                tmR.start(std::chrono::milliseconds(sliceMs));
+            } else {
+                tmR.endBy(portfolioDeadline); // last restart: absorb rest
+            }
+            if (tmR.shouldStop() && r > 0) break; // out of time entirely
             Schedule cand = best;
             // BUGFIX: curEv passed to run() must match `cand`, not the global
             // best — a diversified cand evaluated against bestEv inflates the
@@ -3155,8 +3314,21 @@ struct Annealer : SolverBase<SimT> {
                     }
                 }
             }
-            Schedule got = run(start, day, types, cand, candEv, t0, t1, tm);
-            if (candEv.valid && candEv.energy > bestEv.energy) { bestEv = candEv; best = got; }
+            Schedule got = run(start, day, types, cand, candEv, t0, t1, tmR,
+                               &saMovesTotal);
+            if (candEv.valid && candEv.energy > bestEv.energy) {
+                ++saImprovements;
+                bestEv = candEv; best = got;
+            }
+        }
+        // emit funnel line (suppressed in unit tests: printf spam in bench)
+        if (getenv("HEX_SA_TELEMETRY")) {
+            printf("[sa-funnel] restarts=%d improved=%d moves=%lld entry=%lld,%d,%d "
+                   "best=%lld,%d,%d msUsed=%lld\n",
+                   saRestartsDone, saImprovements, saMovesTotal,
+                   entryEv.energy, (int)entryEv.dayChains.count(), entryEv.portions,
+                   bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
+                   tm.elapsedMs() - entryMs);
         }
         return best;
     }
@@ -3709,9 +3881,42 @@ public:
             s.len[a]--;
             return true;
         }
-        // insert uncollected-ish spot
-        int spot = (int)rng.below(numSpots);
+        // insert uncollected-ish spot.
+        // GUIDED_INSERT (route-mining research: our 10.1 hex/serving vs P37's
+        // ~6-7; random spot+pos insert can't assemble tight farm loops):
+        // pick a random patrol position but the BEST spot by cheapest-insertion
+        // cost d(prev,s)+d(s,next)-d(prev,next) among a random candidate slice.
+        // Keeps the classic uniform-insert fallback when env unset.
+        static const bool guidedIns = []() {
+            const char* e = getenv("GUIDED_INSERT");
+            return e && atoi(e) == 1; // OFF by default: live d7471f1d 295 vs 314
+        }();
         int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
+        int spot;
+        if (guidedIns && s.len[a] > 0) {
+            const auto& spots = this->map_->spots;
+            int prevC = -1, nextC = -1;
+            {   // prev: last GOTO_SPOT before pos; next: first at/after pos
+                for (int k = pos - 1; k >= 0; --k)
+                    if (s.macro[a][k].kind == MacroKind::GOTO_SPOT) { prevC = spots[(int)s.macro[a][k].spot].cell; break; }
+                for (int k = pos; k < s.len[a]; ++k)
+                    if (s.macro[a][k].kind == MacroKind::GOTO_SPOT) { nextC = spots[(int)s.macro[a][k].spot].cell; break; }
+            }
+            int baseD = (prevC >= 0 && nextC >= 0) ? this->ap_->steps(prevC, nextC) : 0;
+            long long bestCost = -1; int bestSpot = -1;
+            int tries = std::min(numSpots, 24);
+            for (int t = 0; t < tries; ++t) {
+                int si = (int)rng.below(numSpots);
+                int c = spots[si].cell;
+                long long cost = (prevC >= 0 ? this->ap_->steps(prevC, c) : 0)
+                               + (nextC >= 0 ? this->ap_->steps(c, nextC) : 0)
+                               - (baseD > 0 ? baseD : 0);
+                if (bestCost < 0 || cost < bestCost) { bestCost = cost; bestSpot = si; }
+            }
+            spot = bestSpot;
+        } else {
+            spot = (int)rng.below(numSpots);
+        }
         for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
         s.macro[a][pos] = {MacroKind::GOTO_SPOT, spot, -1};
         s.len[a]++;

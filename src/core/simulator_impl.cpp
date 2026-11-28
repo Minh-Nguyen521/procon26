@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <climits>
+#include <cstdlib>
 
 namespace hexudon {
 
@@ -210,19 +211,68 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
     }
 
     // --- Bước 4: thu udon ---
+    // REGENERATION MODEL (h2h 087d9b9a forensics, 3-agent deep research):
+    // the server does NOT keep a static 30x4=120 pool per day — combined
+    // ours+P37 servings hit 137/128 > 120, and revisit-yield data shows a
+    // TIME COOLDOWN: revisit <=50 steps after last pickup yields only
+    // ~33-38%, >=100 steps yields ~80%, first visit ~84%. Model: each spot
+    // dispenses 1 unit then regenerates after REGEN_STEPS — a 222-step day
+    // then affords ~4.4 units/spot ≈ the observed 137/120 overshoot.
+    // The old maxStock-cap (both static-cap and yesterday's ungated
+    // re-harvest) is replaced by this cooldown accounting.
+    const int REGEN_STEPS = []() {
+        // REGEN_STEPS env: paired-A/B knob for the cooldown length. Replay
+        // mining (de0d6219) suggests the true server cooldown is well under
+        // 60 steps; sweep offline before lowering the default.
+        const char* e = getenv("REGEN_STEPS");
+        return e ? std::max(1, atoi(e)) : 60;
+    }();
+    // STACK_HARVEST (de0d6219 replay forensics): the server CREDITS multiple
+    // agents picking the same spot at the same step (day7 step1: 5 agents on
+    // spot 638 -> 5 servings), and a drained spot is FULL again at the next
+    // day boundary. Both contradict the binary 1-unit cooldown model. The
+    // stock-counter model: stock starts at maxStock, each pickup drains 1,
+    // stock regrows linearly at rate maxStock/(REGEN_STEPS) slots until cap
+    // — but rather than a smooth rate, grant +1 slot every
+    // REGEN_STEPS/maxStock steps (discrete quantum, matches short-gap
+    // re-availabilities observed at 1-3 steps on cap-5 spots).
+    const bool STACK_HARVEST = []() {
+        const char* e = getenv("STACK_HARVEST");
+        return e && atoi(e) == 1;
+    }();
+    std::vector<int> spotLastTaken(map.spots.size(), -REGEN_STEPS * 4);
     std::vector<int> spotStock(map.spots.size());
-    for (size_t i = 0; i < map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
+    std::vector<int> spotDrainStep(map.spots.size(), -(1 << 28));
+    for (int i = 0; i < (int)map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
     std::vector<int> spotAtCell(map.N, -1);
     for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell[map.spots[i].cell] = i;
+    // STACK_HARVEST model: stock counter per spot; drains 1 per pickup (any
+    // number of agents per step, unlike the binary cooldown); regrows +1
+    // slot every period = REGEN_STEPS/maxStock steps elapsed since the last
+    // drain, capped at maxStock.
+    auto stockTake = [&](int si, int step) {
+        if (STACK_HARVEST) {
+            int cap = map.spots[si].maxStock;
+            int period = std::max(1, REGEN_STEPS / std::max(1, cap));
+            spotStock[si] = std::min(cap, spotStock[si] + (step - spotDrainStep[si]) / period);
+            spotDrainStep[si] = step;
+            if (spotStock[si] <= 0) return false;
+            spotStock[si]--;
+            return true;
+        }
+        if (step - spotLastTaken[si] < REGEN_STEPS) return false;
+        spotLastTaken[si] = step;
+        return true;
+    };
 
     // collectAtDayStart: patrol đứng sẵn trên spot ở step 0 => thu.
     if (rules.collectAtDayStart) {
         for (int a = 0; a < A; ++a) {
             if (start[a].type != AgentType::PATROL) continue;
             int si = spotAtCell[start[a].cell];
-            if (si >= 0 && spotStock[si] > 0) {
+            if (si >= 0) {
+                if (!stockTake(si, 0)) continue;
                 res.harvest.push_back({a, si, 0});
-                spotStock[si]--;
                 res.dayChains.set(map.spots[si].chain);
                 res.portions++;
             }
@@ -234,12 +284,13 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
     std::vector<Arrival> arrivals;
     for (int a = 0; a < A; ++a) {
         if (start[a].type != AgentType::PATROL) continue;
-        std::vector<char> visited(map.spots.size(), 0);
         for (const auto& seg : res.timelines[a]) {
             if (!seg.moving) continue;
             int si = spotAtCell[seg.dstCell];
-            if (si < 0 || visited[si]) continue; // (agent, spot, ngày) tối đa 1 lần
-            visited[si] = 1;
+            if (si < 0) continue; // không phải spot
+            // re-harvest governed by the per-spot REGEN cooldown below, not
+            // by a per-agent once-per-day gate (server allows same patrol to
+            // re-collect a spot once it has regenerated).
             arrivals.push_back({seg.t1, a, si});
         }
     }
@@ -248,8 +299,7 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         return x.agent < y.agent;
     });
     for (const auto& arv : arrivals) {
-        if (spotStock[arv.spot] <= 0) continue;
-        spotStock[arv.spot]--;
+        if (!stockTake(arv.spot, arv.step)) continue; // chưa hồi/hết stock
         res.harvest.push_back({arv.agent, arv.spot, arv.step});
         res.dayChains.set(map.spots[arv.spot].chain);
         res.portions++;

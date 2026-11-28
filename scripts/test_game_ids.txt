@@ -966,3 +966,13 @@ existing refill fix: +3 boards flipped, 7 wins unaffected (sim strictness
 only relaxes toward true server semantics; validation gates unchanged).
 Priority: land simulator_impl departure-refill patch AS-IS; no planner
 changes needed for the 3 boards.
+
+# 2026-11-29 route-mining round (P37 deep-search 117s/day local + route forensics on d7471f1d):
+# findings: our agents park whole days 4-6 (fuel front-load days 0-2), spots abandoned 4-6d (126/670/918/1016)
+# vs P37's rotating rest (max 1 patrol idle/day, waits near due spots, no spot >3d).
+# Implemented env-gated: GUIDED_INSERT (cheapest-insertion SA mutate) + PARK_NEXT (end-of-day reposition).
+# live d7471f1d solo: baseline 314/269; GUIDED_ONLY 295/278; PARK_ONLY 295/275; BOTH 292/278 => VERIFIED-HARMFUL live.
+# goto/day rose 28-33 -> 55-61 with PARK_NEXT (mechanism worked) but c3 fell ~20: long repositions burn fuel /
+# crowd MEETs -> worse mid-game. Both flipped default OFF (opt-in env). Offline paired live5: WASH (p=0.88).
+# P37_TIME_SCALE patch in Archive/procon37 (beam saturates ~6s regardless — time NOT its limiter).
+# STACK_HARVEST sim (stock-counter regen model) kept OFF-default: live solo d7471f1d 314 vs 314 (no effect solo).

@@ -983,3 +983,14 @@ changes needed for the 3 boards.
 # BEAM_FARM implemented (claimedCnt+lastClaimT in BeamNode, revisit gain 100000/(d+1), REGEN gap
 # + maxStock*(S/gate+1) cap): offline live5 paired WASH; live solo 297/285 (mid-band, c2 best).
 # KEEP default OFF; candidate for paired live tournament when 2 games can run alternately.
+
+# 2026-11-29 OLD-BEST rediscovery: live solo bisect (d7471f1d) — f1cfb2e (11-24) 341/293, 328/284
+# vs current HEAD band 286-314. f1cfb2e cross-board: ff3e79e8 360/304, aa3bb06f 435/319(!).
+# REGRESSION IS DISTRIBUTED, not single-commit: 31b4cd4 321 (tanker campaign -20),
+# 6540cd2 312, 6a9a086 289 (tanker/LATECAP -30 more), f476473 REGEN-60 sim worse still.
+# KEY INSIGHT: f1cfb2e harvest model = stock-counter maxStock/day + per-agent dedup (NO cooldown).
+# Server reality rewards dense revisits; the REGEN-60 binary model makes our sim pessimistic,
+# so greedy/SA prune exactly the dense farm loops that win. All tanker-campaign mechanics
+# verified + local H2H but negative on live solo (no traffic, no contention).
+# ACTION: stock-model (STACK_HARVEST-like) is the RIGHT model — revisit STACK_HARVEST=1 default
+# ON candidate; tanker campaign merits deserves a paired-live revisit at f1cfb2e baseline.

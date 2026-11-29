@@ -994,3 +994,15 @@ changes needed for the 3 boards.
 # verified + local H2H but negative on live solo (no traffic, no contention).
 # ACTION: stock-model (STACK_HARVEST-like) is the RIGHT model — revisit STACK_HARVEST=1 default
 # ON candidate; tanker campaign merits deserves a paired-live revisit at f1cfb2e baseline.
+
+# 2026-11-29 P37 vs old-best f1cfb2e FULL 5-board solo comparison (each team solo, same boards):
+# board      P37 c3/c2     ours-f1cfb2e c3/c2    gap
+# d7471f1d   385/305       341/293              -44
+# aa3bb06f   483/320       435/319              -48
+# bab7743c   416/320       355/300              -61
+# ff3e79e8   360/313       360/304               0 (!)
+# b501dcef   400/320       366/303              -34
+# TOTALS: P37 2044/1578 vs ours 1857/1519 => c3 -187 (-9.1%), c2 -59 (-3.7%)
+# KEY: P37 hits c2=320 = PERFECT daily coverage (32 chains x 10 days) on 3/5 boards.
+# c2 misses (ours 293-319) cost daily chains; c3 shortfall beyond that = density.
+# ff3e79e8 parity proves engine can match P37 when layout cooperates.

@@ -1006,3 +1006,9 @@ changes needed for the 3 boards.
 # KEY: P37 hits c2=320 = PERFECT daily coverage (32 chains x 10 days) on 3/5 boards.
 # c2 misses (ours 293-319) cost daily chains; c3 shortfall beyond that = density.
 # ff3e79e8 parity proves engine can match P37 when layout cooperates.
+
+# 2026-11-29 COV-REPAIR on old-best f1cfb2e worktree: live bab7743c 374/297 (was 355/300; +19 c3),
+# d7471f1d 337/286 (band). COV-REPAIR fired ZERO times — old engine already plans 32/32 chains
+# every day; the c2 gap to P37 (-59) is EXECUTION-side (server credits), not plan coverage.
+# Pass kept (harmless insurance, env COV_REPAIR_OFF to disable). Bab +19 within noise? single run.
+# NEXT HYPOTHESIS: c2/c3 shortfall = server-vs-plan credit mismatch (waits trimmed? arrival steps?).

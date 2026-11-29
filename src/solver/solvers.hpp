@@ -425,14 +425,39 @@ struct PlanCompiler {
                     const Macro& m = sched.macro[a][i];
                      int dst = (m.kind == MacroKind::MEET_REFUEL && m.cell >= 0)
                                    ? m.cell : map->spots[m.spot].cell;
-                     bool ok = (confirmed[a][i >> 6] & (1ULL << (i & 63))) != 0;
-                     if (m.kind == MacroKind::MEET_REFUEL && !ok) {
-                         // Unconfirmed rendezvous: no refill happens; skip the
-                         // MEET without resetting fuel, salvage remaining legs
-                         // as far as the REAL tank allows (emitPath guards).
-                         if (dbg) fprintf(stderr, "  [emit p%d SKIP unconfirmed MEET at macro %d (salvage tail)]\n", a, i);
-                         continue;
-                     }
+                      bool ok = (confirmed[a][i >> 6] & (1ULL << (i & 63))) != 0;
+                      if (m.kind == MacroKind::MEET_REFUEL && !ok) {
+                          // Unconfirmed rendezvous: no refill happens; skip the
+                          // MEET without resetting fuel, salvage remaining legs
+                          // as far as the REAL tank allows (emitPath guards).
+                          if (dbg) fprintf(stderr, "  [emit p%d SKIP unconfirmed MEET at macro %d (salvage tail)]\n", a, i);
+                          continue;
+                      }
+                      // T3b — LATE-MEET ABANDON (bab day-9 forensics: patrol
+                      // stood 110/110 steps waiting for a confirmed tanker
+                      // arriving at step ~105; fuel spent on waiting is a
+                      // full-day donation). If the confirmed tanker arrival
+                      // eats more than MEET_WAIT_CAP of the patrol's REMAINING
+                      // day, abandon this MEET (keep the fuel we'd have spent
+                      // reaching the rendezvous) and continue to the next
+                      // macros — farming what the real tank still allows.
+                      if (m.kind == MacroKind::MEET_REFUEL && ok) {
+                          // T3b LATE-MEET ABANDON — live A/B harmful (bab c2
+                          // 281-290 vs 299-310): abandoning a confirmed MEET
+                          // breaks the tanker's duty chain (tanker arrives to
+                          // nobody, orbit wasted) and kills overnight-refill
+                          // value. OFF by default; opt-in MEET_WAIT_CAP=<int>.
+                          static const int meetCap = getenv("MEET_WAIT_CAP")
+                              ? atoi(getenv("MEET_WAIT_CAP")) : -1;
+                          if (meetCap > 0) {
+                              int arr = meetArrive[a][i];
+                              int waitLen = (arr > t) ? (arr - t + 1) : 1;
+                              if (waitLen > meetCap) {
+                                  if (dbg) fprintf(stderr, "  [emit p%d ABANDON late MEET macro %d (wait %d > cap %d; salvage tail)]\n", a, i, waitLen, meetCap);
+                                  continue;
+                              }
+                          }
+                      }
                      int used = emitPath(out, a, cell, dst, S - t, fuel, true, &day);
                     if (used < 0) { if (dbg) fprintf(stderr, "  [emit p%d STOP at macro %d (emitPath fail, t=%d fuel=%d dst=%d)]\n", a, i, t, fuel, dst); break; }
                     t += used;
@@ -2259,6 +2284,23 @@ public:
                     jamPad = (int)std::min<long long>(this->cfg_->F_max / 4,
                                                       fp / 400);   // 2 x default wRoadJamRisk(200)
                 }
+                // LAST-DAY MEET POLICY — T3 v1 REVERTED after live A/B:
+                // suppressing early MEET bookings starved ag1 silently for 5
+                // straight days (bab live 346/297 vs 373/310 pre-T3) because
+                // the tanker had no event to serve. Booking stays as-is.
+                bool lastDay = day.numDays > 0 && day.dayIndex >= day.numDays - 1;
+                if (lastDay && false) {
+                    int nearestAfford = INT_MAX;
+                    for (int sj = 0; sj < (int)spots.size(); ++sj) {
+                        int fj = this->ap_->fuel(cell[a], spots[sj].cell);
+                        if (fj >= 0 && fj <= fuel[a] && fj < nearestAfford)
+                            nearestAfford = fj;
+                    }
+                    if (nearestAfford != INT_MAX) {
+                        effMargin = 0;
+                        jamPad = 0;
+                    }
+                }
                 if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin + jamPad
                     && hasRefueler(types, A)) {
                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
@@ -2275,7 +2317,7 @@ public:
                     static const bool graceTop = getenv("GRACE_TOPUP")
                         ? atoi(getenv("GRACE_TOPUP")) != 0 : true;
                     bool graceBooked = false;
-                    if (graceTop && hasRefueler(types, A)
+                    if (graceTop && hasRefueler(types, A) && !lastDay
                         && fuel[a] < this->cfg_->F_max / 2) {
                         // tanker's dawn cell as proxy for its position (old
                         // worktree has no mid-plan tanker tracker; conservative

@@ -80,6 +80,11 @@ struct DayInfo {
     // cells predicted to flip CROWDED/JAMMED today.
     const int* forecastOppIdle = nullptr;
     int jamThresholdForecast = 2;
+    // Cross-day context (set by rest_main; -1/0 = unknown). Greedy last-day
+    // MEET policy: on the final day a MEET not followed by more work is
+    // pure waste — the patrol stands waiting for a refill it never spends.
+    int dayIndex = -1;
+    int numDays = 0;
 };
 
 // ===== Timeline của một tác nhân trong ngày =====

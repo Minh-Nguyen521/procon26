@@ -896,6 +896,8 @@ int main() {
         DayInfo day;
         day.steps = (int)steps;
         day.roadState.assign(bi.map.N, RoadState::CLEAR);
+        day.dayIndex = dayDone;
+        day.numDays = bi.numDays;
         // fuel endgame decay (proton37 port): in the final egDays days,
         // scale the fuel penalty down to 0 — leftover fuel has no value
         // once the match is about to end.

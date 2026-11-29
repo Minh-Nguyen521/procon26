@@ -1020,3 +1020,13 @@ changes needed for the 3 boards.
 # LIVE d7471f1d: 327/283 (holds band, no regression).
 # Verified: tanker triage was the c2 bottleneck (bad-day clusters = tanker ambulance failure).
 # Remaining: day-9 ag3 zero-moves (late-fuel strand), rotating-rest pacing (T3) unimplemented.
+
+# 2026-11-29 T3 round (worktree /tmp/procon-best, on GRACE_TOPUP base):
+# v1 last-day MEET-suppress: HARMFUL live (bab 346/297; ag1 silent-starved days 5-9 — no MEET event
+#   => tanker never learns it's needed). Reverted.
+# v2 MEET_WAIT_CAP abandon-on-late: HARMFUL live (bab c2 281-290 vs 299-310 grace-only) —
+#   abandoning confirmed MEETs breaks tanker duty chains. Gated off (MEET_WAIT_CAP>0 to opt in).
+# LESSON: the tanker event chain IS the fuel model — removing bookings/orbit silently starves
+#   patrols downstream. All tanker-policy changes must preserve the duty ledger invariant.
+# bab7743c live band after T3 studies: grace-only 363-373 c3 / 299-310 c2 vs baseline 355/300.
+# GRACE_TOPUP remains the only promoted change of the tanker campaign.

@@ -1012,3 +1012,11 @@ changes needed for the 3 boards.
 # every day; the c2 gap to P37 (-59) is EXECUTION-side (server credits), not plan coverage.
 # Pass kept (harmless insurance, env COV_REPAIR_OFF to disable). Bab +19 within noise? single run.
 # NEXT HYPOTHESIS: c2/c3 shortfall = server-vs-plan credit mismatch (waits trimmed? arrival steps?).
+
+# 2026-11-29 GRACE_TOPUP (on old-best f1cfb2e worktree, commit in /tmp/procon-best):
+# Tactic: when patrol <50% tank AND tanker within 4 hex of its destination spot, book MEET inline
+# (1-step cost) instead of waiting for near-death crisis (P37 junction-tender replay evidence).
+# LIVE bab7743c: c2 297->310 (+13), day4-5 types 24/24 -> 29/31, ag0 zero-move days FIXED.
+# LIVE d7471f1d: 327/283 (holds band, no regression).
+# Verified: tanker triage was the c2 bottleneck (bad-day clusters = tanker ambulance failure).
+# Remaining: day-9 ag3 zero-moves (late-fuel strand), rotating-rest pacing (T3) unimplemented.

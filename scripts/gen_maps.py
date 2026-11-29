@@ -63,6 +63,17 @@ def gen_problem(rng, size=None, fuel_mode=None, edge_case=None, plain_only=False
         "fewdays": rng.choice([24, 32]),
         "longdays": rng.choice([16, 24]),
     }.get(ec)
+    # SPEC: W and H are independently 8..32 — rectangular boards are legal
+    # (PROBLEM_OVERVIEW §2) and stress row/col math square maps never hit.
+    # 40% of maps skew one axis by 20-50%, clamped back into range below.
+    if rng.random() < 0.4:
+        lo = max(8, H // 2)
+        hi = max(lo, (H * 4) // 5)
+        shrink = rng.randint(lo, hi)
+        if rng.random() < 0.5:
+            H = shrink
+        else:
+            W = shrink
     H = max(8, min(32, H))
     W = max(8, min(32, W))
     n_cells = H * W

@@ -962,14 +962,26 @@ int main() {
         // accumulate which chains the whole MATCH has collected. Drives the
         // solver's criterion-1 bonus (see SolverBase::matchCollected_).
         static DayInfo prevDayInfo;
+        // P-3 staleness ledger: days since each spot last served by US.
+        static std::vector<int> spotAge;
+        static std::vector<int> spotLastDay;
+        if (spotAge.empty() || (int)spotAge.size() != (int)bi.map.spots.size()) {
+            spotAge.assign(bi.map.spots.size(), 0);
+            spotLastDay.assign(bi.map.spots.size(), -10);
+        }
         if (!prevDayStart.empty() && dayDone > 0) {
             CoreSimulator cs;
             SimResult pr = cs.simulate(bi.map, grid, rules, bi.cfg, prevDayInfo,
                                        prevDayStart, prevDayPlan);
             if (pr.ok) {
                 for (int c = 0; c < 1024; ++c) if (pr.dayChains.test(c)) matchMask.set(c);
+                for (const auto& h : pr.harvest)
+                    if (h.spot >= 0 && h.spot < (int)spotLastDay.size())
+                        spotLastDay[h.spot] = dayDone - 1;
             }
         }
+        for (int si = 0; si < (int)spotAge.size(); ++si)
+            spotAge[si] = dayDone - spotLastDay[si];
         prevDayStart.assign(states.begin(), states.end());
         prevDayPlan = DayPlan{};
         prevDayInfo = day;
@@ -1245,18 +1257,10 @@ int main() {
                 // day ends — prevents the "low-tank dawn" failure mode where a
                 // patrol ends at fuel=8, dawn-harvests, then sits dead all next
                 // day (live day-5 incident: 6/20 types instead of 18).
-                if (dayDone + 1 < bi.numDays) {
-                    DayPlan tail = out;
-                    SupplierTailOptimizer sto;
-                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
-                    sto.cfg = &bi.cfg;
-                    if (sto.apply(day, states, types, rules, tail, cs)
-                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
-                        out = tail;
-                }
-                // research #1: IdleMiner v2 replaces PTH as the tail filler
-                // (stock-aware prize-collecting, up to IDLEM_MAX=8 chained
-                // visits vs PTH's 2). IDLEM_OFF restores legacy PTH.
+                // PIPELINE-ORDER FIX (#10): mine FIRST, THEN supplier tail.
+                // IdleMiner ran after STO previously — mining moved patrols
+                // off their final cells while the tanker was already routed
+                // there for overnight top-up (rendezvous voided).
                 if (dayDone + 1 < bi.numDays || true) {
                     bool mined = false;
                     if (getenv("IDLEM_OFF")) {
@@ -1274,6 +1278,18 @@ int main() {
                         logf("day %d idle-miner: extra servings accepted",
                              dayDone);
                 }
+                if (dayDone + 1 < bi.numDays) {
+                    DayPlan tail = out;
+                    SupplierTailOptimizer sto;
+                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
+                    sto.cfg = &bi.cfg;
+                    if (sto.apply(day, states, types, rules, tail, cs)
+                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
+                        out = tail;
+                }
+                // research #1: IdleMiner v2 replaces PTH as the tail filler
+                // (stock-aware prize-collecting, up to IDLEM_MAX=8 chained
+                // visits vs PTH's 2). IDLEM_OFF restores legacy PTH.
             }
             CoreSimulator cs;
             return cs.simulate(bi.map, grid, rules, bi.cfg, day, states, out).ok;
@@ -1300,6 +1316,7 @@ int main() {
             ra.setFuelPenalty(fpToday);
             ra.setViaTable(viaTbl, viaNS);
             ra.setMatchCollected(matchMask);
+            ra.setSpotAge(spotAge);
             ra.setOpponentForecast(forecast);
             double biasToday = (egDays > 0 && bi.numDays - (dayDone + 1) < egDays)
                                ? egBias : 1.0;
@@ -1477,6 +1494,7 @@ int main() {
                 ra.setFuelPenalty(fpToday);
                 ra.setViaTable(viaTbl, viaNS);
                 ra.setMatchCollected(matchMask);
+            ra.setSpotAge(spotAge);
                 ra.setOpponentForecast(forecast);
                 DayEvaluation ev2 = ra.evalSchedule(day, states, improved, types, w);
                 printf("[rest] day %d SA result: %lld,%d,%d(v%d) vs pre-SA %lld,%d,%d\n",

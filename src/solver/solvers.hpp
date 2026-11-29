@@ -1022,6 +1022,76 @@ struct EndOfDayOptimizer {
             }
         next_agent:;
         }
+
+        // T-A JUNCTION STAGING (tanker dawn positioning, P37 tender port):
+        // the patrols above now have FINAL end cells. Send each idle-capable
+        // tanker to the hunger-weighted demand centroid of the patrols' end
+        // positions — weight = 1 - endFuel/F_max (hungrier pulls harder).
+        // Overnight move only (uses the same idle/fuel guards as patrol
+        // parking); the duty ledger is untouched (no MEET bookings, just
+        // where the tanker SLEEPS). Effect: first-duty ETA tomorrow drops
+        // from half-map to a few steps; grace-radius gate becomes truthful.
+        // Gate: JUNCTION_STAGE=0 disables.
+        {
+            static const bool jsOn = getenv("JUNCTION_STAGE")
+                ? atoi(getenv("JUNCTION_STAGE")) != 0 : true;
+            if (jsOn && !isDayLast) {
+                for (int r = 0; r < A; ++r) {
+                    if (start[r].type != AgentType::REFUEL) continue;
+                    int cell = start[r].cell;
+                    int t = 0;
+                    for (const Action& act : plan.perAgent[r])
+                        t += (act.kind == Action::MOVE) ? grid->cost(0, RoadState::CLEAR).first
+                                                        : act.k;
+                    // recompute properly: cost depends on the CURRENT cell
+                    cell = start[r].cell; t = 0;
+                    for (const Action& act : plan.perAgent[r]) {
+                        if (act.kind == Action::MOVE) {
+                            auto [cs, cf] = grid->cost(cell, day.roadState[cell]);
+                            (void)cf;
+                            t += cs; cell = act.target;
+                        } else t += act.k;
+                    }
+                    int idle = day.steps - t;
+                    if (idle < 3) continue; // nothing to stage with
+                    // demand centroid: minimize sum w_p * steps(c, end_p)
+                    int bestC = -1; long long bestW = LLONG_MAX;
+                    for (int c = 0; c < map->N; ++c) {
+                        if (!map->passable(c)) continue;
+                        long long w = 0;
+                        bool anyHungry = false;
+                        for (int p = 0; p < A; ++p) {
+                            if (start[p].type != AgentType::PATROL) continue;
+                            int endC = pe[p].cell;
+                            int d = ap->steps(c, endC);
+                            if (d < 0) continue;
+                            int hung = cfg->F_max - pe[p].fuel;
+                            if (hung <= 0) continue; // only hungry patrols pull
+                            anyHungry = true;
+                            w += (long long)hung * (d + 2);
+                        }
+                        if (!anyHungry) continue;
+                        int dc = ap->steps(cell, c);
+                        if (dc < 0 || dc > idle) continue;
+                        w += (long long)dc * 3; // prefer near current position slightly
+                        if (w < bestW) { bestW = w; bestC = c; }
+                    }
+                    if (bestC < 0 || bestC == cell) continue;
+                    size_t undo = plan.perAgent[r].size();
+                    int u = cell, moved = 0;
+                    while (u != bestC) {
+                        int h = ap->hop(u, bestC);
+                        if (h < 0) { plan.perAgent[r].resize(undo); break; }
+                        auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                        (void)cf;
+                        moved += cs;
+                        if (moved > idle) { plan.perAgent[r].resize(undo); break; }
+                        plan.perAgent[r].push_back({Action::MOVE, h, 0});
+                        u = h;
+                    }
+                }
+            }
+        }
     }
 
     // Nearest passable non-Road cell within reach (BFS via hop table to every
@@ -1581,6 +1651,13 @@ public:
 public:
     // match-wide collected-chain mask (kyogi globalBrands port)
     void setMatchCollected(const std::bitset<1024>& m) { matchCollected_ = m; }
+    // P-3 STALENESS PREMIUM (cross-day cohort): per-spot days-since-last-visit
+    // (0 = visited yesterday). Candidate gain multiplied by (1 + 0.15*cold),
+    // cap x1.6 — makes P37-style rotation emergent: cold neighborhoods win
+    // ties against fresh farms, converting 4-6-day abandonments (c2 leaks)
+    // into <=3-day cycles. Setter takes days-cold per spot index.
+    std::vector<int> spotAge_{};
+    void setSpotAge(const std::vector<int>& age) { spotAge_ = age; }
     const std::bitset<1024>& matchCollected() const { return matchCollected_; }
     const GameMap* mapPtr() const { return map_; }
     void setFuelPenalty(long long fp) { fuelPenalty_ = fp; }
@@ -2014,6 +2091,25 @@ public:
 
     Schedule greedyRollout(std::span<const AgentState> start, const DayInfo& day,
                            const std::array<AgentType, MAX_AGENTS>& types) {
+        // GREEDY_NOISE (#1): overload defaulting to member noise (legacy
+        // callers get p=member which runPortfolio sets; anchor p=0).
+        return greedyRolloutN(start, day, types, greedyNoiseP_);
+    }
+
+    double greedyNoiseP_ = 0.0;
+    uint64_t noiseSeed_ = 0x9E3779B97F4A7C15ull;
+
+    Schedule greedyRolloutN(std::span<const AgentState> start, const DayInfo& day,
+                            const std::array<AgentType, MAX_AGENTS>& types,
+                            double greedyNoiseP) {
+        // GREEDY_NOISE env resolution: GREEDY_NOISE=p (fraction) sets p for
+        // this rollout; runPortfolio overrides per-restart with {0,.1,.2,.35}
+        // table when GREEDY_NOISE_SWEEP=1. Legacy callers: p=0.
+        static const double envP = []() {
+            const char* e = getenv("GREEDY_NOISE");
+            return e ? atof(e) : 0.0;
+        }();
+        double noiseP_ = greedyNoiseP > 0.0 ? greedyNoiseP : envP;
         int A = (int)start.size();
         Schedule sched;
         sched.clear(A);
@@ -2021,11 +2117,26 @@ public:
          std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
          int graceMeetCnt = 0; // GRACE_TOPUP bookings this rollout (telemetry)
          (void)graceMeetCnt;
-        std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
-        std::array<int, MAX_AGENTS> cell{}, fuel{}, t{}, credit{};
-        std::array<bool, MAX_AGENTS> done{};
-         std::array<BitBoard, MAX_AGENTS> seen{};
-         std::array<int, MAX_CELLS> contested{0}; // congestion penalty per cell
+         std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
+         std::array<int, MAX_AGENTS> cell{}, fuel{}, t{}, credit{};
+         std::array<bool, MAX_AGENTS> done{};
+          std::array<BitBoard, MAX_AGENTS> seen{};
+          std::array<int, MAX_CELLS> contested{0}; // congestion penalty per cell
+         BitBoard unionChains{}; // chains planned by ANY patrol today
+         int nChainsTotal = 0;
+         for (const auto& sp : this->map_->spots)
+             nChainsTotal = std::max(nChainsTotal, sp.chain + 1);
+         // GREEDY_NOISE state (#1): runner-up tracked in the candidate scan.
+         long long bestGain2 = -1; int best2 = -1;
+         // CLUSTER-PHASE SWITCH (strategy check: "cover chains first, THEN
+         // dense-farm nearby for max servings"): while any chain is still
+         // reachable-but-unplanned, a fresh-chain spot within PHASE1_NEAR
+         // steps keeps a small exploration bonus over a same-distance
+         // portions hop; once every reachable chain is planned, drop the
+         // distance-decay on SEEN tier so dense clusters win over sprawl.
+         // Gate CLUSTER_PHASE=0 restores legacy scoring (A/B arm).
+         static const bool clusterPhase = getenv("CLUSTER_PHASE")
+             && atoi(getenv("CLUSTER_PHASE")) == 1;
         for (int a = 0; a < A; ++a) {
             cell[a] = start[a].cell;
             fuel[a] = start[a].fuel;
@@ -2068,6 +2179,19 @@ public:
              if (a < 0) break;
              {
                 int best = -1; long long bestGain = 0;
+                // simple LCG for the skip draw (self-contained; SA rng
+                // untouched). Advanced per selection for stream independence.
+                auto unitNoise = [&]() {
+                    noiseSeed_ = noiseSeed_ * 6364136223846793005ULL + 1442695040888963407ULL;
+                    return (double)((noiseSeed_ >> 11) & 0xFFFFFFFF) / 4294967296.0;
+                };
+                // GREEDY_NOISE tier equality: fresh / daily / portions class
+                auto spotTierOf = [&](int si) {
+                    int ch = spots[si].chain;
+                    if (!this->matchCollected_.test(ch) && !seen[a].test(ch)) return 3;
+                    if (seen[a].test(ch)) return 1;
+                    return 2;
+                };
                 for (int si = 0; si < (int)spots.size(); ++si) {
                     // stocks-aware claiming: a spot yields UP TO maxStock
                     // portions per day (one per agent, stocks decremented by
@@ -2117,7 +2241,12 @@ public:
                         // tier. 1 made revisits nearly free to skip, leaving
                         // stock on the board (h2h: 1660 vs asa 2043 portions
                         // on fuel-tight). Env: SEEN_GAIN tunes it (0=legacy).
-                        gain = seenGain;
+                        // CLUSTER-PHASE: once union coverage is complete (or
+                        // unplanned chains are unreachable from HERE), pump the
+                        // portions tier so dense farm-loops beat sprawling
+                        // far picks — the post-coverage regime is servings-max.
+                        gain = clusterPhase && unionChains.count() >= (size_t)nChainsTotal
+                             ? seenGain * 3 : seenGain;
                     else
                         // known chain, fresh today (criterion 2). late in the
                         // match criterion-1 gains are exhausted — daily-chain
@@ -2138,6 +2267,14 @@ public:
                         for (int k = 0; k < (int)spots.size(); ++k)
                             if (spots[k].cell == cell[a]) { curSpot = k; break; }
                     gain += 400LL * this->viaCount(curSpot, si);
+                    // P-3: staleness premium — cold spots pull harder.
+                    // Gate SPOT_AGE_OFF=1 restores legacy weights (A/B arm).
+                    static const bool ageOff = getenv("SPOT_AGE_OFF")
+                        && atoi(getenv("SPOT_AGE_OFF")) == 1;
+                    if (!ageOff && !this->spotAge_.empty()
+                        && si < (int)this->spotAge_.size()
+                        && this->spotAge_[si] > 0)
+                        gain = gain * (10 + std::min(6, this->spotAge_[si] * 2)) / 10;
                     gain = gain * 1000 / (d + 1);
                     // contest penalty: other patrols heading near this spot
                     gain -= (long long)contested[dst] * 100;
@@ -2147,7 +2284,24 @@ public:
                     // band penalty (scaled into greedy units: wRoadJamRisk of
                     // the eval ÷ 1000 matches gain's ×1000 scaling)
                     gain -= this->forecastPathPenalty(cell[a], dst) / 1000;
-                    if (gain > bestGain) { bestGain = gain; best = si; }
+                    if (gain > bestGain) {
+                        bestGain2 = bestGain; best2 = best; // runner-up trail
+                        bestGain = gain; best = si;
+                    } else if (gain > bestGain2) { bestGain2 = gain; best2 = si; }
+                }
+                // GREEDY_NOISE (#1, P37 skip-nearest port): with probability
+                // p (fixed per rollout, drawn by runPortfolio per restart from
+                // {0,.1,.2,.35}), drop the top candidate and take the runner-up
+                // when it belongs to the SAME tier class (both fresh-chain,
+                // both daily, or both portions). This spreads coverage into
+                // the 2nd ring instead of chaining the nearest cluster — the
+                // documented source of P37's 8.7-step pickup density.
+                // Gate GREEDY_NOISE=0 forces p=0 (A/B arm).
+                if (noiseP_ > 0.0 && best >= 0 && best2 >= 0 && bestGain2 > 0
+                    && spotTierOf(best) == spotTierOf(best2)
+                    && unitNoise() < noiseP_) {
+                    std::swap(best, best2);
+                    std::swap(bestGain, bestGain2);
                 }
                 if (best < 0) {
                     // Exhausted for GOTO — but with a refueler alive, request a
@@ -2314,11 +2468,21 @@ public:
                     // cell cheaply (<=4 steps from the tanker's current planned
                     // cell), book the MEET NOW — a cheap top-up beats a 300-step
                     // round-trip crisis later. Env: GRACE_TOPUP=0 disables.
-                    static const bool graceTop = getenv("GRACE_TOPUP")
-                        ? atoi(getenv("GRACE_TOPUP")) != 0 : true;
+                     static const bool graceTop = getenv("GRACE_TOPUP")
+                         ? atoi(getenv("GRACE_TOPUP")) != 0 : true;
+                    // TANKER-BURDEN BUDGET (ff3e79e8 live A/B: grace cost
+                    // -23 c3/-16 c2 on the tanker-saturated board while
+                    // gaining on tanker-starved ones). Each grace booking
+                    // spends ~8 tanker steps; cap total bookings per day at
+                    // a fraction of the day so crisis duties always keep
+                    // headroom. GRACE_BUDGET=0 disables the cap (old
+                    // unlimited behavior), >0 sets bookings-per-day.
+                    static const int graceBudget = getenv("GRACE_BUDGET")
+                        ? atoi(getenv("GRACE_BUDGET")) : 4;
                     bool graceBooked = false;
                     if (graceTop && hasRefueler(types, A) && !lastDay
-                        && fuel[a] < this->cfg_->F_max / 2) {
+                        && fuel[a] < this->cfg_->F_max / 2
+                        && (graceBudget <= 0 || graceMeetCnt < graceBudget)) {
                         // tanker's dawn cell as proxy for its position (old
                         // worktree has no mid-plan tanker tracker; conservative
                         // — dawn cell IS its station until first duty books).
@@ -2346,6 +2510,7 @@ public:
                 t[a] += d;
                 cell[a] = dst;
                 seen[a].set(spots[best].chain);
+                unionChains.set(spots[best].chain);
                 claimed.set(best);
                 if (best < 128) ++claimedCount[best];
                 claimedBy[a].set(best);

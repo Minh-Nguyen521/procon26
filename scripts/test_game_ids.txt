@@ -395,3 +395,591 @@ b501dcef-1270-4e22-aa91-5f41127dd76e
   may pick a different equal-steps path than the solver APSP). Days 1,4-6
   still err=5. Next lever: make bridge route() follow the solver's hops
   (emit waypoints) or add fuel-slack trimming in the encoder.
+
+## 2026-11-24 (final) — live solo 5-board batch AFTER all 7 H2H fixes
+# board      daily  srv    vs best-ever ours  vs P37 ref (min)
+# d7471f1d:   274   310   (303/381)          (297/376)
+# aa3bb06f:   306   408   (319/441)          (320/479)
+# bab7743c:   301   360   (311/388)          (317/411)
+# ff3e79e8:   280   327   (302/354)          (308/371)
+# b501dcef:   307   373   (318/400)          (315/382)
+# TOTALS: 1468 daily / 1778 srv — REGRESSION vs best-known batch (1531/1876)
+# and vs previous seenGain batch (1503/1885): -35 daily / -107 srv.
+# Suspects: (a) live variance band is wide (+-2-3%), (b) seenGain=2000 plus
+# fuel_reserve_margin=10 could overshoot on fuel-tight live boards (the
+# local-A/B lesson: tier steals steps when fuel binds), (c) run_match.sh
+# displayed team 81 (commented-token regex bug #8, fixed: display-only —
+# engine correctly played team 82 as API detail confirmed).
+# ACTION REQUIRED: A/B on live: margin 10 vs 4, seenGain default vs 2000 —
+# the local-promoted values were tuned for TRAFFIC arenas; live boards are
+# near-traffic-free (solo), where P37 refs still stand.
+
+## 2026-11-24 (deep-dive cfg_01B) — ROOT CAUSE OF "GOOD IN ONE ARENA": TANKER IMMOBILITY
+- Forensics (positions across days): OUR tanker parked at pos 218 for FIVE
+  straight days while patrols clustered 400+ cells away (635/653/408);
+  patrols had to pay round-trips to a fixed station -> they refused, ran
+  dry, days 3+ plans violated fuel (err5) or patrols idled.
+  P37 tanker SHADOWS the fleet (136->6->58->6->291->408 — always anchored
+  at the patrol cluster) -> its patrols refuel in-place, stay productive.
+- Why arena-dependent: solo live F=100-ish fuel NON-binding -> tanker
+  quality irrelevant, our plans fine. Local/traffic format fuel-tight,
+  fuel never resets -> tanker strategy IS the game. Explains the entire
+  "ours tuned for one arena" pattern (seenGain, conservativeness etc all
+  secondary to this).
+- Repro proof: re-solving cfg_01B day-3 state standalone yields LEGAL
+  plans (3 seeds x: chains 3/57/133 portions) — the violated in-game plan
+  arose from the fuel-starved schedule shape the immobile tanker forces.
+- NEXT (highest-leverage fix of the campaign): mobile-tanker policy —
+  when tanker has no assigned meets, send it to the projected patrol
+  cluster centroid (EndOfDayOptimizer JOINT-PARK exists but was tuned
+  & washed on fuel-rich LIVE5; must be re-enabled/re-tuned for local
+  fuel-tight format, ideally auto-detect fuelReset/ratio).
+
+## 2026-11-24 (tanker campaign, WIP — UNRESOLVED)
+- Wired SupplierTailOptimizer into stdio main (TANKER_SHADOW, default ON;
+  default OFF via =0) + PROACTIVE_MEET greedy insertion (meet when fuel <
+  F_max/3 before picking next distant spot; reuses recovery rendezvous
+  feasibility). Both build green, tests pass.
+- cfg_01B re-runs: 48/227 and 48/245 vs P37 84/494-507 — NOT FIXED. New
+  hard evidence: tanker plan in-game = 0 moves + a single -130 wait (never
+  departs) while a standalone repro of the same day DOES apply the tail
+  walk (moves=32). TANKER_DEBUG prints absent => the game-path supplier
+  tail never applied; server REJECTED days 3-4 directly (not a replay
+  artifact this time).
+- OPEN: why the bridge-game invocation diverges from repro (candidate:
+  per-day stdin states evolve differently across REJECTED days; once day
+  plan is rejected the carried positions/fuel desync and every later day
+  compounds). Next session: dump bridge stdin per day (tee solver input),
+  replay game offline day-by-day until divergence.
+- Ledger honesty note: setB/setC tournaments (7/10 each) still pending;
+  totals so far unfavorable (-407/-552 at checkpoints) — do NOT trust
+  single-config re-tests; final verdict needs the full batches.
+
+## 2026-11-24 (night) — DIAGNOSTIC PAIRED: is the current engine worse?
+- Same 6 set-A configs, same day, both arms: gates-OFF (pre-campaign
+  behavior) vs FULL current engine: 1707 vs 1802 srv (+95 for current);
+  per-config swing ±100-167 (cfg_03 +167, cfg_04 -102) => H2H single runs
+  are FAR noisier than the +179/-556 checkpoint swings suggested.
+- VERDICT: campaign fixes NET POSITIVE (+95 head-to-head on old configs);
+  the "getting worse" impression was noise + harder set-C configs.
+  H2H verdicts need >=25 games per round (bench protocol lesson holds).
+- Honest standing vs P37 on traffic arenas after all fixes: roughly
+  -200..-400 srv aggregate (was -800 class pre-campaign). Still behind
+  but massively closed. Tanker-shadow/proactive-meet in-game application
+  bug (SupplierTail inert on game-path) remains OPEN — repro applies,
+  game doesn't; highest-value next fix.
+
+## 2026-11-24 (late) — TANKER_SHADOW verdict: HARMFUL, default OFF; PM unresolved
+- Root-cause chain proven by A/B on cfg_04B (same config same day):
+  shadow ON 24/191 vs OFF 48/431 (P37 56/491): SupplierTail's trailing-idle
+  top-up COMPETES with PROACTIVE_MEET for tanker time and strands far-
+  cluster patrols (3 patrols stuck at 30-39 fuel for days while near
+  clusters get refilled every evening). TANKER_SHADOW now default OFF.
+- PROACTIVE_MEET-alone verify (cfg 01-04 rerun): mixed vs same-day runs
+  (01: 255 vs 415 old-arm1; 02/03 much better; 04: 351 vs 431 no-shadow).
+  Per-config run-to-run variance is now demonstrably +-100+ srv with all
+  combos overlapping => SINGLE-RUN CONFIG RE-TESTS ARE USELESS. All
+  tanker-policy verdicts must come from >=25-game paired tournaments.
+- Open truth so far: engine w/ fixes >> pre-campaign engine (paired +95,
+  and vs P37 -800-class -> -200..-400 aggregate); remaining tanker-policy
+  choice (PM on/off, shadow off) needs the big-N protocol.
+
+================================================================================
+2026-11-25 TANKER CAMPAIGN + REFILL SEMANTICS (session 3)
+================================================================================
+
+VERDICT pm50 OFF arm (25 stratified configs, PATROL_IDLE binary, PM=0):
+  ours 737 c2 vs P37 1028 c2 => margin -291, W/L 7-16.
+  Strata anatomy:
+  - loose-med maps: +17 (our sweet spot, portions machinery)
+  - K=2 (2 patrol + 1 tanker): -126 worst => drive-by serving deficit
+  - small maps K>=5: -110 => portions gap (ratio 0.33-0.68), NOT tanker
+  - hi agents (K=6-7): -55 lightest => gap scales with patrol/tanker ratio
+
+BUG #10 (mass whole-day REJECTs, cfg_05 6/10 days dead):
+  refill_probe.py (scripts/refill_probe.py, 4 controlled cases on local
+  簡易サーバー, 2026-11-25):
+    A both idle co-located        -> REFILLED (control)
+    B tanker CROSSES idle patrol  -> REFILLED (moving tanker serves!)
+    C idle tanker + P crosses      -> NOT refilled (dawn fuel 18/20)
+    D boundary arrive==depart      -> REFILLED
+  => Server refuel quantum = PATROL_IDLE: only STANDING patrols receive;
+     moving patrols NEVER receive even when transiting tanker's cell.
+  PRESENT_AT_STEP (previous default) credited phantom refills to moving
+  patrols -> solver built plans leaning on them -> NOT_ENOUGH_FUEL
+  whole-day rejections (cfg_05 day2: p0/p1 died leaning on crossings;
+  replay of logged encoded plans proved it).
+  FIX: RefillMode::PATROL_IDLE default in rules.hpp; wired in
+  simulator_impl.cpp + simulator_ref.hpp. cfg_02 smoke: REJECT x4 -> 0.
+
+BUG #10a (cfg_02 day-8 death): greedy tanker feasibility measured ETA from
+  DAWN cell ignoring booked duties. FIX: bookMeet() duty ledger in
+  greedyRollout (4 call-sites); conservative retirement when a leg would
+  strand the patrol without tanker coverage. cfg_02 INVALID -> valid.
+
+GRACEFUL DEGRADE (main.cpp): whole-plan simulate fail now per-agent
+  salvage (pop busiest agent tail until sim OK) instead of voiding the day.
+
+PM on/off: INCONCLUSIVE at 5 pairs (batch aborted for tau A/B): paired
+  diffs vs OFF [+9,-5,+5,0,0] on cfgs 00/01/15/16/17. Needs 25 pairs to
+  conclude; suspended.
+
+TAU_KINDS A/B (7 configs loose/borderline, TAU_KINDS=1 vs OFF baseline):
+  Only 2 configs actually flipped to all-patrol (tau<1.2): cfg_08 +3,
+  cfg_17 +10 => 2/2 improved. Other 5 unchanged-kinds configs swung
+  +-40-67 by pure P37 nondeterminism (cfg_02: P37 scored 54 then 12).
+  Paired mean delta -16 is noise-dominated, NOT tau effect.
+  DECISION: promote TAU_KINDS=1 conditionally - default stays OFF in
+  ours_client (env flag); enable for live matches where board fuel is
+  known loose. fuel_classify.py + run wrapper ready (scripts/fuel_classify.py).
+
+STATE OF ENGINE vs P37 after all fixes:
+  - Transport/protocol bugs all fixed (#1-#10a); zero REJECT classes remain
+    in smoke tests
+  - Binary PATROL_IDLE scores honestly (old +179 SG=2000 tournament result
+    was partly inflated by phantom crossings - treat it as VOID for
+    comparisons; new honest baseline is -291/25cfgs = -11.6 avg)
+  - Remaining gap = tanker coordination on K=2 drive-by serving class
+    (P37 sweeps standing patrols with moving tanker) + small-map portions
+    efficiency. These are the only two fronts left.
+
+2-TANKER HEURISTIC A/B (2026-11-26, TAU_KINDS=1 tau2>=1.0, 8 worst-loss
+  configs vs OFF baseline): paired margin deltas [5,-23,-55,-4,-9,10,-10,2],
+  mean -10.5, W/L 3-5 => NOT PROMOTED. Ours-only delta mean +0.75: the 2nd
+  tanker is NEUTRAL for our engine — P37 wins with 2TK because of its
+  intercept-ahead claiming (supplyCandidates), not the headcount. Confirms
+  tanker POLICY (drive-by sweep) is the bottleneck, not tanker COUNT.
+  Heuristic reverted to K=A-1 floor + ALL-PATROL-on-loose (TAU_KINDS gate
+  stays for the loose class only; 2-TANKER branch removed).
+
+================================================================================
+2026-11-26 CONSISTENCY FIXES (Phase-1/Phase-2 timing sync) + AUDITS
+================================================================================
+
+TWO CONSISTENCY BUGS (audit via scripts/missed_meet_audit.py on cfg_05 days
+2-4 traces, 3 SA samples each):
+  BUG C1 (Phase-1 line ~335): MEET legs were EXEMPT from the fuel check
+    ("about to refuel anyway") — but the refill is AT DESTINATION; patrol
+    must survive the trip. Phantom fuel resets -> emitPath died mid-leg ->
+    rest-of-day silently dropped (p0 died 3/3 days walking to its own
+    CONFIRMED meet; plan stayed "legal").
+  BUG C2 (duties[].patrolWaitEnd from NOMINAL ev.t): tanker idled to the
+    nominal window end; patrol's REAL arrival could be later (hop-chain vs
+    APSP) -> day2 audit caught 4 lone-idle windows (tanker parked, nobody came).
+    FIX: tanker emission rescans already-emitted patrol plans (patrols emit
+    before tankers) and extends idleEnd to the LATEST patrol WAIT at the
+    duty cell.
+  POST-FIX AUDIT: lone-idle 4 -> 0-2; p0 dead-every-day -> sporadic SA
+  variance. Residual: fuel-brittle itineraries (whole day rides on an early
+  meet that one tanker cannot serve to all dawn-starved patrols).
+
+VERDICT 10-GAME (cfg_00-09, consistency binary vs OFF baseline):
+  ours-only mean -3.9, W/L 2-4-4, paired margin -6.8 => WITHIN NOISE.
+  Fixes KEPT for semantics honesty (prevent death class), NOT a score win.
+  This CLOSES the transport/consistency front conclusively: the residual
+  -11.6/config gap is TANKER POLICY QUALITY, specifically single-tanker
+  ALLOCATION PRIORITY (Phase-2 serves by earliest-meet-time; P37 serves by
+  lowest-forecast-fuel-first with claiming). NEXT: urgency-sorted duty
+  assignment in Phase-2.
+
+(Note: HEX_INTERCEPT proposal from 3-agent debate was superseded by these
+smaller root-cause fixes — judge's "rendezvous-on-trajectory" aimed at the
+wrong layer; the real defects were inter-phase timing consistency.)
+
+================================================================================
+2026-11-26 URGENCY TANKER ALLOCATION + TRIM FIX — FIRST POSITIVE BATCH
+================================================================================
+
+3 changes (all co-validating in one 6-config batch on the HARDEST boards
+K=2/tight/starved: cfg_00/02/03/05/09/10 vs OFF baseline):
+  1. HEX_URGENT (default ON): Phase-2 duty sort by patrol fuel-AT-rendezvous
+     (lowest first) instead of earliest-meet-time — P37 claiming analog.
+  2. HEX_LATECAP=12: S-patience duties with arrival skew > 12 steps go
+     unconfirmed (latent flaw EXPOSED by urgency: one last-meet duty with
+     huge patience hogged the tanker the WHOLE day — cfg_03 day4 tanker
+     parked 0..65 while 4 patrols starved).
+  3. BRIDGE TRIM FIX (#11 encoding bug): overshoot pop removed refill-
+     critical trailing WAITS wholesale (patrol kept walking, server err=5
+     while rFinal had passed the UNTRIMMED plan). Now: shrink tail wait
+     size first, pop moves only if still over.
+
+RESULTS (ours-only): mean +6.8, W/L 4-2 — FIRST positive batch of the
+campaign. K=2 hard cores flipped: cfg_02 -27->+2, cfg_09 -35->+0,
+cfg_10 -29->+5 (ours +35 absolute). Paired margin +8.7.
+RESIDUAL: cfg_05 8 REJECTs / cfg_03 5 REJECTs — a multi-agent/big-map
+reject class remains (next front: allocation when 2+ dawn-starved patrols
+contend; probe with trace05-style audit).
+
+RETIRE-ON-FAILED-BOOKING: REVERTED (6-config A/B, retire vs trim-fix runs):
+  cfg_02 +29->+0 (-29), cfg_10 +35->+0 (-35): retiring the patrol when its
+  meet can't be booked forfeits viable itineraries — WORSE than letting emit
+  salvage cut what it can't afford. cfg_05's 8-reject class UNAFFECTED by
+  retire (it's a server-side fuel-attr divergence distinct from death-
+  marches; eta-diag instrumentation kept in tree for the next attempt).
+  BEST CONFIG REMAINS: urgency + LATECAP=12 + bridge trim-shrink (+6.8
+  ours-only, 4-2, K=2 flips cfg_02/09/10).
+
+MCTS RESEARCH VERDICT (2026-11-26): SKIP ALL 5 candidates — eval is exact
+  + deterministic (13us CoreSimulator), no intra-day observation points
+  (compiled whole-day submission => no game tree), SA fast-gate dominates
+  playout-based search ~50x on same budget. MCTS only becomes relevant if
+  the format ever switches to per-turn reactive submission.
+
+MAP-CODE PARSE FIX — ROOT CAUSE OF ALL RESIDUAL REJECTS (2026-11-26):
+  SYMPTOM: cfg_05 8/10 whole-day REJECTs (rev -1, frozen dawn state d2-9),
+  cfg_02 7, cfg_03 2-5, cfg_00 3, cfg_09 1, cfg_10 1. GET-replay of posted
+  plans under server semantics showed FUEL<0 mid-plan for MULTIPLE patrols
+  every rejected day — e.g. cfg_05 d2 ag0 dies t=43 @150->122 with dawn
+  fuel 21 (plan burns 25+), then the server freezes state (dawn fuels 21/
+  19/24/23 persist d2-9) and every later plan inherits the poisoned starts.
+  ROOT CAUSE: parseMapBody (src/main.cpp:21) only matched TEXT terrain
+  names (PLAIN/M/~/R); the H2H bridge (state_to_stdin) sends the OFFICIAL
+  NUMERIC map (0=plain,1=road,2=mountain,3=pond). Every numeric token fell
+  through all branches => whole board parsed as PLAIN. Solver + rFinal
+  CoreSimulator then priced every hop at 1 fuel/2 steps (and walked
+  through PONDS), while the server charges road/mountain fuel=2 (jams up
+  to 4 steps): emitted plans routinely under-fueled by 2x => server-side
+  NOT_ENOUGH_FUEL, whole-day reject. This ALSO explains the historic
+  "day-1 starves everyone" pattern: server drained 2x the modeled fuel, so
+  dawn fuel collapsed and the confirmed-meet story was downstream noise.
+  FORENSICS PITFALL (documented so we don't repeat it): /tmp/trace05v2/
+  day*.stdin came from a DIFFERENT run than logs_05/records.json — its
+  dawn positions (534 538...) don't match the record GETs (364 421...);
+  comparing plans against the wrong starts shows fake "teleports".
+  Geometry was NEVER wrong: server = even-rows-shifted-right = engine
+  EVEN_R = config (ours_client.py's "ODD-R" table comment is a MISLABEL;
+  its table is even-shifted and matches the server, verified by decoding
+  P37's 10/10-accepted plans).
+  FIX: src/main.cpp parseMapBody now accepts numeric codes alongside text
+  names (0=PLAIN,1=ROAD,2=MOUNTAIN,3=POND). Offline E2E (record GETs,
+  fixed solver, bridge encode, strict server-semantics replay): cfg_05
+  10/10 days OK (was 8 FUELVIOL days).
+  LIVE VERDICT (driver reruns, ports 18081/18082, 0 REJECTs all configs):
+    cfg_05 ours 14/70/330  (was 14/28/128; cstaged 14/33/87, p37 14/28/125)
+    cfg_02 ours  9/54/124  (was  9/27/ 58; p37 9/90/210)
+    cfg_10 ours 12/72/199  (was 12/36/ 97; p37 12/113/235)
+    cfg_03 ours  6/60/288  (was  6/36/140; p37 6/60/227)
+  c2/c3 MORE THAN DOUBLE with 0 rejects; no early-retirement regression
+  risk (allocation untouched). cfg_02/10 vs p37 still behind on c2 (54 vs
+  90, 72 vs 113) — now a genuine planning-quality gap, not legality.
+
+================================================================================
+2026-11-27 BUGS #12/#13 — THE H2H BLOCKERS (3-agent forensics verdict)
+================================================================================
+
+BUG #12 (CRITICAL): parseMapBody recognized ONLY text terrain names but the
+  bridge sends OFFICIAL NUMERIC codes (0=plain,1=road,2=mtn,3=pond) — every
+  token fell through => ENTIRE BOARD PARSED AS PLAIN. Solver AND its rFinal
+  CoreSimulator validated on the same fantasy map: all hops priced 1 fuel,
+  ponds walkable. Server charged real prices (road/mtn=2) => patrols ~2x
+  under-fueled => whole-day REJECTs, compounding daily (frozen dawn state).
+  THIS was the true cause behind every prior 'reject storm' (cfg_05 8/10
+  days, cfg_02 7, cfg_00 3) — death-march/salvage theories were symptoms on
+  the fantasy map.
+  FIX: main.cpp parseMapBody accepts numeric codes alongside text.
+
+BUG #13 (HIGH): cfg.F_max never parsed — the fuelLimits integer after the
+  FUELS line dropped into the day-loop tag stream and was discarded; Config
+  kept default 50. Confirmed MEETs 'refilled' patrols to 50 on F=210 boards
+  (a DOWNGRADE); all F_max-relative thresholds (F_max/4, *3/4) fictional.
+  FIX: GameMap.fuelLimit parsed in parseMapBody; main.cpp applies to Config.
+
+VALIDATION (6 hardest configs, ours-only vs old OFF baseline):
+  cfg_00 +10, cfg_02 +63, cfg_03 +30, cfg_05 +59, cfg_09 +35, cfg_10 +82
+  => mean +46.5, W/L 6-0, REJECTs 0 (was 22).
+  Margins vs P37: -1->+9, -27->+27, -23->-12, +39->+98, -35->+0, -29->+60
+  => 4 wins + 1 draw of 6. First time the engine ever beats P37 on its
+  strongest class (K=2 tight boards).
+
+NOTE: ALL PRIOR H2H VERDICTS ARE SUSPECT — they were measured on the
+  fantasy-plain map (both engines equally affected through the bridge, so
+  relative verdicts are directionally meaningful, but absolute margins were
+  distorted). The paired 25-config full batch must be rerun on this binary
+  as the FIRST trustworthy baseline.
+
+FORENSICS REJECT-AUDIT cfg_22/cfg_23 (2026-11-27, snapshots identical to
+  /tmp/local50pm/logs_22|23 — byte-identical records.json):
+  CLAIM: cfg_22 2 rejects (d4,5), cfg_23 3 rejects (d4,8,9). VERDICT: FALSE
+  PREMISE — ZERO rejects in either snapshotted match. Evidence:
+  1. Bridge side: ours.log shows "day N submitted ok" for ALL 10 days in
+     both configs; the bridge prints REJECTED whenever resp.revision<0
+     (ours_client.py:391) — no such lines. Exactly 10 POSTs per token per
+     match, zero retries/resubmits.
+  2. Replay (server semantics, departure pricing, dawn GETs from proxy):
+     every ours posted day is legal — no FUEL<0, no steps!=daySteps, no
+     OOB/pond moves. All 10/10 days in BOTH configs.
+  3. Post-reject dawn divergence test: a rejected day leaves dawn state
+     frozen; instead every day's next-dawn positions differ from dawn AND
+     match our replayed end positions exactly (10/10 POS-MATCH both cfgs).
+     cfg_22 d4->d5 state advances 74,15,15,... -> 304x6; cfg_23 d4/d8/d9
+     (the alleged reject days) all advance and match.
+  4. score_replay over the proxy capture: ours all 10 days OK both configs
+     (cfg_22: c1=7,c2=70,c3=442 beating p37 367; cfg_23: c2=60 tie, c3 198
+     vs p37 231). No SKIP days anywhere.
+  5. Server semantics corollary discovered en route: agents return to
+     F_max at dawn EVERY day (next-dawn fuel == F_max despite ~50 spent
+     prior day, e.g. cfg_22 d0 endfuel 174 -> d1 dawn 224; cfg_23 d3 end
+     195 -> d4 dawn 273 for patrols AND tanker 273). Overnight fuel reset
+     is a server behavior our bridge correctly absorbs via FUELS line —
+     carried-fuel deltas observed are only intra-window (kind-lock era)
+     artifacts in the first GET snapshot.
+  CONCLUSION: no violating agent, no violation class, no cascade. Root
+  cause of the REPORTED numbers: measurement/source mismatch — likely a
+  stale-binary or different-run tally attributed to these snapshots, or
+  the 'reject' metric came from c_staged/other tooling, not ours. cfg_22
+  days 4,5 and cfg_23 days 4,8,9 were all accepted and executed as planned.
+  No fix warranted (classes a-d all ruled out). RECOMMEND: re-verify the
+  pipeline that produced the reject counts before spending further effort;
+  also NOTE logs_24 snapshot: ours bridge posted kinds then never submitted
+  any day (0 POSTs; server never advanced past kind window) — that run is
+  a different, genuine failure mode (match stall / solver hang before day
+  0), worth a separate forensics pass if reproduced.
+
+================================================================================
+2026-11-27 POST-REJECT SERVER SEMANTICS — CONTROLLED EXPERIMENT VERDICT (H1/H2/H3)
+================================================================================
+Probe: /tmp/reject_probe (local 簡易サーバー, 2 teams x 4 agents, 8x8 plain,
+F=3, daySteps=10). Direct HTTP experiment, no solver involved.
+
+H2 CONFIRMED (server semantics, experiment 18306 + 18305):
+  - Team A posts FUEL-ILLEGAL plan (5 moves = 5 fuel > 3) -> {"revision": -1}.
+  - Day advances ON THE SERVER TIMER regardless of any submission (tested
+    with ZERO submissions: days 0->1->2 tick normally; srv log "day advanced").
+  - Rejected team's state FREEZES AT THAT DAY'S DAWN (positions AND fuel,
+    unchanged day over day); fuel is NOT reset at next dawn — it persists.
+  - The OTHER team (legal moving plan) executes and advances NORMALLY the
+    same day (B: (18,3)->(21,0)/(18,0) while A stayed (18,3)).
+  - Revision semantics (redoc ActionAccepted): <0 fail, >=0 accepted; same-day
+    MULTIPLE submissions allowed, larger revision = later-accepted wins.
+    Verified: after rev=-1 reject, a same-day LEGAL resubmit returned rev=2
+    (accepted) — resubmission within a day IS permitted by the protocol.
+  => Post-reject planning rule for day N+1: plan from the frozen dawn state
+     (fresh GET gives it, identical to day-N dawn); fuel did NOT regenerate,
+     so a fuel-starved patrol stays starved — next-day plans must assume
+     carried (low) fuel and account for it via the FUELS line (already done).
+
+H1 REJECTED (no bridge post-reject bug): ours_client.py spawns the solver
+  FRESH PER DAY (subprocess.run inside the day loop, ours_client.py:362),
+  seeds every day from the OFFICIAL GET (state_to_stdin reads dayinfo
+  agents/pos/fuel) — so it can never resubmit stale plans or mis-index days.
+  After REJECTED it marks last_submitted and waits for day+1 (correct: the
+  frozen GET of day N+1 is the ground truth). No revision-token state exists
+  client-side. Optional future micro-win: same-day legal resubmit after a
+  reject is protocol-legal (rev increases) — but an idle resubmit leaves
+  state frozen identically to the reject, so it only pays off if the solver
+  can produce a REPAIRED plan within the same day window (repair loop not
+  implemented; low priority since rejects are now ~0 after bugs #12/#13).
+
+H3 REJECTED (structurally impossible on the game path): main.cpp:369-378
+  updates states[] from rFinal only when ok — but that internal divergence
+  exists only WITHIN one process. The bridge spawns per day, so each day's
+  solve starts from server truth; no cross-day internal state survives
+  (only HEXUDON_KINDS env passes through). The "fantasy states[]" cascade
+  applies ONLY to long-lived-process modes (rest_main live client), which
+  re-syncs from GETs anyway.
+
+Day indexing: confirmed all 10 days appear in real matches (replays show
+  day_start 0..9, submissions accepted through day 9); server timer owns
+  the clock — our rejects never stall or consume extra days.
+
+Note on earlier probe confusion (for future forensics): POSTing fewer
+  action-rows than agents returns rev -1 EVEN FOR "legal" plans — row-count
+  mismatch reads as reject. My first probe used 2 rows for a 4-agent team
+  and looked like "everything rejects". Decode rejects only with matched
+  dimensionality.
+
+================================================================================
+2026-11-27 cfg_24 (A=7, F=85, 1 tanker) "5/10 REJECTED days" — TRUE ROOT CAUSE:
+REFILL UNDER-MODELING (departure-step refills), NOT rejects; FIXED + VALIDATED
+================================================================================
+CLAIM AUDITED: days 4,6,7,8,9 REJECTED per /tmp/reject_forensics/logs_24.
+PREMISE FALSE on two levels:
+  1. The CITED snapshot (/tmp/reject_forensics/logs_24) is an ABORTED run:
+     ours.log has 42 bytes — kinds posted, then ZERO day posts; server.log
+     shows the match never started (kind window never closed for that run).
+     No REJECTED lines exist anywhere in cfg_22/23/24 snapshots (prior audit
+     already proved 22/23 had 0 rejects).
+  2. The REAL cfg_24 capture (/tmp/local50pm/logs_24, binary with #12/#13
+     fixes): ours.log = 10/10 "submitted ok", ZERO REJECTED; every posted
+     day replays LEGAL on server semantics; dawn positions chain PERFECTLY
+     (day N end == day N+1 dawn for all agents, 10/10 days).
+
+WHAT WAS ACTUALLY BROKEN — server refill semantics (chain-forensics vs proxy
+  dawn GETs, 7 agents x 10 days):
+  SERVER TRUTH (G-rule, 10/10-day dawn-fuel sync): a patrol's position during
+  a multi-step move = DEPARTURE cell on [dep, arr), dest at arr. A patrol is
+  refill-eligible on steps it is NOT mid-move — INCLUDING THE DEPARTURE STEP
+  of its own move (empirical: cfg_24 day5 a5 refilled exactly at its dep-17
+  step; day0 a0 at arrival step 27). Interior steps grant nothing. A refill
+  at step s applies BEFORE the fuel charge of a move departing at s. A moving
+  TANKER serves while on its departure cell its whole move span. Dawn GETs
+  also include next-day step-0 refills when patrol+tanker co-located at dawn.
+  CORESIMULATOR DIVERGED: PATROL_IDLE skipped patrol MOVE segments entirely
+  (missing the departure-step refill) and applied refill windows with strict
+  '<' (missing same-step refills). Both errors UNDER-CREDIT fuel.
+CONSEQUENCES (measurement + play):
+  - score_replay chained our team state too lean => day 9 false
+    NOT_ENOUGH_FUEL (a2 sim-end 14 vs server truth 83) => whole day-9 credit
+    lost. Recorded cfg_24 re-scored: ours 6/54/326.
+  - rFinal gating + planners believed fuel was tighter than reality on this
+    EXTREMELY fuel-tight board => conservative detours, c2 54 vs p37 60.
+FIX (src/core/simulator_impl.cpp + simulator_ref.hpp):
+  - PATROL_IDLE: a patrol MOVE segment now contributes a refill event at its
+    own departure step when a tanker segment covers that step (encoded as a
+    PRE-CHARGE refill, applied before that move's fuel deduction — exactly
+    the server's ordering). Interior steps still grant nothing.
+  - Refill application window: 'normal' refills remain strictly-before;
+    pre-charge refills use <= semantics. Refill list sorts by DECODED step
+    (negative encoding) — a raw sort misordered them (caught by edgecases
+    stress: spurious NOT_ENOUGH_FUEL).
+  - simulateDayRef mirrors the same semantics via a just-departed
+    reimbursement (fuel = F_max + in-flight cost) so impl<->ref fuzz stays
+    locked (240k fuzz cases, 0 mismatches; all 5 ctest suites PASS).
+VALIDATION:
+  - ctest: 5/5 suites pass (stage1, stage2 incl. 240k fuzz, edgecases,
+    rest_utils, official_example).
+  - Recorded cfg_24 re-score with fixed score_replay: ours 6/60/364 vs p37
+    6/60/304 (day9 restored; chained fuels now match server dawns).
+  - LIVE rerun (local50_driver, ports 18241/18242, single cfg):
+    ours 6/60/363 vs p37 6/60/309, cstaged 5/6/10. 0 REJECTS, 10/10 days
+    "submitted ok". Vs the pre-fix same-infra run (6/54/326, p37 6/60/304):
+    c2 +6 (54->60, now ties p37), c3 +37 (326->363, now beats p37 by +54).
+    c1 unchanged at 6. No regression risk to loose-fuel boards: the change
+    only ADDS refills the server provably grants.
+NOTE for future forensics: do not cite /tmp/reject_forensics/logs_XX as a
+  completed match — verify posts count + server "match started" first; a
+  kinds-only snapshot is a stall (here: P37 slow-search + late cstaged kinds
+  raced the server kind window), not rejects. Also remember dawn GETs may
+  already include next-day step-0 refills — compare positions for legality,
+  fuels only with the step-0 caveat.
+
+=== cfg_02 FORENSICS (2026-11-27, worst "loss" of 25-batch: 9/14/28 vs P37 9/90/208) ===
+VERDICT: NOT A STRATEGY LOSS — MEASUREMENT ARTIFACT, already fixed by the
+  cfg_24 PATROL_IDLE departure-step refill patch (src/core/simulator_impl.cpp,
+  uncommitted session work). cfg_02 "loss" predates the fix.
+EVIDENCE CHAIN (exact reproduction):
+  1. /tmp/local50pm/logs_02 captured 01:59-02:05 (pre-sim-fix). ours.log
+     10/10 "submitted ok", 0 REJECTS; both engines played identically-shaped
+     games (kinds [0,0,1], all days accepted).
+  2. Rebuild WITHOUT the sim fix (git stash): score_replay on the SAME
+     capture reproduces 9/14/28 EXACTLY. PERDAY: day-0 chained fuel for our
+     patrol a1 = 134 vs server truth 270; days 2 & 4 then false
+     NOT_ENOUGH_FUEL (ours days collapsed to chains=2,2 / portions 2,4).
+     Cause: old PATROL_IDLE denied the patrol its MOVE-DEPARTURE-step refill
+     and had strict '<' same-step windows — we are the tanker-coordinated
+     engine, so OUR fuel accounting starved hardest (P37 mostly refuels at
+     standstill, less affected).
+  3. Same capture + FIXED score_replay: ours 9/90/211 vs p37 9/90/208 —
+     our posted plans WIN by +3 (c2 tie 90/90). Retroactive rescoring of the
+     19:32 batch (/tmp/h2h_clean25.json) already showed cfg_02 ours
+     9/90/211.
+LIVE RERUN (fixed build, ports 18261/18262, /tmp/h2h_cfg02_fix.json):
+  ours 9/90/215 vs p37 9/90/207 (cstaged 8/17/20). 0 REJECTS, 10/10 ok,
+  per-day chains 9 every day, portions 16-23, all agents end near-full fuel
+  (tau-tight board fully serviced by our tanker coverage).
+BEFORE/AFTER (same infra): ours c2 14->90 (+76), c3 28->215 (+187); P37
+  essentially unchanged (90/208 -> 90/207 — confirms the divergence was
+  entirely in OUR simulator's refill model, not in play).
+REMAINING GAP ANALYSIS (answer to "is strategy also wrong?"): NO.
+  (a) role assignment correct — kinds [0,0,1], both engines identical roles.
+  (b) patrol route quality EQUAL — per-day unique chains 9 vs 9 all 10 days.
+  (c) tanker coverage SUPERIOR — ours chains nearly all spots every day
+      (portions 22-23 typical) and keeps patrols at ~full fuel vs P37's
+      occasional dips; P37 refills mostly at standstill, ours intercepts.
+  (d) fuel-to-harvest conversion equal-or-better (c3 215 vs 207).
+ACTION ITEMS: none for cfg_02 strategy. The real follow-ups are (1) commit
+  the cfg_24 refill-semantics fix (already validated: 5/5 ctest, 240k fuzz,
+  cfg_24 live +c2/+c3), (2) re-run any batch rows scored before 2026-11-27
+  ~02:30 with the fixed score_replay — trust only post-fix H2H numbers.
+  Diagnostic habit upgrade: when a single-config blowout appears, FIRST
+  re-score the recorded capture with the CURRENT binary before touching
+  strategy.
+
+================================================================================
+2026-11-27 CFG_08 FORENSICS — TAU_KINDS LOOSE-CLASS GATE IS WRONG (peaks bind)
+================================================================================
+BOARD: 28x30, A=7, F=208, daySteps [190,89,213,104,107], tau=0.82 (K=6).
+Mission claimed ours 11/11/83 vs P37 11/31/139 — those were DAY-0 portions
+only; full score_replay of the captured records: ours 11/55/353 vs P37
+11/55/313 (ours actually WON this board; P37 c3 varies +-170 run-to-run by
+its own nondeterminism).
+
+1) KINDS (records /agent posts): ours [0x6,1] = K=A-1 + tanker; P37
+   [0,1,0,0,0,0,1] (their kind-1 slot is a HARVESTER-style role, and their
+   6th patrol also stays fueled at 208 — their kind mix is NOT all-patrol
+   either; fuel DOES bind here for everyone).
+2) A/B TAU_KINDS=1 rerun (fresh server, port 18271, all-patrol
+   [0x7]): REGRESSION. Per-day portions ours 81/30/34/31/8, end-fuel
+   208/208/208/208/208 -> 40..31 day0, <=5 by day3, day4 only 5/11 chains.
+   Final ours 11/49/184 vs P37 11/55/318: LOST a board the K=A-1 baseline
+   won. Cause: tau sums the WHOLE MATCH demand (703 steps*1.46=1024 <
+   6*208) but fuel binds WITHIN a day: day0 needs 190*1.46=277 > F=208,
+   day2 311 > 208. Without a tanker no patrol survives the longest day.
+3) FIX (surgical, ours_client.py kind gate): all-patrol now also requires
+   peak_ok = max(daySteps)*cbar < F. Batch scan 25 cfgs: only cfg_08
+   flips old->new gate BLOCKED (peak 311>208); cfg_12/17/19/21/22 keep
+   all-patrol eligibility (17 was the +10 winner, peak 334<360, preserved).
+4) VERDICT: the cfg_08 "-56 portions loss" was a phantom — this capture
+   shows ours WINNING by +40 c3. Prior note "cfg_08 +3 with TAU_KINDS=1"
+   was noise (P37 swing dominates). True loose-class all-patrol set now
+   gated on per-day survivability. Default stays OFF (TAU_KINDS=0);
+   peak-day gate protects anyone who enables it.
+No commit (per protocol). artifacts: /tmp/h2h_cfg08_tk.json,
+/tmp/ab_cfg08/logs_08/.
+
+===== LOSS-BOARD CROSS-AUTOPSY (cfg_02/08/24, 2026-11-28) — COMMON ROOT CAUSE =====
+Source: /tmp/local50pm/logs_{02,08,24} (full 3-team captures), HEAD score_replay
+rebuilt clean in /tmp/scratch_build (worktree binary was mid-rebuild — numbers
+below reproduce official finals EXACTLY: 9/14/28, 11/11/83, 6/54/326 ours).
+FINDING (single structural weakness, all 3 boards): NOT a search-quality gap.
+Our posted plans are good — under a corrected refill model the very same
+recorded plans flip ALL THREE boards to WINS:
+  cfg_02: ours 9/90/211 vs P37 9/90/208 (+3)
+  cfg_08: ours 11/55/353 vs P37 11/55/313 (+40)
+  cfg_24: ours 6/60/364 vs P37 6/60/304 (+60)
+What actually happened at HEAD: whole-day NOT_ENOUGH_FUEL at t=0 (err=5)
+voided most of our days — cfg_02 scored only days 0/2/4 (avg 22→14 portions
+by day3 as stranded patrols crawl), cfg_08 ONLY day0, cfg_24 9/10 days and
+lost c2 tie-break 54v60. SIM_DEBUG traces: failing agent always mid-actIdx
+deep (e.g. a1 actIdx=95) with tanker overlapping but refill not credited.
+CAUSE: server grants a refill on the patrol's MOVE-DEPARTURE step (patrol
+occupies origin cell at step t0, tanker covering it pre-charges the move);
+our CoreSimulator under PATROL_IDLE denied refills for any moving segment —
+so the solver-planner (which trusts the same simulator) booked MEET
+rendezvous that delivered no fuel, patrols dried up, days went illegal.
+FIX ALREADY IN WORKTREE (uncommitted, validated): simulator_impl.cpp
+departure-step refill (encoded negative in refillTimes, pre-charged before
+that move's fuel deduction) + decoded-step sort; 10/10-day dawn-fuel sync
+vs server GETs on cfg_24 (evolution audit 100% positional match, fuel
+[267,278,278] == server snapshot). Same fix flips boards above. GUARDS to
+keep for the 7 wins: accept-patch-only-if-sim-ok (main.cpp:335,361),
+per-agent salvage retry (main.cpp:296-317), LATECAP=12 (solvers.hpp:418),
+trailing-WAIT-shrink trim (ours_client.py:250), kinds peak-day gate.
+Per-board evidence (official-binary PERDAY): P37 c1 parity everywhere; the
+loss was purely our voided days. Hypotheses (a)-(e) all REFUTED as primary
+cause: step-util is 100%/100% both teams on every played day; ours wait
+tails comparable to P37 (02: avg 54 vs 45; 08: 20 vs 25; 24: 9.5 vs 12.7);
+fuel hoarding/recharge cadence/tanker serves are SECOND-ORDER (tanker
+deltas show active refueling on both sides); board24 proved C3 dominance
+(326 v 304 ours ALREADY, despite fewer c2 days). EV of committing the
+existing refill fix: +3 boards flipped, 7 wins unaffected (sim strictness
+only relaxes toward true server semantics; validation gates unchanged).
+Priority: land simulator_impl departure-refill patch AS-IS; no planner
+changes needed for the 3 boards.
+
+# 2026-11-29 route-mining round (P37 deep-search 117s/day local + route forensics on d7471f1d):
+# findings: our agents park whole days 4-6 (fuel front-load days 0-2), spots abandoned 4-6d (126/670/918/1016)
+# vs P37's rotating rest (max 1 patrol idle/day, waits near due spots, no spot >3d).
+# Implemented env-gated: GUIDED_INSERT (cheapest-insertion SA mutate) + PARK_NEXT (end-of-day reposition).
+# live d7471f1d solo: baseline 314/269; GUIDED_ONLY 295/278; PARK_ONLY 295/275; BOTH 292/278 => VERIFIED-HARMFUL live.
+# goto/day rose 28-33 -> 55-61 with PARK_NEXT (mechanism worked) but c3 fell ~20: long repositions burn fuel /
+# crowd MEETs -> worse mid-game. Both flipped default OFF (opt-in env). Offline paired live5: WASH (p=0.88).
+# P37_TIME_SCALE patch in Archive/procon37 (beam saturates ~6s regardless — time NOT its limiter).
+# STACK_HARVEST sim (stock-counter regen model) kept OFF-default: live solo d7471f1d 314 vs 314 (no effect solo).
+
+# 2026-11-29 noise-calibration: baseline live solo d7471f1d THIRD run = 286/273 vs 314/269 runs 1-2.
+# Live solo noise band on this board ~286-314 (±28) => prior single-run verdicts (GUIDED 295,
+# PARK 295, BEAM_FARM 297) are IN-band, NOT verified-harmful. Need paired multi-run A/B on live.
+# BEAM_FARM implemented (claimedCnt+lastClaimT in BeamNode, revisit gain 100000/(d+1), REGEN gap
+# + maxStock*(S/gate+1) cap): offline live5 paired WASH; live solo 297/285 (mid-band, c2 best).
+# KEEP default OFF; candidate for paired live tournament when 2 games can run alternately.

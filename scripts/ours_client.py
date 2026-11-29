@@ -10,7 +10,7 @@ Usage: ours_client.py --base-url http://127.0.0.1:8080 --token token-ours
                        --solver build-cmake/hexudon_solver --config config.json
 """
 
-import argparse, json, subprocess, sys, time, urllib.request, urllib.error
+import argparse, json, os, subprocess, sys, time, urllib.request, urllib.error
 
 # Official-server direction tables (probed Nov-22 on the simplified
 # procon-server): 0=top-left, 1=top-right, 2=right, 3=bottom-right,
@@ -239,14 +239,29 @@ def plan_to_official(setting, plan, dayinfo):
         if rem > 0:
             acts.append(-rem)
         elif rem < 0:
-            # Over-budget defense (game-00 forensics: days 2/4 REJECTED
-            # wholesale -> zero portions those days; cause: cost-model drift
-            # between solver APSP and this bridge's Dijkstra + live traffic
-            # updates). Pop actions from the tail using their recorded costs
-            # until the plan fits, then pad the remainder with a wait. Losing
-            # the tail of one agent's route beats losing the WHOLE DAY for
-            # all agents (whole-plan rejection).
+            # OVERSHOOT TRIM (cfg_00 day1 REJECT forensics 2026-11-26): the
+            # old trim popped (action, cost) pairs wholesale — popping the
+            # trailing WAIT removed a REFILL RENDEZVOUS overlap (patrol parked
+            # for the tanker), so the patrol kept walking unbeknownst to the
+            # fuel model and died on the server (err=5) while our rFinal had
+            # validated the UNTRIMMED plan. Waits are step-flexible: SHRINK
+            # the last wait's size first; only if no wait remains, pop moves
+            # from the tail (each popped move restores its cost).
             while rem < 0 and acts:
+                last = acts[-1]
+                if last < 0:  # trailing wait: shrink by min(deficit, size)
+                    take = min(-last, -rem)
+                    last += take  # less negative = shorter wait
+                    rem += take
+                    if last == 0:
+                        acts.pop()
+                        acts_cost.pop()
+                    else:
+                        acts[-1] = last
+                        acts_cost[-1] = -last
+                    if rem >= 0:
+                        break
+                    continue
                 rem += acts_cost.pop()
                 acts.pop()
             if rem > 0:
@@ -282,11 +297,58 @@ def main():
     if args.kinds:
         kinds = [int(x) for x in args.kinds.split(",")]
     else:
-        if n_agents >= 3:
+        # TAU-AWARE KINDS (pm50 stratified batch, cfg_08 forensics): a board
+        # with loose whole-match fuel (τ = ΣdaySteps·c̄ / (K_patrol·F_max)
+        # < 1.2) gains nothing from dedicating an agent to refueling — ours
+        # ran K=A-1 there and LOST -9 c2 to P37 with fuel never binding
+        # (τ=0.73). Conversely every fuel-tight board needs the tanker
+        # (τ>=1.2: keep K=A-1; cfg_07-style dry-death otherwise).
+        tau = 0.0
+        tau2 = 0.0
+        try:
+            mp = setting.get("map", {})
+            cells = mp.get("cells", [])
+            flat = []
+            for row in cells:
+                if isinstance(row, str):
+                    flat.extend(int(c) if c.isdigit() else 0 for c in row)
+                elif isinstance(row, list):
+                    flat.extend(row)
+            # departure-cell fuel pricing: plain 1, road/mountain/pond-ish 2
+            cbar = sum(1 if int(t) == 0 else 2 for t in flat) / max(1, len(flat))
+            ds = setting.get("daySteps", [])
+            F = setting.get("fuelLimits") or 0
+            # K under the default A-1 rule (needed for the ratio denominator)
+            Kn = max(1, n_agents - 1) if n_agents >= 3 else n_agents
+            if F and Kn:
+                tau = sum(ds) * cbar / (Kn * F)
+                # with ONE MORE tanker (A-2 patrols): how binding is fuel then?
+                if n_agents >= 4:
+                    tau2 = sum(ds) * cbar / (max(1, n_agents - 2) * F)
+        except Exception:
+            tau = 0.0
+        tk = os.environ.get("TAU_KINDS", "0")
+        # PER-DAY PEAK GATE (cfg_08 A/B 2026-11-27): tau aggregates the whole
+        # match, but fuel binds WITHIN a day — cfg_08 (F=208, daySteps
+        # [190,89,213,104,107]) has tau=0.82 "loose" yet day0 alone needs
+        # ~190*1.46=277 fuel > F; TAU_KINDS=1 all-patrol ran agents dry
+        # (fuel<=5 by day3, day4 only 5/11 chains, portions 353->184) and
+        # FLIPPED a winning board to a loss vs P37. All-patrol additionally
+        # requires every single day to be survivable per-patrol:
+        # max(daySteps)*cbar < F.
+        peak_ok = bool(ds) and F and max(ds) * cbar < F
+        if n_agents >= 3 and 0 < tau < 1.2 and peak_ok and tk == "1":
+            kinds = [0] * n_agents  # all patrol: fuel is non-binding
+        elif n_agents >= 3:
             K = n_agents - 1
+            kinds = [0] * K + [1] * (n_agents - K)
         else:
-            K = n_agents
-        kinds = [0] * K + [1] * (n_agents - K)
+            kinds = [0] * n_agents
+        if os.environ.get("TAU_KINDS_DEBUG"):
+            print(
+                f"[ours-bridge] tau={tau:.2f} tau2={tau2:.2f} kinds={kinds}",
+                file=sys.stderr,
+            )
     select_kinds(args.base_url, args.token, kinds)
     print(f"[ours-bridge] kinds={kinds}", file=sys.stderr)
 
@@ -300,6 +362,12 @@ def main():
         if cur >= n_days:
             break
         stdin_data = state_to_stdin(setting, d, None, None)
+        # SOLVER_INPUT_TRACE: dump per-day stdin for offline divergence
+        # replay (SupplierTail applies in standalone repros but not on the
+        # game path; compounding REJECT-day state desync suspected).
+        if os.environ.get("SOLVER_INPUT_TRACE"):
+            with open(f"{os.environ['SOLVER_INPUT_TRACE']}/day{cur}.stdin", "w") as f:
+                f.write(stdin_data)
         r = subprocess.run(
             [args.solver, args.config],
             input=stdin_data,
@@ -318,6 +386,12 @@ def main():
             )
             plans = [[] for _ in range(n_agents)]
         else:
+            # FINAL_PLAN_DUMP passthrough (cfg_24 reject forensics): the solver
+            # dumps [fpd] lines on stderr; capture_output swallowed them, so
+            # isolated reruns couldn't bisect solver-JSON vs posted plan.
+            for _ln in r.stderr.splitlines():
+                if _ln.startswith("[fpd]"):
+                    print(_ln, file=sys.stderr)
             plan = json.loads(r.stdout.strip().splitlines()[-1])
             plans = plan_to_official(setting, plan, d)
         try:

@@ -365,6 +365,14 @@ class H(BaseHTTPRequestHandler):
             payload = json.dumps({"game_id": GAME_ID, "day": day, "actions": inner})
             st, r = up("POST", f"/api/game/{ep}", payload)
             if st != 200:
+                # dump the rejected body for postmortems (pond/off-map 409s)
+                dump = f"/tmp/proxy_reject_{GAME_ID[:8]}_{day}.json"
+                try:
+                    with open(dump, "w") as fh:
+                        fh.write(payload)
+                    print(f"[proxy] rejected body dumped: {dump}", flush=True)
+                except Exception:
+                    pass
                 print(
                     f"[proxy] POST day={day} ep={ep} -> {st} {str(r)[:200]}", flush=True
                 )

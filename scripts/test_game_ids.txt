@@ -991,3 +991,9 @@ changes needed for the 3 boards.
 # CLUSTER_PHASE (portions x3 post-coverage): W1-L2 mean -5.0 => WASH-NEG, not promoted (env stays opt-in)
 # NOTE: today's runs reached 398-415 c3 on BOTH arms — server variance elevated vs morning band; treat 391-415 outliers cautiously
 # VALIDATED DEFAULTS NOW: f1cfb2e + GRACE_TOPUP + SPOT_AGE. Everything else env-gated off.
+
+# 2026-11-29 SPOT_AGE sweep (bab7743c ABBA, token-refresh session):
+# aggressive 4/10 (x1.0-2.0): n=2 mean -33 (dC2 also negative) => harmful, over-forces rotation
+# gentle 1/3 (x1.0-1.3): n=3 W1-L2 mean -11.7 => weaker also loses
+# DEFAULT 2/6 (x1.0-1.6) bracketed as LOCAL OPTIMUM from both sides; B-arm peaks 399/405.
+# SPOT_AGE stays promoted at 2/6 — no further tuning justified by data.

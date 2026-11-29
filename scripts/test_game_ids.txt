@@ -983,3 +983,11 @@ changes needed for the 3 boards.
 # BEAM_FARM implemented (claimedCnt+lastClaimT in BeamNode, revisit gain 100000/(d+1), REGEN gap
 # + maxStock*(S/gate+1) cap): offline live5 paired WASH; live solo 297/285 (mid-band, c2 best).
 # KEEP default OFF; candidate for paired live tournament when 2 games can run alternately.
+
+# 2026-11-29 LIVE-AB batch (worktree /tmp/procon-best, board bab7743c, ABBA paired):
+# PIPE_FIX (IdleMiner-before-STO reorder): W1-L2 mean -6.7 => WASH-NEG, reverted to legacy default (PIPE_FIX=1 opts in)
+# GREEDY_NOISE=0.2 (P37 skip-nearest port): campaign1 W3-0 +11.0, campaign2 W1-L2 -11.0, TOTAL n=6 W4-L2 mean 0.0 => WASH, stays env-gated default 0
+# SPOT_AGE (staleness premium): n=3 W2-L1 mean +5.0, plus initial run 391/306 (day-best); cumulative positive-leaning, KEEP default ON; more n needed for significance
+# CLUSTER_PHASE (portions x3 post-coverage): W1-L2 mean -5.0 => WASH-NEG, not promoted (env stays opt-in)
+# NOTE: today's runs reached 398-415 c3 on BOTH arms — server variance elevated vs morning band; treat 391-415 outliers cautiously
+# VALIDATED DEFAULTS NOW: f1cfb2e + GRACE_TOPUP + SPOT_AGE. Everything else env-gated off.

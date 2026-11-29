@@ -1261,6 +1261,11 @@ int main() {
                 // IdleMiner ran after STO previously — mining moved patrols
                 // off their final cells while the tanker was already routed
                 // there for overnight top-up (rendezvous voided).
+                // LIVE A/B (bab n=3): p-fix W1-L2 mean -6.7 => NOT promoted;
+                // default = LEGACY order, PIPE_FIX=1 opts into the reorder.
+                bool pipeFixed = getenv("PIPE_FIX")
+                               && atoi(getenv("PIPE_FIX")) == 1;
+                if (pipeFixed) {
                 if (dayDone + 1 < bi.numDays || true) {
                     bool mined = false;
                     if (getenv("IDLEM_OFF")) {
@@ -1287,9 +1292,35 @@ int main() {
                         && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
                         out = tail;
                 }
-                // research #1: IdleMiner v2 replaces PTH as the tail filler
-                // (stock-aware prize-collecting, up to IDLEM_MAX=8 chained
-                // visits vs PTH's 2). IDLEM_OFF restores legacy PTH.
+                } else {
+                // legacy order (STO then IdleMiner) — NOPIPE_FIX A/B arm
+                if (dayDone + 1 < bi.numDays) {
+                    DayPlan tail = out;
+                    SupplierTailOptimizer sto;
+                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
+                    sto.cfg = &bi.cfg;
+                    if (sto.apply(day, states, types, rules, tail, cs)
+                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
+                        out = tail;
+                }
+                if (dayDone + 1 < bi.numDays || true) {
+                    bool mined = false;
+                    if (getenv("IDLEM_OFF")) {
+                        PatrolTailHarvest pth;
+                        pth.ap = apToday; pth.grid = &grid; pth.map = &bi.map;
+                        pth.cfg = &bi.cfg;
+                        mined = pth.apply(day, states, types, rules, out, cs);
+                    } else {
+                        IdleMiner im;
+                        im.ap = apToday; im.grid = &grid; im.map = &bi.map;
+                        im.cfg = &bi.cfg;
+                        mined = im.apply(day, states, types, rules, out, cs);
+                    }
+                    if (mined)
+                        logf("day %d idle-miner: extra servings accepted",
+                             dayDone);
+                }
+                }
             }
             CoreSimulator cs;
             return cs.simulate(bi.map, grid, rules, bi.cfg, day, states, out).ok;

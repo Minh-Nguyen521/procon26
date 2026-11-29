@@ -1992,8 +1992,10 @@ public:
         int A = (int)start.size();
         Schedule sched;
         sched.clear(A);
-        BitBoard claimed; // spots taken today
-        std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
+         BitBoard claimed; // spots taken today
+         std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
+         int graceMeetCnt = 0; // GRACE_TOPUP bookings this rollout (telemetry)
+         (void)graceMeetCnt;
         std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
         std::array<int, MAX_AGENTS> cell{}, fuel{}, t{}, credit{};
         std::array<bool, MAX_AGENTS> done{};
@@ -2262,8 +2264,42 @@ public:
                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
                     fuel[a] = this->cfg_->F_max;
                 } else {
-                    sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best, -1};
-                    fuel[a] -= this->ap_->fuel(cell[a], dst);
+                    // GRACE TOP-UP (2026-11-29 tanker-tactics, P37 replay evidence:
+                    // P37 pumps patrols mid-route 5+/day at 1-step cost — fuel
+                    // 9->91, 4->93 — while our tanker only engaged dying patrols,
+                    // leaving fuel-6 patrols idle entire days). If this patrol is
+                    // HALF-empty and the tanker can meet it at/near this spot's
+                    // cell cheaply (<=4 steps from the tanker's current planned
+                    // cell), book the MEET NOW — a cheap top-up beats a 300-step
+                    // round-trip crisis later. Env: GRACE_TOPUP=0 disables.
+                    static const bool graceTop = getenv("GRACE_TOPUP")
+                        ? atoi(getenv("GRACE_TOPUP")) != 0 : true;
+                    bool graceBooked = false;
+                    if (graceTop && hasRefueler(types, A)
+                        && fuel[a] < this->cfg_->F_max / 2) {
+                        // tanker's dawn cell as proxy for its position (old
+                        // worktree has no mid-plan tanker tracker; conservative
+                        // — dawn cell IS its station until first duty books).
+                        int tkBest = -1, tkD = INT_MAX;
+                        for (int r = 0; r < A; ++r) {
+                            if (types[r] != AgentType::REFUEL) continue;
+                            int eta = this->ap_->steps(start[r].cell, dst);
+                            if (eta >= 0 && eta < tkD) { tkD = eta; tkBest = r; }
+                        }
+                        // 4 = junction-tender radius: closer MEETs cost the
+                        // tanker <=8 steps round trip; also require enough
+                        // remaining day for the duty to matter
+                        if (tkBest >= 0 && tkD <= 4 && t[a] + d + 1 <= S) {
+                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
+                            fuel[a] = this->cfg_->F_max;
+                            graceBooked = true;
+                            ++graceMeetCnt;
+                        }
+                    }
+                    if (!graceBooked) {
+                        sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best, -1};
+                        fuel[a] -= this->ap_->fuel(cell[a], dst);
+                    }
                 }
                 t[a] += d;
                 cell[a] = dst;

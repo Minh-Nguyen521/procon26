@@ -1562,6 +1562,65 @@ int main() {
             }
         }
 
+        // COVERAGE-REPAIR PASS (2026-11-29, P37 solo benchmarks: P37 hits
+        // perfect c2=320 on 3/5 boards while we leak 1-2 chains/day): before
+        // the final submit, check the best schedule's dayChains vs chains
+        // REACHABLE today; force-insert the cheapest missing chain (append
+        // GOTO at a patrol's route tail). Real-sim veto via lexBetter.
+        {
+            RoleAssigner<CoreSimulator> raCov(bi.map, grid, rules, bi.cfg, *apToday);
+            static const bool covRepair = getenv("COV_REPAIR_OFF") == nullptr;
+            if (covRepair && bestEv.valid) {
+                std::vector<int> missing;
+                for (int ch = 0; ch < bi.map.numChains; ++ch) {
+                    if (bestEv.dayChains.test(ch)) continue;
+                    bool reachable = false;
+                    for (const auto& sp : bi.map.spots)
+                        if (sp.chain == ch) { reachable = true; break; }
+                    if (reachable) missing.push_back(ch);
+                }
+                if (!missing.empty()) {
+                    Schedule rep = sched;
+                    bool changed = false;
+                    for (int ch : missing) {
+                        int bestA = -1, bestSi = -1;
+                        for (int a = 0; a < A; ++a) {
+                            if (types[a] != AgentType::PATROL) continue;
+                            if (rep.len[a] + 1 > (int)(sizeof(rep.macro[a])/sizeof(rep.macro[a][0]))) continue;
+                            for (int si = 0; si < (int)bi.map.spots.size(); ++si) {
+                                if (bi.map.spots[si].chain != ch) continue;
+                                rep.macro[a][rep.len[a]] = {MacroKind::GOTO_SPOT, (int16_t)si, -1};
+                                rep.len[a]++;
+                                DayEvaluation rEv = raCov.evalSchedule(day, states, rep, types, w);
+                                bool lands = rEv.valid && rEv.dayChains.test(ch);
+                                rep.len[a]--;
+                                if (lands) { bestA = a; bestSi = si; break; }
+                            }
+                            if (bestA >= 0) break;
+                        }
+                        if (bestA >= 0) {
+                            rep.macro[bestA][rep.len[bestA]] = {MacroKind::GOTO_SPOT, (int16_t)bestSi, -1};
+                            rep.len[bestA]++;
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        DayEvaluation rEv = raCov.evalSchedule(day, states, rep, types, w);
+                        if (rEv.valid && lexBetter(rEv, bestEv)) {
+                            printf("[rest] day %d COV-REPAIR: chains %zu -> %zu (portions %d -> %d)\n",
+                                   dayDone, bestEv.dayChains.count(), rEv.dayChains.count(),
+                                   bestEv.portions, rEv.portions);
+                            sched = rep; bestEv = rEv;
+                            DayPlan gp;
+                            if (finalizeSchedule(sched, gp)) {
+                                plan = gp;
+                                heldNeedsSubmit = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Hold-anchor safety net: if the improve pipeline produced no submit
         // (nothing beat greedy lexicographically), the held plan MUST still
         // go out or a submit-paced venue would never advance the day.

@@ -66,37 +66,8 @@ done
 # --- print score (practice + live endpoints) ---
 score_of() {  # $1 = url
   TEAM_ID="$TEAM_ID" curl -s "$1" -H "Authorization: Bearer $HEXUDON_TOKEN" | TEAM_ID="$TEAM_ID" python3 -c "
-import json,sys
-try:
-    d=json.load(sys.stdin)
-    if 'ranking' in d:
-        det=d.get('detail',{}); rk=d['ranking']
-        me=[t for t in det if t==str(TEAM_ID)]
-        print('=== RESULT ===')
-        if str(TEAM_ID) in rk:
-            print('RANK: #%d / %d' % (rk.index(str(TEAM_ID))+1, len(rk)))
-        if me:
-            x=det[str(TEAM_ID)]
-            print('types      =', x.get('distinct_types'))
-            print('dailyTypes =', x.get('cumulative_daily_types'))
-            print('servings   =', x.get('total_servings'))
-            print('respTime   =', x.get('cumulative_response_time'))
-            print('missedSel  =', x.get('missed_selection'))
-            print('submits    =', x.get('days_submitted'))
-        nz=[t for t in rk if det.get(t,{}).get('total_servings',0)>0 or det.get(t,{}).get('distinct_types',0)>0]
-        print('active teams:', len(nz), '/', len(rk))
-    else:
-        print(d)
-except Exception as e:
-    print('(parse failed)', e)
-" 2>/dev/null
-}
-
-# OUR score only (quiet): prints "rank c1 c2 c3 submits" — for humans who
-# don't want 58 teams of zeros scrolled past.
-score_of_me() {  # $1 = url
-  TEAM_ID="$TEAM_ID" curl -s "$1" -H "Authorization: Bearer $HEXUDON_TOKEN" | TEAM_ID="$TEAM_ID" python3 -c "
-import json,sys
+import json,sys,os
+TEAM_ID=os.environ.get('TEAM_ID','')
 try:
     d=json.load(sys.stdin)
     if 'ranking' in d:
@@ -116,7 +87,7 @@ except Exception as e:
 # print the section that applies.
 if [ "${IS_PRACTICE:-}" != "0" ]; then
   echo "--- practice score:"
-  score_of_me "$HEXUDON_API_BASE/api/game/practice/score?game_id=$GAME_ID"
+  score_of_me "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID"
 fi
 echo "--- our result:"
 score_of_me "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID"

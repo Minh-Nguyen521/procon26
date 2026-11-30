@@ -544,6 +544,19 @@ struct PlanCompiler {
                         }
                     }
                     // 3) greedy TSP over low-fuel patrols by window time
+                    // MULTI-PUMP ORBITS (A2 spec, P37 moveSupplies port): (a)
+                    // score each candidate pump by its own value PLUS a
+                    // discounted look-ahead to the best NEXT pump reachable
+                    // from its exit — favors chained 2-3 pump orbits over
+                    // isolated cross-map trips; (b) clamp each wait to 2
+                    // steps (1 refill tick + slack — departure-step refill
+                    // semantics credit the pump on the LEAVE step, so
+                    // standing longer wastes tanker time). Env MPO=0 legacy.
+                    static const bool mpoOn = getenv("MPO")
+                        ? atoi(getenv("MPO")) != 0 : false;
+                    // live bab n=3: W1-L2 -8.7 => NOT promoted (wait-clamp
+                    // cut overlapping refills P37-style orbits needed; chain
+                    // lookahead didn't compensate). MPO=1 opts in.
                     bool served[MAX_AGENTS] = {};
                     for (int iter = 0; iter < A; ++iter) {
                         int targetP = -1, wIdx = -1;
@@ -561,6 +574,28 @@ struct PlanCompiler {
                                 // prefer low fuel, small detour, late window
                                 long long score = (long long)(cfg->F_max - endFuel[p]) * 100
                                                 - (long long)eta * 10 + w.t0;
+                                // (a) chain lookahead: best next pump from
+                                // this pump's exit, half-discounted
+                                if (mpoOn) {
+                                    int exitT = std::max(arrive, w.t0) + std::min(overlap, 2);
+                                    long long nxt = 0;
+                                    for (int p2 = 0; p2 < A; ++p2) {
+                                        if (p2 == p || types[p2] != AgentType::PATROL || served[p2]) continue;
+                                        if (endFuel[p2] >= cfg->F_max * 3 / 4) continue;
+                                        for (int wj = 0; wj < nWins[p2]; ++wj) {
+                                            const IdleWin& w2 = wins[p2][wj];
+                                            int e2 = ap->steps(w.cell, w2.cell);
+                                            if (e2 < 0) continue;
+                                            int a2 = exitT + e2;
+                                            int ov2 = std::min(w2.t1, S) - std::max(a2, w2.t0);
+                                            if (ov2 < 1) continue;
+                                            long long v2 = (long long)(cfg->F_max - endFuel[p2]) * 100
+                                                         - (long long)e2 * 10;
+                                            if (v2 > nxt) nxt = v2;
+                                        }
+                                    }
+                                    score += nxt / 2;
+                                }
                                 if (score > bestScore) { bestScore = score; targetP = p; wIdx = wi; }
                             }
                         }
@@ -575,9 +610,10 @@ struct PlanCompiler {
                         t += used;
                         cell = w.cell;
                         served[targetP] = true;
-                        // idle EXACTLY the overlap with the patrol's window
+                        // idle: clamp to 2 under MPO (1 tick + slack)
                         int ov = std::min(w.t1, S) - std::max(t, w.t0);
                         if (ov < 1) ov = 1;
+                        if (mpoOn) ov = std::min(ov, 2);
                         if (t + ov > S) ov = S - t;
                         if (ov <= 0) break;
                         out.perAgent[a].push_back({Action::WAIT, 0, ov});
@@ -1803,6 +1839,21 @@ protected:
         return viaTable[(size_t)fromSpot * VIA_MAX_SPOTS + toSpot];
     }
 
+public:
+    // REGRET-2 (#3, A3 spec): spot-pair step distances for the greedy
+    // continuation term. Filled by rest_main once per match alongside the
+    // via table. regretNS<=0 disables.
+    std::vector<int16_t> regretDist_;   // NS*NS
+    int regretNS_ = 0;
+    void setRegretDist(const std::vector<int16_t>& d, int ns) {
+        regretDist_ = d; regretNS_ = ns;
+    }
+protected:
+    inline int regretD(int i, int j) const {
+        if (regretNS_ <= 0) return -1;
+        return regretDist_[(size_t)i * VIA_MAX_SPOTS + j];
+    }
+
     // ---- Fast incremental evaluation (upgrade #3) ----
     // Macro-level replay using APSP tables only (no full simulator pass):
     // walks each patrol's macros, accumulating steps/fuel/visits with the SAME
@@ -2178,7 +2229,8 @@ public:
         Schedule sched;
         sched.clear(A);
          BitBoard claimed; // spots taken today
-         std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
+          std::array<int, 128> claimedCount{}; // per-spot claims vs maxStock
+          std::array<int, 128> claimT{};       // T4: step của claim đầu tiên mỗi spot
          int graceMeetCnt = 0; // GRACE_TOPUP bookings this rollout (telemetry)
          (void)graceMeetCnt;
          std::array<BitBoard, MAX_AGENTS> claimedBy{}; // per-agent visited spots
@@ -2353,7 +2405,24 @@ public:
                     if ((int)spots.size() <= this->VIA_MAX_SPOTS)
                         for (int k = 0; k < (int)spots.size(); ++k)
                             if (spots[k].cell == cell[a]) { curSpot = k; break; }
-                    gain += 400LL * this->viaCount(curSpot, si);
+                     gain += 400LL * this->viaCount(curSpot, si);
+                     // T4 REGEN_BONUS: spot bị thu hôm nay bởi agent khác vẫn
+                     // còn tiềm năng — mỗi unit hồi sau ~70 steps cho agent
+                     // KHÁC, nên GOTO một spot vừa bị claim khi tôi đến muộn
+                     // hơn 70 steps vẫn có xác suất thành. Đảo chiều penalty
+                     // dup-claim: chỗ claim-sớm + đến-muộn là CHIẾN LƯỢC tốt,
+                     // không phải duplicate journey. Bonus chỉ khi tôi sẽ đến
+                     // sau lần claim cuối >= REGEN_STEP (default 70) và còn
+                     // window stock. Env REGEN_BONUS=0 tắt (A/B arm).
+                     static const int rbAmt = getenv("REGEN_BONUS")
+                         ? atoi(getenv("REGEN_BONUS")) : 0;
+                     if (rbAmt > 0 && curClaims >= 1 && curClaims < (int)spots[si].maxStock) {
+                         int myT = t[a] + d;
+                         // claimedAt tracked bên dưới; mặc định assume đã qua window
+                         int lastT = (si < (int)claimT.size()) ? claimT[si] : 0;
+                         if (myT - lastT >= 70)
+                             gain += (long long)rbAmt * curClaims;
+                     }
                      // P-3: staleness premium — cold spots pull harder.
                      // multiplier = (10 + min(CAP, SLOPE*age))/10, i.e.
                      // SPOT_AGE_SLOPE=2, SPOT_AGE_CAP=6 => x1.0..x1.6 (tuned
@@ -2370,8 +2439,38 @@ public:
                          && si < (int)this->spotAge_.size()
                          && this->spotAge_[si] > 0)
                          gain = gain * (10 + std::min(ageCap, this->spotAge_[si] * ageSlope)) / 10;
-                    gain = gain * 1000 / (d + 1);
-                    // contest penalty: other patrols heading near this spot
+                     gain = gain * 1000 / (d + 1);
+                     // REGRET-2 (A3 spec): candidates whose NEIGHBORHOOD
+                     // continues paying beat equal-gain loners — attacks the
+                     // 10.1 vs 8.7 step/pickup myopia. Continuation = best
+                     // tier-gain of a claimable spot within 4 steps of si,
+                     // half-weighted. Env REGRET_GAMMA=0 legacy.
+                     {
+                         static const int rg = getenv("REGRET_GAMMA")
+                             ? std::max(0, atoi(getenv("REGRET_GAMMA"))) : 0;
+                         if (rg > 0 && this->regretNS_ > 0
+                             && (int)spots.size() <= this->VIA_MAX_SPOTS) {
+                             long long cont = 0;
+                             for (int sj = 0; sj < (int)spots.size(); ++sj) {
+                                 if (sj == si) continue;
+                                 if (claimed.test(sj) || claimedBy[a].test(sj)) continue;
+                                 int dd = this->regretD(si, sj);
+                                 if (dd < 0 || dd > 4) continue;
+                                 // rough continuation tier gain (no age/via
+                                 // extras — pure tier, anti-feedback)
+                                 long long g2;
+                                 int chj = spots[sj].chain;
+                                 if (!this->matchCollected_.test(chj) && !seen[a].test(chj))
+                                     g2 = 40000;
+                                 else if (seen[a].test(chj))
+                                     g2 = seenGain;
+                                 else g2 = 2000;
+                                 g2 = g2 * 1000 / (dd + 1);
+                                 if (g2 > cont) cont = g2;
+                             }
+                             gain += cont * rg / 10;
+                         }
+                     }
                     gain -= (long long)contested[dst] * 100;
                     // anti-jam routing (opponent forecast): parking/routing
                     // through cells opponents are predicted to idle on adds
@@ -2674,7 +2773,10 @@ public:
                 seen[a].set(spots[best].chain);
                 unionChains.set(spots[best].chain);
                 claimed.set(best);
-                if (best < 128) ++claimedCount[best];
+                if (best < 128) {
+                    ++claimedCount[best];
+                    if (claimT[best] == 0) claimT[best] = t[a] - d; // arrival step
+                }
                 claimedBy[a].set(best);
                 // soft MAPF spreading: this spot's area is now contested
                 if (contested[dst] < 3) contested[dst] += 1;
@@ -3140,6 +3242,12 @@ struct Annealer : SolverBase<SimT> {
         static const bool v = getenv("HEX_LAHC") && atoi(getenv("HEX_LAHC")) == 1;
         return v;
     }
+    // ENERGY_LEX hybrid gate (A8 spec): lex key on chains/portions with the
+    // scalar residual as Metropolis tiebreak. Default OFF.
+    static bool energyLex() {
+        static const bool v = getenv("ENERGY_LEX") && atoi(getenv("ENERGY_LEX")) == 1;
+        return v;
+    }
     static constexpr int LAHC_L = 64;          // FIFO length
     long long lahcQueue_[LAHC_L]{};
     int lahcPos_ = 0;                          // shared by run()/runCappedInner
@@ -3266,6 +3374,18 @@ struct Annealer : SolverBase<SimT> {
             // drift on the full-eval scale, filtering on fastEstimate scale).
             bool accept;
             if (lahcOn()) accept = lahcAccept(ev.energy, curEv.energy);
+            else if (energyLex()) {
+                // ENERGY_LEX (A8 hybrid): accept lex-KEY wins outright;
+                // on lex ties run Metropolis on the scalar residual (jam/
+                // fuel channel) — zeroes cross-criterion bleed (105-portion
+                // compensations for a daily-chain loss) while keeping the
+                // plateau-escape channel. Env ENERGY_LEX=1 (default OFF).
+                if (ev.dayChains.count() != curEv.dayChains.count())
+                    accept = ev.dayChains.count() > curEv.dayChains.count();
+                else if (ev.portions != curEv.portions)
+                    accept = ev.portions > curEv.portions;
+                else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+            }
             else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
             if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains;
                          curFast_ = fe.energy; }
@@ -3789,6 +3909,13 @@ private:
             long long d = ev.energy - curEv.energy;
             bool accept;
             if (lahcOn()) accept = lahcAccept(ev.energy, curEv.energy);
+            else if (energyLex()) {
+                if (ev.dayChains.count() != curEv.dayChains.count())
+                    accept = ev.dayChains.count() > curEv.dayChains.count();
+                else if (ev.portions != curEv.portions)
+                    accept = ev.portions > curEv.portions;
+                else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+            }
             else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
             if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains; curFast_ = fe.energy; }
             if (ev.energy > bestEv.energy) { bestEv = ev; best = cand; sinceBest = 0; }

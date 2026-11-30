@@ -1039,3 +1039,27 @@ changes needed for the 3 boards.
 # NOT promoted (stays env-gated OFF). B-arm peaks 410/415 today — general band rising.
 # Session totals now: 6 promotions live (GRACE, SPOT_AGE, STO_V2, PORT2) + 10 verified
 # wash/harmful reverts. Production stack: f1cfb2e+GRACE+SPOT_AGE+STO_V2+PORT2_K6.
+
+# 2026-11-30 (cont) MPO multi-pump orbits (tanker circuits over 2+ pump spots): live bab
+# n=3 W1-L2 mean -8.7 => WASH-NEG, NOT promoted (MPO=0 default). Multi-hex pump circuits
+# make tanker legs longer => MEET waits grow => net servings leak (tanker-barrier law).
+
+# 2026-11-30 (cont) REGRET-2 (greedy continuation term, gamma=5): live bab n=3
+# diffs +6/-22/+23 mean +2.3 => WASH. Neighborhood-continuation doesn't move pickups
+# on bab; P37's step-efficiency edge is NOT regret-myopia. Env REGRET_GAMMA=0 default.
+
+# 2026-11-30 (cont) ENERGY_LEX (lex-key accept chains>portions>residual Metropolis,
+# both accept sites): live bab n=3 diffs -17/+38/-28 mean -2.3 => WASH. SA already
+# sits in the lex-optimal basin via energyWeights; explicit lex accept adds nothing.
+# Env ENERGY_LEX=0 default.
+
+# 2026-11-30 (cont) BUGFIX paired_live.py: done_keys ignored label => campaigns on the
+# same board silently no-op'd after the first label's quartets. Fixed: key includes label.
+# (ENERGY_LEX initially launched q0-2 was skipped silently; rerun as q3-5.)
+
+# 2026-11-30 (cont) T4 REGEN arbitrage IMPLEMENTED (env-gated, default OFF, untested live):
+# - REGEN_SIM=1: simulator_impl + ref stock regen 1 unit/70 steps (REGEN_RATE env),
+#   server-truth model (492/492 events). Tests: fuzz 240k + fuzz-adv 751k mismatches=0
+#   both modes; 6 pre-existing sim_extra FAILs confirmed on pristine HEAD (not from T4).
+# - REGEN_BONUS=N: greedy late-arrival dup-claim bonus (arrival >= 70 steps after first
+#   claim, stock window). Default 0 (off). NEXT: campaign REGEN_BONUS=300 + REGEN_SIM=1.

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <climits>
+#include <cstdlib>
 
 namespace hexudon {
 
@@ -167,8 +168,28 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
     }
 
     // --- Bước 4: thu udon ---
+    // REGEN_SIM (T4): server-truth regen — mỗi unit hồi sau ~70 steps cho
+    // agent KHÁC (492/492 verified, overnight full reset). Legacy OFF:
+    // stock chỉ giảm trong ngày. Env REGEN_SIM=1 bật; REGEN_RATE chỉnh chu kỳ.
+    static const bool regenOn = []() {
+        const char* e = getenv("REGEN_SIM");
+        return e && atoi(e) == 1;
+    }();
+    static const int regenRate = []() {
+        const char* e = getenv("REGEN_RATE");
+        return e ? std::max(10, atoi(e)) : 70;
+    }();
     std::vector<int> spotStock(map.spots.size());
     for (size_t i = 0; i < map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
+    std::vector<int> spotNextRegen(map.spots.size(), 0);
+    auto regenAt = [&](int si, int t) {
+        if (!regenOn) return;
+        while (spotStock[si] < (int)map.spots[si].maxStock && spotNextRegen[si] > 0
+               && spotNextRegen[si] <= t) {
+            ++spotStock[si];
+            spotNextRegen[si] += regenRate;
+        }
+    };
     std::vector<int> spotAtCell(map.N, -1);
     for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell[map.spots[i].cell] = i;
 
@@ -180,6 +201,9 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
             if (si >= 0 && spotStock[si] > 0) {
                 res.harvest.push_back({a, si, 0});
                 spotStock[si]--;
+                if (regenOn)
+                    spotNextRegen[si] = (spotNextRegen[si] > 0)
+                        ? spotNextRegen[si] : regenRate;
                 res.dayChains.set(map.spots[si].chain);
                 res.portions++;
             }
@@ -205,8 +229,14 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         return x.agent < y.agent;
     });
     for (const auto& arv : arrivals) {
+        regenAt(arv.spot, arv.step);
         if (spotStock[arv.spot] <= 0) continue;
         spotStock[arv.spot]--;
+        if (regenOn && spotNextRegen[arv.spot] <= 0)
+            spotNextRegen[arv.spot] = arv.step + regenRate;
+        else if (regenOn)
+            spotNextRegen[arv.spot] =
+                std::min(spotNextRegen[arv.spot], arv.step + regenRate);
         res.harvest.push_back({arv.agent, arv.spot, arv.step});
         res.dayChains.set(map.spots[arv.spot].chain);
         res.portions++;

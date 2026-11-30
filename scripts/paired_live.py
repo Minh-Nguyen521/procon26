@@ -149,7 +149,7 @@ def main():
 
     rng = random.Random(20261129)
     state = load_state()
-    done_keys = {(r["board"], r["quartet"], r["arm"]) for r in state}
+    done_keys = {(r["board"], r["quartet"], r["arm"], r["label"]) for r in state}
 
     schedule = []
     for q in range(args.quartets):

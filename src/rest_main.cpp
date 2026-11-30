@@ -512,6 +512,19 @@ int main() {
             }
         }
     }
+    // REGRET-2 spot-pair distance table (greedy continuation term)
+    std::vector<int16_t> regretTbl;
+    {
+        const auto& spots = bi.map.spots;
+        if (viaNS <= 64) {
+            regretTbl.assign((size_t)viaNS * 64, -1);
+            for (int i = 0; i < viaNS; ++i)
+                for (int j = 0; j < viaNS; ++j)
+                    if (i != j)
+                        regretTbl[(size_t)i * 64 + j] =
+                            (int16_t)apBoot.steps(spots[i].cell, spots[j].cell);
+        }
+    }
 
     int A = (int)bi.map.agentStartCells.size();
     const char* actionsEp = bi.isPractice ? "/api/game/practice/actions"
@@ -1346,6 +1359,7 @@ int main() {
             RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
             ra.setFuelPenalty(fpToday);
             ra.setViaTable(viaTbl, viaNS);
+            ra.setRegretDist(regretTbl, viaNS);
             ra.setMatchCollected(matchMask);
             ra.setSpotAge(spotAge);
             ra.setOpponentForecast(forecast);
@@ -1524,6 +1538,7 @@ int main() {
                 RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
                 ra.setFuelPenalty(fpToday);
                 ra.setViaTable(viaTbl, viaNS);
+            ra.setRegretDist(regretTbl, viaNS);
                 ra.setMatchCollected(matchMask);
             ra.setSpotAge(spotAge);
                 ra.setOpponentForecast(forecast);

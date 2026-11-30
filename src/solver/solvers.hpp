@@ -1969,6 +1969,30 @@ public:    // ---- Rolling 2-day lookahead (exploit 3) ----
                               const std::array<AgentType, MAX_AGENTS>& types,
                               const DayInfo& tomorrow,
                               const EnergyWeights& w) {
+        // PORT-2 BEST-OF-K (A10 spec, P37 estimateNextDay port): instead of
+        // ONE deterministic tomorrow-sample (high variance — effectively
+        // random between near-equal plans), roll tomorrow K times with
+        // per-k GREEDY_NOISE draw probabilities and take the BEST.
+        // LIVE: bab W3-0 +25.3 dC3, d7471f1d wash (W1-L2 -0.3); combined
+        // n=6 W4-L2 +12.5. PROMOTED default K=6; PORT2_K=0 restores legacy.
+        static const int K = getenv("PORT2_K")
+            ? std::max(0, atoi(getenv("PORT2_K"))) : 6;
+        long long bestLA = 0;
+        for (int k = 0; k <= (K > 0 ? K : 0); ++k) {
+            long long la = lookaheadEnergyOnce(today, startToday, schedToday, types, tomorrow, w, k);
+            if (k == 0 || la > bestLA) bestLA = la;
+            if (K == 0) break; // legacy arm: single sample
+        }
+        return bestLA;
+    }
+
+    long long lookaheadEnergyOnce(const DayInfo& today,
+                              std::span<const AgentState> startToday,
+                              const Schedule& schedToday,
+                              const std::array<AgentType, MAX_AGENTS>& types,
+                              const DayInfo& tomorrow,
+                              const EnergyWeights& w,
+                              int permSeed) {
         // 1) materialise today's end states
         DayPlan plan;
         PlanCompiler comp;
@@ -1978,8 +2002,15 @@ public:    // ---- Rolling 2-day lookahead (exploit 3) ----
                         std::vector<AgentState>(startToday.begin(), startToday.end()),
                         plan);
         if (!r.ok) return 0;
-        // 2) greedy rollout tomorrow from those end states
+        // 2) greedy rollout tomorrow from those end states; for k>0 vary the
+        // rollout via the GREEDY_NOISE skip mechanism (already in the
+        // candidate scanner) with a per-k draw probability — P37's replans
+        // vary planNoise {0,.1,.2} per estimate; same idea, zero plumbing.
+        double saveP = greedyNoiseP_;
+        noiseSeed_ = 0x9E3779B97F4A7C15ull + 0x100000001B3ull * (permSeed + 1);
+        if (permSeed > 0) greedyNoiseP_ = 0.10 + 0.10 * (permSeed % 3);
         Schedule tmSched = this->greedyRollout(r.endStates, tomorrow, types);
+        greedyNoiseP_ = saveP;
         DayEvaluation tmEv = this->evalSchedule(tomorrow, r.endStates, tmSched, types, w);
         if (!tmEv.valid) return 0;
         return w.wChain * (long long)tmEv.dayChains.count()

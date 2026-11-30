@@ -1,6 +1,6 @@
-{"board": "bab7743c-ea00-4926-a1cc-ef8233a06b08", "quartet": 0, "arm": "A", "c1": 32, "c2": 307, "c3": 397, "ts": 1796013679.589674, "label": "sto-v2-bab"}
-{"board": "bab7743c-ea00-4926-a1cc-ef8233a06b08", "quartet": 0, "arm": "B", "c1": 32, "c2": 309, "c3": 385, "ts": 1796013966.271225, "label": "sto-v2-bab"}
-{"board": "bab7743c-ea00-4926-a1cc-ef8233a06b08", "quartet": 1, "arm": "A", "c1": 32, "c2": 305, "c3": 390, "ts": 1796014338.190589, "label": "sto-v2-bab"}
-{"board": "bab7743c-ea00-4926-a1cc-ef8233a06b08", "quartet": 1, "arm": "B", "c1": 32, "c2": 303, "c3": 380, "ts": 1796014628.006646, "label": "sto-v2-bab"}
-{"board": "bab7743c-ea00-4926-a1cc-ef8233a06b08", "quartet": 2, "arm": "A", "c1": 32, "c2": 289, "c3": 334, "ts": 1796014918.215965, "label": "sto-v2-bab"}
-{"board": "bab7743c-ea00-4926-a1cc-ef8233a06b08", "quartet": 2, "arm": "B", "c1": 32, "c2": 301, "c3": 381, "ts": 1796015208.914978, "label": "sto-v2-bab"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 0, "arm": "A", "c1": 32, "c2": 292, "c3": 331, "ts": 1796020626.318918, "label": "port2-d747"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 0, "arm": "B", "c1": 32, "c2": 288, "c3": 350, "ts": 1796020915.931935, "label": "port2-d747"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 1, "arm": "A", "c1": 32, "c2": 282, "c3": 319, "ts": 1796021214.024534, "label": "port2-d747"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 1, "arm": "B", "c1": 32, "c2": 287, "c3": 331, "ts": 1796021507.4630342, "label": "port2-d747"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 2, "arm": "A", "c1": 32, "c2": 288, "c3": 347, "ts": 1796021813.0735471, "label": "port2-d747"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 2, "arm": "B", "c1": 32, "c2": 280, "c3": 317, "ts": 1796022107.7561579, "label": "port2-d747"}

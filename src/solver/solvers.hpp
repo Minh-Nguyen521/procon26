@@ -1165,16 +1165,47 @@ struct SupplierTailOptimizer {
         long long bestVal = fuelValue(baseR);
         DayPlan best = plan;
         bool improved = false;
+        // STO-REACH v2 (collapse-day autopsy 2026-11-30: day-3 ag1 ended at
+        // fuel=1 with the tanker idle-less/unable to top it up before day
+        // end — the day-4 catastrophe). Three upgrades over v1:
+        //   1. targets ordered DYING-FIRST (lowest end-fuel first) so the
+        //      catastrophic overnight starvation candidate gets the first
+        //      tanker visit slot, not whatever index came first;
+        //   2. third target in the tail (t3) — 1-2 visits often strand the
+        //      dying patrol when a nearer deficit exists;
+        //   3. targets carry the patrol's DEFICIT so fuelValue comparison
+        //      stays exact (unchanged sim gate).
+        // Env STO_V2=0 reverts to v1 insertion-order pairs.
+        static const bool stoV2 = getenv("STO_V2")
+            ? atoi(getenv("STO_V2")) != 0 : true;
+        std::vector<std::pair<int,int>> tOrd; // (cell, deficit)
+        if (stoV2) {
+            for (int a = 0; a < A; ++a) {
+                if (start[a].type != AgentType::PATROL) continue;
+                int deficit = cfg->F_max - baseR.endStates[a].fuel;
+                if (deficit <= 0) continue;
+                int pos = baseR.endStates[a].cell;
+                bool seen = false;
+                for (auto& p : tOrd) if (p.first == pos) { seen = true; break; }
+                if (!seen) tOrd.push_back({pos, deficit});
+            }
+            std::sort(tOrd.begin(), tOrd.end(),
+                      [](const auto& x, const auto& y){ return x.second > y.second; });
+            targets.clear();
+            for (auto& p : tOrd) targets.push_back(p.first);
+        }
         for (int r = 0; r < A; ++r) {
             if (start[r].type != AgentType::REFUEL) continue;
             auto& orig = plan.perAgent[r];
             if (orig.empty() || orig.back().kind != Action::WAIT) continue; // must end idle
             int startTime = day.steps - orig.back().k;
             int startPos = baseR.endStates[r].cell;
-            // try visiting 1 or 2 targets, in insertion order
+            // try visiting 1, 2, or (v2) 3 targets
             for (size_t t1 = 0; t1 < targets.size(); ++t1)
                 for (int t2 = -1; t2 < (int)targets.size(); ++t2) {
-                    if (t2 >= 0 && (size_t)t2 == t1) continue;
+                 if (t2 >= 0 && (size_t)t2 == t1) continue;
+                 for (int t3 = -1; stoV2 && t3 < (int)targets.size(); ++t3) {
+                  if (t3 >= 0 && (t3 == t2 || (size_t)t3 == t1)) continue;
                     // build candidate refueler tail: strip final WAIT, walk to targets
                     DayPlan cand = plan;
                     auto& acts = cand.perAgent[r];
@@ -1199,6 +1230,7 @@ struct SupplierTailOptimizer {
                     };
                     if (!emitTo(targets[t1])) { feas = false; }
                     if (feas && t2 >= 0 && !emitTo(targets[t2])) feas = false;
+                    if (feas && t3 >= 0 && !emitTo(targets[t3])) feas = false;
                     if (!feas || t > day.steps) continue;
                     if (t < day.steps) acts.push_back({Action::WAIT, 0, day.steps - t});
                     // wait so the refueler is co-present when patrol is idle
@@ -1220,6 +1252,7 @@ struct SupplierTailOptimizer {
                     if (v > bestVal) {
                         bestVal = v; best = cand; improved = true;
                     }
+                 }
                 }
         }
         if (improved) plan = best;

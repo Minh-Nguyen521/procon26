@@ -1022,3 +1022,9 @@ changes needed for the 3 boards.
 # day-4 = 24-32 types); fleet-wide insurance taxes every day for a rare catastrophe — net loss.
 # CORRECT target: STO end-of-day reach for the dying patrol (strengthen SupplierTail, e.g.
 # more than 2-target visits or pre-reserve tanker idle BEFORE grace when someone <15%).
+
+# 2026-11-30 STO-REACH v2 (dying-first target ordering + 3rd target in tanker tail):
+# live d7471f1d n=3: W3-0, +18.3 dC3, +9.7 dC2 (its target board class — consistent)
+# live bab n=3: W2-L1, -8.3 (q2 outlier -47; wins +12/+10 typical)
+# combined n=6: W5-L1, mean +5.0. PROMOTED (default ON, STO_V2=0 reverts).
+# Mechanism verified: overnight top-ups now reach the dying patrol first.

@@ -2128,6 +2128,29 @@ public:
              nChainsTotal = std::max(nChainsTotal, sp.chain + 1);
          // GREEDY_NOISE state (#1): runner-up tracked in the candidate scan.
          long long bestGain2 = -1; int best2 = -1;
+         // C-1 HOPELESS-MEET TRACKER (collapse-day forensics d7471f1d: day-4
+         // types=18, day-6 ag0 2-moves — patrols booked crisis MEETs the
+         // tanker could never reach, then stood waiting the whole day). Lazy
+         // tanker projection: dawn cell until first booking; each booking
+         // advances it (service = rendezvous arrival + ~2 steps). The REAL
+         // timeline is rebuilt by compiler Phase-2 — this is only a booking-
+         // time viability gate, and by construction we NEVER book an event
+         // the projection can't serve, so the duty ledger stays coherent
+         // (unlike MEET_WAIT_CAP post-booking cancellation, live-harmful).
+         int tkT = 0, tkCell = -1;               // projected tanker time/cell
+         int tkDutyCnt = 0;                       // booked duties so far
+         for (int r = 0; r < A; ++r)
+             if (types[r] == AgentType::REFUEL) { tkCell = start[r].cell; break; }
+         static const bool hopeGate = getenv("HOPELESS_MEET")
+             ? atoi(getenv("HOPELESS_MEET")) == 1 : false; // C-1 default OFF:
+             // live d7471f1d n=3 W1-L2 mean -5.0 — the lazy projection is
+             // TOO pessimistic vs the real Phase-2 timeline (same fate as
+             // MEET_WAIT_CAP: any barrier between a patrol and its pump
+             // leaks servings). HOPELESS_MEET=1 to re-enable.
+         static const int hopeServe = getenv("HOPE_SERVE")
+             ? std::max(1, atoi(getenv("HOPE_SERVE"))) : 2; // tanker step-cost per duty
+         static const int hopeFrac = getenv("HOPE_FRAC_NUM")
+             ? std::max(1, atoi(getenv("HOPE_FRAC_NUM"))) : 35; // /100 of remaining day
          // CLUSTER-PHASE SWITCH (strategy check: "cover chains first, THEN
          // dense-farm nearby for max servings"): while any chain is still
          // reachable-but-unplanned, a fresh-chain spot within PHASE1_NEAR
@@ -2267,14 +2290,22 @@ public:
                         for (int k = 0; k < (int)spots.size(); ++k)
                             if (spots[k].cell == cell[a]) { curSpot = k; break; }
                     gain += 400LL * this->viaCount(curSpot, si);
-                    // P-3: staleness premium — cold spots pull harder.
-                    // Gate SPOT_AGE_OFF=1 restores legacy weights (A/B arm).
-                    static const bool ageOff = getenv("SPOT_AGE_OFF")
-                        && atoi(getenv("SPOT_AGE_OFF")) == 1;
-                    if (!ageOff && !this->spotAge_.empty()
-                        && si < (int)this->spotAge_.size()
-                        && this->spotAge_[si] > 0)
-                        gain = gain * (10 + std::min(6, this->spotAge_[si] * 2)) / 10;
+                     // P-3: staleness premium — cold spots pull harder.
+                     // multiplier = (10 + min(CAP, SLOPE*age))/10, i.e.
+                     // SPOT_AGE_SLOPE=2, SPOT_AGE_CAP=6 => x1.0..x1.6 (tuned
+                     // default from the promoted live-AB batch). Sweep axis:
+                     // steeper slope / higher cap pushes rotation harder.
+                     // Gate SPOT_AGE_OFF=1 restores legacy weights (A/B arm).
+                     static const bool ageOff = getenv("SPOT_AGE_OFF")
+                         && atoi(getenv("SPOT_AGE_OFF")) == 1;
+                     static const int ageSlope = getenv("SPOT_AGE_SLOPE")
+                         ? std::max(0, atoi(getenv("SPOT_AGE_SLOPE"))) : 2;
+                     static const int ageCap = getenv("SPOT_AGE_CAP")
+                         ? std::max(0, atoi(getenv("SPOT_AGE_CAP"))) : 6;
+                     if (!ageOff && !this->spotAge_.empty()
+                         && si < (int)this->spotAge_.size()
+                         && this->spotAge_[si] > 0)
+                         gain = gain * (10 + std::min(ageCap, this->spotAge_[si] * ageSlope)) / 10;
                     gain = gain * 1000 / (d + 1);
                     // contest penalty: other patrols heading near this spot
                     gain -= (long long)contested[dst] * 100;
@@ -2455,10 +2486,34 @@ public:
                         jamPad = 0;
                     }
                 }
+                bool bookMeetNow = false;
                 if (fuel[a] - this->ap_->fuel(cell[a], dst) < effMargin + jamPad
                     && hasRefueler(types, A)) {
+                    bookMeetNow = true;
+                    if (hopeGate && tkCell >= 0) {
+                        // C-1 viability: projected tanker arrival at this
+                        // rendezvous AFTER advancing through booked duties.
+                        int etaTk = tkT + this->ap_->steps(tkCell, dst);
+                        int remainDay = S - t[a];
+                        // hopeless if tanker arrives after patrol would burn
+                        // >hopeFrac% of its remaining day waiting, or past
+                        // day end with no slack for service.
+                        if (etaTk + hopeServe > S - 1
+                            || (etaTk - t[a]) * 100 > hopeFrac * remainDay) {
+                            bookMeetNow = false; // hopeless: patrol farms on
+                        }
+                    }
+                }
+                if (bookMeetNow) {
                     sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
                     fuel[a] = this->cfg_->F_max;
+                    // advance the lazy tanker projection through this duty
+                    if (tkCell >= 0) {
+                        int etaTk = tkT + this->ap_->steps(tkCell, dst);
+                        tkCell = dst;
+                        tkT = std::max(etaTk, t[a]) + hopeServe;
+                        ++tkDutyCnt;
+                    }
                 } else {
                     // GRACE TOP-UP (2026-11-29 tanker-tactics, P37 replay evidence:
                     // P37 pumps patrols mid-route 5+/day at 1-step cost — fuel
@@ -2483,6 +2538,14 @@ public:
                     if (graceTop && hasRefueler(types, A) && !lastDay
                         && fuel[a] < this->cfg_->F_max / 2
                         && (graceBudget <= 0 || graceMeetCnt < graceBudget)) {
+                        // grace ALSO obeys the hopeless gate: a top-up the
+                        // projected tanker can't serve is the same donation.
+                        bool graceViable = true;
+                        if (hopeGate && tkCell >= 0) {
+                            int etaTk = tkT + this->ap_->steps(tkCell, dst);
+                            if (etaTk + hopeServe > S - 1) graceViable = false;
+                        }
+                        if (graceViable) {
                         // tanker's dawn cell as proxy for its position (old
                         // worktree has no mid-plan tanker tracker; conservative
                         // — dawn cell IS its station until first duty books).
@@ -2500,7 +2563,15 @@ public:
                             fuel[a] = this->cfg_->F_max;
                             graceBooked = true;
                             ++graceMeetCnt;
+                            // advance the lazy tanker projection (grace duty)
+                            if (tkCell >= 0) {
+                                int etaTk = tkT + this->ap_->steps(tkCell, dst);
+                                tkCell = dst;
+                                tkT = std::max(etaTk, t[a]) + hopeServe;
+                                ++tkDutyCnt;
+                            }
                         }
+                        } // graceViable
                     }
                     if (!graceBooked) {
                         sched.macro[a][sched.len[a]++] = {MacroKind::GOTO_SPOT, best, -1};

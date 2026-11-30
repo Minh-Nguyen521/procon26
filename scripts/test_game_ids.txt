@@ -1006,3 +1006,9 @@ changes needed for the 3 boards.
 # b501dcef 366/304 (flat)
 # TOTAL 1847 vs old-best 1857 vs P37 2044 — redistributed: +48 on bab+aa3, -35 on d7471f1d (bad-day cluster)
 # REMAINING PATHOLOGY: mid-day collapses (d7471f1d day 4/6/7) = C-1 hopeless-MEET candidate board.
+
+# 2026-11-29 C-1 hopeless-MEET gate (lazy tanker projection at booking): live d7471f1d
+# n=3 ABBA W1-L2 mean -5.0 => WASH-NEG, default OFF (HOPELESS_MEET=1 to opt in).
+# PATTERN (3rd instance): every barrier between patrol and its pump loses servings —
+# the lazy projection overestimates tanker travel; real Phase-2 confirms tighter meets.
+# Collapse-days (d7471f1d day4 types=18) remain UNSOLVED — root cause is elsewhere.

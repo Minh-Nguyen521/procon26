@@ -1074,3 +1074,11 @@ changes needed for the 3 boards.
 # KEEP REGEN_SIM code (sim truth model) for future reference; REGEN_BONUS dead.
 # Process rule: ALWAYS `cmp build-best/hexudon_rest build-cmake/hexudon_rest` before
 # reading any paired campaign as evidence.
+
+# 2026-12-01 PARK_ROLLOUT (=1, DPRP tomorrow-rollout park oracle, T1-class): live bab
+# n=3 diffs -23/-36/+18 W1-L2 mean -13.7 => WASH-NEG. Rollout-oracle park picks slightly
+# WORSE dawn positions than the stock+brand+orphan proxy on this board. Not promoted
+# (default OFF). T1 "rest-with-dawn-harvest" idea: existing park already parks AT
+# fresh-brand spots with collectAtDayStart dawn-harvest — the remaining P37 gap is NOT
+# dawn-harvest placement on bab; deprioritize the rest-quota variant (park machinery
+# saturated).

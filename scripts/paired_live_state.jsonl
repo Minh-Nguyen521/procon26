@@ -1,6 +1,6 @@
-{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 0, "arm": "A", "c1": 32, "c2": 291, "c3": 336, "ts": 1795978735.173113, "label": "C1-hopeless-gate"}
-{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 0, "arm": "B", "c1": 32, "c2": 290, "c3": 332, "ts": 1795979025.130883, "label": "C1-hopeless-gate"}
-{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 1, "arm": "A", "c1": 32, "c2": 286, "c3": 317, "ts": 1795979317.166185, "label": "C1-hopeless-gate"}
-{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 1, "arm": "B", "c1": 32, "c2": 288, "c3": 330, "ts": 1795979607.741653, "label": "C1-hopeless-gate"}
-{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 2, "arm": "A", "c1": 32, "c2": 292, "c3": 346, "ts": 1795979897.265027, "label": "C1-hopeless-gate"}
-{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 2, "arm": "B", "c1": 32, "c2": 287, "c3": 352, "ts": 1795980189.7691882, "label": "C1-hopeless-gate"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 0, "arm": "A", "c1": 32, "c2": 287, "c3": 331, "ts": 1796007636.2542899, "label": "grace-yield-collapse-fix"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 0, "arm": "B", "c1": 32, "c2": 269, "c3": 302, "ts": 1796007923.2855291, "label": "grace-yield-collapse-fix"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 1, "arm": "A", "c1": 32, "c2": 267, "c3": 298, "ts": 1796008215.586585, "label": "grace-yield-collapse-fix"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 1, "arm": "B", "c1": 32, "c2": 284, "c3": 338, "ts": 1796008512.068916, "label": "grace-yield-collapse-fix"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 2, "arm": "A", "c1": 32, "c2": 280, "c3": 321, "ts": 1796008802.990099, "label": "grace-yield-collapse-fix"}
+{"board": "d7471f1d-387d-48c4-9c51-066b2003feb6", "quartet": 2, "arm": "B", "c1": 32, "c2": 299, "c3": 367, "ts": 1796009095.5732841, "label": "grace-yield-collapse-fix"}

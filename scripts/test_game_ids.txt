@@ -1012,3 +1012,13 @@ changes needed for the 3 boards.
 # PATTERN (3rd instance): every barrier between patrol and its pump loses servings —
 # the lazy projection overestimates tanker travel; real Phase-2 confirms tighter meets.
 # Collapse-days (d7471f1d day4 types=18) remain UNSOLVED — root cause is elsewhere.
+
+# 20261130 collapse-day autopsy (d7471f1d day-4 types=18, run vf5adef6):
+# ROOT CAUSE CHAIN: day-3 end ag1 fuel=1 (SupplierTail couldn't reach: tanker busy shadowing
+# grace-events of ag0 who was FULL) -> day-4 ag1 dawn fuel=1, crawls 10 steps, dead all day;
+# ag3 likewise dies mid-day; tanker shadows ag0 (fuel 100) uselessly all day. -14 types.
+# FIX ATTEMPT GRACE_YIELD (withhold grace when other patrol <15% tank): live n=3 W1-L2
+# mean -19 => HARMFUL => OFF default. LESSON: day-4 collapse is a TAIL event (other runs
+# day-4 = 24-32 types); fleet-wide insurance taxes every day for a rare catastrophe — net loss.
+# CORRECT target: STO end-of-day reach for the dying patrol (strengthen SupplierTail, e.g.
+# more than 2-target visits or pre-reserve tanker idle BEFORE grace when someone <15%).

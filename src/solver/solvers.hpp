@@ -2535,7 +2535,34 @@ public:
                     static const int graceBudget = getenv("GRACE_BUDGET")
                         ? atoi(getenv("GRACE_BUDGET")) : 4;
                     bool graceBooked = false;
+                    // GRACE YIELD-TO-DYING (collapse-day forensics vf5adef6:
+                    // day-4 tanker spent the whole day SHADOWING ag0 at fuel
+                    // 100 (grace events for a full tank) while ag1 (fuel 1)
+                    // and ag3 (fuel 1) stood dead. The greedy agent loop asks
+                    // per-agent; nobody checks the fleet. Gate: withhold this
+                    // half-tank grace booking if any OTHER patrol is currently
+                    // at critical fuel (<15% F_max) — the tanker belongs to
+                    // the dying first. Env GRACE_YIELD=0 to A/B.
+                    static const bool graceYield = getenv("GRACE_YIELD")
+                        ? atoi(getenv("GRACE_YIELD")) != 0 : false;
+                    // live d7471f1d n=3: W1-L2 mean -19 => OFF default. The
+                    // collapse-day (types=18) it targeted is a TAIL event
+                    // (all other runs day-4: 24-32); a fleet-wide heuristic
+                    // taxing every day to insure a rare catastrophe is
+                    // net-negative. Collapse root: day-3 STO miss (ag1
+                    // overnight fuel=1) — to fix, strengthen STO reach,
+                    // not constrain grace.
+                    bool fleetCritical = false;
+                    if (graceYield) {
+                        for (int b = 0; b < A; ++b) {
+                            if (b == a || types[b] != AgentType::PATROL) continue;
+                            if (fuel[b] * 100 < this->cfg_->F_max * 15) {
+                                fleetCritical = true; break;
+                            }
+                        }
+                    }
                     if (graceTop && hasRefueler(types, A) && !lastDay
+                        && !fleetCritical
                         && fuel[a] < this->cfg_->F_max / 2
                         && (graceBudget <= 0 || graceMeetCnt < graceBudget)) {
                         // grace ALSO obeys the hopeless gate: a top-up the

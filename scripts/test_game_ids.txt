@@ -1033,3 +1033,9 @@ changes needed for the 3 boards.
 # replans of tomorrow per finalist with varied GREEDY_NOISE draws, best-of-K compared
 # before final adopt. LIVE bab W3-0 +25.3 dC3 (c2 clean), d7471f1d W1-L2 -0.3 (wash);
 # combined n=6 W4-L2 +12.5. PROMOTED default 6 (PORT2_K=0 legacy).
+
+# 2026-11-30 PARK_JOINT_ON (dawn joint submodular allocation, co-park prerequisite):
+# bab n=3 +12.7, d747 n=3 -1.7, bab-ext n=5 -10.2 => combined n=11 W6-L5 ~ WASH.
+# NOT promoted (stays env-gated OFF). B-arm peaks 410/415 today — general band rising.
+# Session totals now: 6 promotions live (GRACE, SPOT_AGE, STO_V2, PORT2) + 10 verified
+# wash/harmful reverts. Production stack: f1cfb2e+GRACE+SPOT_AGE+STO_V2+PORT2_K6.

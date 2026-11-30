@@ -1063,3 +1063,14 @@ changes needed for the 3 boards.
 #   both modes; 6 pre-existing sim_extra FAILs confirmed on pristine HEAD (not from T4).
 # - REGEN_BONUS=N: greedy late-arrival dup-claim bonus (arrival >= 70 steps after first
 #   claim, stock window). Default 0 (off). NEXT: campaign REGEN_BONUS=300 + REGEN_SIM=1.
+
+# 2026-11-30 (late) T4 REGEN-ARBITRAGE verdict: HARMFUL, env-gated OFF (REGEN_SIM=0, REGEN_BONUS=0).
+# Lesson (binary-sync): run_match.sh runs build-cmake/, build went to build-best/ — first
+# n=3 "campaign" (+11.7) tested OLD binary (pure noise); after syncing the binary, TRUE
+# result: q0 A=354 B=427 (-73), q1 A=334 B=381 (-47) => mean -60, decisive harm.
+# Mechanism: REGEN_BONUS=300 + 70-step-window dup-claim lure sends patrols to drained
+# spots; the regen model in sim may be right per-agent-per-day but the bonus mispredicts
+# WHICH spot will have stock when we arrive => white-knuckle servings lost.
+# KEEP REGEN_SIM code (sim truth model) for future reference; REGEN_BONUS dead.
+# Process rule: ALWAYS `cmp build-best/hexudon_rest build-cmake/hexudon_rest` before
+# reading any paired campaign as evidence.

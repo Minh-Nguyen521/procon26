@@ -997,3 +997,18 @@ changes needed for the 3 boards.
 # gentle 1/3 (x1.0-1.3): n=3 W1-L2 mean -11.7 => weaker also loses
 # DEFAULT 2/6 (x1.0-1.6) bracketed as LOCAL OPTIMUM from both sides; B-arm peaks 399/405.
 # SPOT_AGE stays promoted at 2/6 — no further tuning justified by data.
+
+# 2026-11-29 FINAL 5-board production sweep (f1cfb2e+GRACE+SPOT_AGE 2/6), n=1:
+# d7471f1d 300/270 (day4 types=18 COLLAPSE, day6-7 ag0 2-moves strand — pathology persists here)
+# aa3bb06f 448/314 (record-high, gap to P37 narrowed to -35)
+# bab7743c 390/309 (production config validated, +35 over old-best)
+# ff3e79e8 343/285 (still cursed board)
+# b501dcef 366/304 (flat)
+# TOTAL 1847 vs old-best 1857 vs P37 2044 — redistributed: +48 on bab+aa3, -35 on d7471f1d (bad-day cluster)
+# REMAINING PATHOLOGY: mid-day collapses (d7471f1d day 4/6/7) = C-1 hopeless-MEET candidate board.
+
+# 2026-11-29 C-1 hopeless-MEET gate (lazy tanker projection at booking): live d7471f1d
+# n=3 ABBA W1-L2 mean -5.0 => WASH-NEG, default OFF (HOPELESS_MEET=1 to opt in).
+# PATTERN (3rd instance): every barrier between patrol and its pump loses servings —
+# the lazy projection overestimates tanker travel; real Phase-2 confirms tighter meets.
+# Collapse-days (d7471f1d day4 types=18) remain UNSOLVED — root cause is elsewhere.

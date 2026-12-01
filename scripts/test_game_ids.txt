@@ -1185,3 +1185,15 @@ changes needed for the 3 boards.
 # P37 absence explained: the id-81 fronting token (commented .env line used as
 # P37_TOKEN by auto_battle.py) EXPIRED 2026-11-29 — needs manual re-login refresh.
 # Token id 82 expires ~EOD 12-02: refresh BOTH soon.
+
+# 2026-12-01 DAWN_SAFE PROMOTED (swarm tactic #4, dead-agent forensics):
+# Two-tier lexicographic park: patrol with end-fuel < DAWN_SAFE_THETA=15 parks at
+# the best-value stocked spot within DAWN_SAFE_R=6 hex of the tanker's PROJECTED
+# end cell (last duty position, not spawn); survival overrides dawn-value tier.
+# Forensic origin: d7471f1d ag2 ended d4 fuel=3 at cell 1016 (far half of map,
+# tanker busy both d4+d5) => TWO consecutive dead days, types 28->20.
+# Paired live vs OFF: d7471f1d n=3 W3-0 mean dC3=+19.7 (+34/+6/+19);
+# bab7743c n=2 W2-0 mean +29.5 (+33/+26). CLEAN SWEEP 5/5 pairs — the only
+# mechanism besides PORT2 to win every pair at n>=2 per board. Default ON.
+# Stack now: f1cfb2e + GRACE + SPOT_AGE + STO_V2 + PORT2_K6 + TAIL_RESERVE + DAWN_SAFE.
+# NOTE: P37 id-81 token still expired; id-82 expires EOD 12-02 — refresh both.

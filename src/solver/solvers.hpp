@@ -917,6 +917,86 @@ struct EndOfDayOptimizer {
             // spot reachable within idle. Simplification: candidate cells are the
             // spots themselves; we then shift off Road if we'd land on one.
             const int INFd = 0x7fff;
+            // DAWN_SAFE (2026-12-01, swarm tactic #4; forensics: d7471f1d ag2
+            // ended d4 at fuel=3 cell 1016 while the tanker spent the day on
+            // the other half of the map; grace radius-4 never reached it and
+            // the tanker was busy d4 AND d5 — TWO consecutive dead days,
+            // types 28->20). Two-tier OVERRIDE of the value-argmax park:
+            // when end-fuel < DAWN_SAFE_theta (default 15), survival is
+            // lexicographic — park at the best-value cell AMONG those
+            // within DAWN_SAFE_R (default 6 hex) of the tanker's PROJECTED
+            // END (its last scheduled duty cell / current station), falling
+            // back to any reachable cell near that anchor if no spot
+            // qualifies. Dawn-harvest is sacrificed only when the tier
+            // fires, i.e. exactly when a dead morning is otherwise imminent.
+            // DAWN_SAFE=0 disables (A/B arm).
+            static const bool dawnSafe = getenv("DAWN_SAFE")
+                ? atoi(getenv("DAWN_SAFE")) != 0 : true;
+            // ^ PROMOTED 2026-12-01: paired live W5-0 CLEAN (d7471f1d +19.7
+            // n=3, bab7743c +29.5 n=2 — every single pair positive; strongest
+            // result since PORT2). Origin: two-consecutive-dead-day forensics
+            // (ag2 fuel=3 at cell 1016, tanker on the far half of the map).
+            static const int dsTheta = getenv("DAWN_SAFE_THETA")
+                ? atoi(getenv("DAWN_SAFE_THETA")) : 15;
+            static const int dsRadius = getenv("DAWN_SAFE_R")
+                ? atoi(getenv("DAWN_SAFE_R")) : 6;
+            if (dawnSafe && isPatrol && fuel < dsTheta && !isDayLast) {
+                // anchor = tanker's projected end cell (scheduled end, not spawn)
+                int anchor = -1;
+                for (int r = 0; r < A; ++r) {
+                    if (start[r].type != AgentType::REFUEL) continue;
+                    if (anchor < 0) anchor = start[r].cell;
+                }
+                for (int r = 0; r < A; ++r) {
+                    if (start[r].type != AgentType::REFUEL) continue;
+                    int c = start[r].cell, t = 0;
+                    for (const Action& act : plan.perAgent[r]) {
+                        if (act.kind == Action::MOVE) {
+                            c = act.target;
+                            t += grid->cost(0, RoadState::CLEAR).first;
+                        } else t += act.k;
+                    }
+                    (void)t;
+                    anchor = c; // last refueler's final cell
+                }
+                if (anchor >= 0) {
+                    // candidates: stocked spots within dsRadius of anchor,
+                    // reachable within our idle/fuel; maximize (value, -dist).
+                    int dsBest = -1; int dsScore = INT_MIN;
+                    for (int si = 0; si < (int)map->spots.size(); ++si) {
+                        int scell = map->spots[si].cell;
+                        int da = ap->steps(anchor, scell);
+                        int dc = ap->steps(cell, scell);
+                        if (da < 0 || da > dsRadius) continue;
+                        if (dc < 0 || dc > idle) continue;
+                        int stock = spotRemainingStock.empty()
+                                  ? 1 : spotRemainingStock[si];
+                        int sc = stock * 100 - dc - da * 10;
+                        if (sc > dsScore) { dsScore = sc; dsBest = si; }
+                    }
+                    if (dsBest >= 0) {
+                        // emit path to safety spot (fuel-checked)
+                        int target2 = map->spots[dsBest].cell;
+                        if (target2 != cell) {
+                            size_t undo2 = plan.perAgent[a].size();
+                            int u = cell, moved2 = 0, fuel2 = fuel;
+                            bool fail2 = false;
+                            while (u != target2) {
+                                int h = ap->hop(u, target2);
+                                if (h < 0) { fail2 = true; break; }
+                                auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                                if (cf > fuel2) { fail2 = true; break; }
+                                plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                                moved2 += cs; fuel2 -= cf;
+                                if (moved2 > idle) { fail2 = true; break; }
+                                u = h;
+                            }
+                            if (fail2) plan.perAgent[a].resize(undo2);
+                            else continue; // safety tier decided this park
+                        } else continue;
+                    }
+                }
+            }
             int bestSpot = -1; int bestScore = -1;
             // low-tank patrols: strongly prefer reachable-by-tanker parking.
             // SupplierTail can reach ~any cell within the refueler's trailing

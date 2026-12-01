@@ -2651,6 +2651,38 @@ public:
                          && this->spotAge_[si] > 0)
                          gain = gain * (10 + std::min(ageCap, this->spotAge_[si] * ageSlope)) / 10;
                      gain = gain * 1000 / (d + 1);
+                     // CLUSTER_PULL (2026-12-02, live 004df232 forensics:
+                     // winner 78 nets 0.176 srv/fuel vs our 0.106 — its routes
+                     // chain through the central brand-dense band while ours
+                     // sprawl to corners; the density gap IS the c3 gap 190 vs
+                     // 316). Position-geography continuation credit (distinct
+                     // from REGRET_GAMMA which was a tier-echo and washed):
+                     // +pull proportional to how many CLAIMABLE stocked spots
+                     // sit within CLUSTER_R hex of si, scaled by CLUSTER_W.
+                     // Fires only once we're post-coverage (all chains seen)
+                     // to avoid trapping the day-1 c1 sweep in one region.
+                     // Env CLUSTER_PULL=0 off (A/B arm).
+                     {
+                         static const int clPull = getenv("CLUSTER_PULL")
+                             ? atoi(getenv("CLUSTER_PULL")) : 0;
+                         static const int clR = getenv("CLUSTER_R")
+                             ? std::max(1, atoi(getenv("CLUSTER_R"))) : 5;
+                         if (clPull > 0 && this->regretNS_ > 0
+                             && (int)spots.size() <= this->VIA_MAX_SPOTS
+                             && unionChains.count() >= (size_t)nChainsTotal) {
+                             int near = 0;
+                             for (int sj = 0; sj < (int)spots.size(); ++sj) {
+                                 if (sj == si) continue;
+                                 if (claimed.test(sj)) continue;
+                                 if (claimedCount[sj] >= (int)spots[sj].maxStock) continue;
+                                 if (claimedBy[a].test(sj)) continue;
+                                 int dd = this->regretD(si, sj);
+                                 if (dd < 0 || dd > clR) continue;
+                                 ++near;
+                             }
+                             gain += (long long)clPull * near;
+                         }
+                     }
                      // REGRET-2 (A3 spec): candidates whose NEIGHBORHOOD
                      // continues paying beat equal-gain loners — attacks the
                      // 10.1 vs 8.7 step/pickup myopia. Continuation = best

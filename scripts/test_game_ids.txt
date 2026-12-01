@@ -1221,3 +1221,16 @@ changes needed for the 3 boards.
 # 45% with similar move counts), not refuel count alone.
 # bench5 offline harness now has 13 real boards converted (/tmp/board_*.board)
 # — future solver changes can triage offline before burning live runs.
+
+# 2026-12-02 CLUSTER_PULL (geo-continuation credit, live-004df232 route-efficiency
+# forensics: winner 0.176 srv/fuel vs ours 0.106): post-coverage +CLUSTER_W*near
+# (claimable stocked spots within 5 hex). Offline 13-board sweep vs base:
+# w200 -142 tot (2 up/6 down), w800 -211 (2/7), w2000 -282 (1/9) => MONOTONE
+# HARMFUL with weight. Post-coverage cluster bias traps agents in local minima
+# away from the fresh-stock frontier; the winner's advantage is NOT greedy pull
+# strength (likely global route planning: beam/multi-trial). Default CLUSTER_PULL=0.
+# LIVE-GAP summary for next session: deficit-board routing is a GLOBAL problem —
+# candidates: beam-search width-up on portions-tier, P37-style best-of-N replan
+# with SPREAD penalties (their observed kinds: agents converge to SAME rich spots
+# via multi-claim, stock=4/spot boards), or min-cost-flow assignment.
+# Offline harness: /tmp/board_*.board (13 boards) via PROD_ASSIGN=1 bench5.

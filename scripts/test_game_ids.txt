@@ -1197,3 +1197,13 @@ changes needed for the 3 boards.
 # mechanism besides PORT2 to win every pair at n>=2 per board. Default ON.
 # Stack now: f1cfb2e + GRACE + SPOT_AGE + STO_V2 + PORT2_K6 + TAIL_RESERVE + DAWN_SAFE.
 # NOTE: P37 id-81 token still expired; id-82 expires EOD 12-02 — refresh both.
+
+# 2026-12-01 FINAL 5-BOARD SWEEP (stack + TAIL_RESERVE + DAWN_SAFE):
+# d747 328 / aa3 410 / bab 364 / ff3 368 / b501 359 => TOTAL 1829 (band-equiv,
+# n=1 noise +-60). ff3e79e8 +39 (329->368, near P37-parity 371!) — biggest single
+# board improvement today. d747 328 looks like a bad draw (paired DAWN_SAFE on
+# the same board measured +19.7; band 314-376). Telemetry shows the d4 twin-zero
+# dawn (ag1=1, ag3=0 with tanker busy tkIdle=2) survived to healthy d5 (36/32/72)
+# — DAWN_SAFE d7-rescue visible (ag0 3->100 at d8 within one day).
+# Stack confirmed stable overall; paired verdicts remain the promote evidence.
+# TODO: refresh id-81 (P37) + id-82 tokens; watch d747 for repeat of the 328 draw.

@@ -1100,3 +1100,24 @@ changes needed for the 3 boards.
 # dawn-fuel=1 far from tanker. TRUE fix for the tail event remains open;
 # candidates: reserve tanker trailing idle fraction, or dawn-aware park of
 # dying patrols near tanker lane at day-3 EOD.
+
+# 2026-12-01 SWARM PHASE-1 DIAGNOSTIC (10-agent strategy round on "never all-dry"):
+# Implemented fleet-health telemetry (JSON "fleet_health" lines in engine game log:
+# per-day h_min/h_mean/h_lt25/tanker_tail_idle/dawn_fuel, logged after final submit).
+# 6 diagnostic runs (3x d7471f1d, 3x bab7743c), identical engines, PURE OBSERVATION.
+# RESULTS (n=60 days):
+#   - Dry-dawn (h_min<10) frequency: 33/60 = 55% — CHRONIC, not tail. Every match.
+#   - Precursor->next-day-crash precision: 3/33 (9%) — low; most dry-dawns are rescued
+#     by dawn FUEL_CRAWL/MEET and the day still nets 25-32 types.
+#   - Crash sensitivity: 3/3 crashes had a precursor, 0 missed. All 3 crashes followed
+#     dry-days with LOW tanker trailing idle (1,4,26... d747 d5->d6: tkIdle=4 then 24):
+#     dry + busy-tanker = crash; dry + idle-tanker = rescued. The 2-variable signature
+#     (h_min AND tk_tail_idle) is the discriminant, not h_min alone.
+# CONCLUSION: correct lever is REDUCING dry-dawn frequency (booking-time fuel floors /
+# tail-reservation), and the responder should trigger on the (h_min, tkIdle) pair.
+# Process notes: run_match.sh score_of_me rename bug (archive section silently skipped
+# since morning — all today's runs lost replay.json archiving) FIXED. 6 pre-existing
+# sim_extra FAILs confirmed to predate T4 (present at pristine HEAD).
+# NEXT per swarm plan: tactic #5 soft tail-reserve (decline-new-grace when it would
+# strand a <E_MIN patrol AND eat the tail) targeting the crash signature; then #2
+# greedy fuel floor for the chronic 55%.

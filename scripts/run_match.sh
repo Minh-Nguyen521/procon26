@@ -87,10 +87,10 @@ except Exception as e:
 # print the section that applies.
 if [ "${IS_PRACTICE:-}" != "0" ]; then
   echo "--- practice score:"
-  score_of_me "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID"
+  score_of "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID"
 fi
 echo "--- our result:"
-score_of_me "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID"
+score_of "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID"
 
 # --- archive server-side ground truth for later study (LLM postmortems) ---
 curl -s -m 20 "$HEXUDON_API_BASE/api/game/result?game_id=$GAME_ID" \

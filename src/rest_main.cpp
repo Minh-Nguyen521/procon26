@@ -1704,6 +1704,52 @@ int main() {
         // day-gate (server already advanced) still protects against dupes.
         if (daySubmittedOk) submittedDay = dayDone;
 
+        // FLEET-HEALTH TELEMETRY (A7, 2026-12-01 swarm plan step 1):
+        // one JSON line per day with the end-of-day fuel distribution +
+        // tanker trailing idle — the dry-day precursor signal the collapse
+        // forensics (vf5adef6: day-3 min end-fuel=1 → day-4 types=18) needs.
+        // Pure observation: no engine behavior change. Analyzer joins these
+        // with replay.json per-day types to (a) count dry-day frequency,
+        // (b) measure precursor precision before any intervention gate.
+        if (daySubmittedOk) {
+            CoreSimulator csH;
+            SimResult rH = csH.simulate(bi.map, grid, rules, bi.cfg, day, states, plan);
+            if (rH.ok) {
+                int hMin = INT_MAX, hSum = 0, hLt25 = 0, nPat = 0;
+                int tankerTrailingIdle = 0;
+                char dawnBuf[128] = "";
+                int dawnLen = 0;
+                for (int a = 0; a < A; ++a) {
+                    if (types[a] == AgentType::PATROL) {
+                        int f = rH.endStates[a].fuel;
+                        if (f < hMin) hMin = f;
+                        hSum += f;
+                        if (f < 25) ++hLt25;
+                        ++nPat;
+                        dawnLen += snprintf(dawnBuf + dawnLen,
+                                            sizeof(dawnBuf) - dawnLen,
+                                            "%s%d", dawnLen ? "," : "", f);
+                    }
+                }
+                for (int r = 0; r < A; ++r) {
+                    if (types[r] != AgentType::REFUEL) continue;
+                    // trailing idle = contiguous WAIT at plan tail
+                    int idle = 0;
+                    const auto& acts = plan.perAgent[r];
+                    for (int i = (int)acts.size() - 1; i >= 0; --i) {
+                        if (acts[i].kind != Action::WAIT) break;
+                        idle += acts[i].k;
+                    }
+                    tankerTrailingIdle = std::max(tankerTrailingIdle, idle);
+                }
+                logf("{\"ev\":\"fleet_health\",\"day\":%d,\"h_min\":%d,"
+                     "\"h_mean\":%.1f,\"h_lt25\":%d,\"tanker_tail_idle\":%d,"
+                     "\"dawn_fuel\":[%s]}",
+                     dayDone, hMin, nPat ? (double)hSum / nPat : 0.0,
+                     hLt25, tankerTrailingIdle, dawnBuf);
+            }
+        }
+
         // research #6: Park-then-Re-SA — from THIS day's final (parked +
         // tail-mined) plan end-states, sketch tomorrow's schedule with a
         // short SA. Parking shaped the dawn positions/fuel; matchMask

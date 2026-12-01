@@ -1350,8 +1350,16 @@ struct PatrolTailHarvest {
             // leaves patrols with a bare MOVE tail (only refuelers get a
             // padded WAIT), so the old WAIT-check never fired.
             int tEnd = 0, pos = baseR.endStates[a].cell;
-            for (const auto& seg : baseR.timelines[a])
-                tEnd = std::max(tEnd, seg.t1);
+            // IDLEM_LEGACY=1 restores the buggy max-t1-over-all-segments
+            // (pad-WAIT counted as busy => miner never fires) for A/B.
+            static const bool idlemLegacy = getenv("IDLEM_LEGACY")
+                && atoi(getenv("IDLEM_LEGACY")) == 1;
+            for (const auto& seg : baseR.timelines[a]) {
+                if (idlemLegacy) { tEnd = std::max(tEnd, seg.t1); continue; }
+                if (seg.moving) tEnd = std::max(tEnd, seg.t1);
+                else if (seg.waiting && seg.t1 < day.steps)
+                    tEnd = std::max(tEnd, seg.t1); // booked WAIT only, not pad
+            }
             int idleT = day.steps - tEnd;
             if (idleT < 4) continue; // need >=4 idle steps to detour
             int t = tEnd;
@@ -1460,11 +1468,49 @@ struct IdleMiner {
         for (int a = 0; a < A; ++a) {
             if (start[a].type != AgentType::PATROL) continue;
             int tEnd = 0, pos = baseR.endStates[a].cell;
-            for (const auto& seg : baseR.timelines[a])
-                tEnd = std::max(tEnd, seg.t1);
+            // IDLEM_LEGACY=1 restores the buggy max-t1 (A/B arm).
+            static const bool idlemLegacy2 = getenv("IDLEM_LEGACY")
+                && atoi(getenv("IDLEM_LEGACY")) == 1;
+            // 2026-12-01 FIX (portions-gap forensics): the old tEnd took the
+            // max t1 over ALL timeline segments — including the plan's pad
+            // WAITs — so idleT was always ~0 and the miner NEVER fired
+            // (zero "idle-miner accepted" lines in every archived run;
+            // aa3 leaves ~115 spare stock/day unused; 448 vs P37 479).
+            // Correct idle start = the END of the last WORK segment (move
+            // or booked MEET wait); standing-steps after that are free
+            // mining time. EOD park bias still applies afterwards because
+            // finalize runs the miner BEFORE the park stage... (legacy
+            // order: miner then STO) — end position may drift, exact-sim
+            // gate + park stage downstream still validate.
+            for (const auto& seg : baseR.timelines[a]) {
+                if (idlemLegacy2) { tEnd = std::max(tEnd, seg.t1); continue; }
+                if (seg.moving) tEnd = std::max(tEnd, seg.t1);
+                else if (seg.waiting && seg.actIdx >= 0) {
+                    // a WAIT that is part of the plan's booked content —
+                    // treated as busy (MEET waits, jam waits). Pad-WAITs
+                    // lack a reliable marker, so approximate: any WAIT whose
+                    // t1 == day.steps is the terminal pad.
+                    if (seg.t1 < day.steps) tEnd = std::max(tEnd, seg.t1);
+                }
+            }
             int idleT = day.steps - tEnd;
-            if (idleT < 4) continue;
-            int t = tEnd;
+             if (idleT < 4) continue;
+             // 2026-12-01 v2 SAFETY: mining must not buy portions with
+             // tomorrow's morning. bab paired n=4 W1-L3 -10.8: the miner's
+             // extra trips drained end-of-day fuel (post-fix dawn h_mins
+             // 0-9 on bab vs 19-68 legacy) and displaced park cells; aa3
+             // (+6.2 W3-L1) tolerated it. Gates: (a) per-trip fuel reserve —
+             // projected end fuel must stay >= IDLEM_FLOOR (default 30);
+             // (b) RETURN-TO-BASE — after mining, walk home to the pre-mining
+             // cell if steps permit, restoring the EOD park position and the
+             // overnight-refuel rendezvous (same invariant PIPE_FIX sought,
+             // achieved without pipeline reorder). Both legs inside the
+             // exact-sim gate as before.
+             static const int idlemFloor = getenv("IDLEM_FLOOR")
+                 ? atoi(getenv("IDLEM_FLOOR")) : 30;
+             int fuelNow = baseR.endStates[a].fuel;
+             int pos0 = pos; // remember park/dock cell
+             int t = tEnd;
             // per-(agent,spot) dedup from baseR
             bool mineTaken[512] = {false};
             for (const auto& h : baseR.harvest)
@@ -1483,6 +1529,18 @@ struct IdleMiner {
                     int d = ap->steps(p2, map->spots[si].cell);
                     if (d < 0) continue;
                     if (d + 1 > day.steps - t2) continue; // must fit incl. settle
+                    // v2 fuel gate: don't volunteer below the floor
+                    {
+                        int fCost = 0;
+                        int u = p2;
+                        while (u != map->spots[si].cell) {
+                            int hh = ap->hop(u, map->spots[si].cell);
+                            if (hh < 0) { fCost = INT_MAX; break; }
+                            fCost += grid->cost(u, RoadState::CLEAR).second;
+                            u = hh;
+                        }
+                        if (fuelNow - fCost < idlemFloor) continue;
+                    }
                     long long den = 100000LL / (d + 1);
                     if (den > bestDen) { bestDen = den; bestSi = si; }
                 }
@@ -1502,6 +1560,30 @@ struct IdleMiner {
                 ++visits;
                 mineTaken[bestSi] = true;
                 if (stock[bestSi] > 0) --stock[bestSi];
+                // fuel bookkeeping for the floor gate
+                {
+                    int fCost = 0;
+                    int u = (visits == 1) ? pos0 : p2; // approx: leg start
+                    u = p2; // we already moved; approximate with current p2 leg
+                    (void)u;
+                    // subtract this leg's fuel (recomputed cheaply: distance * plain cost upper bound)
+                    fCost = ap->fuel(pos0, p2); // total fuel spent from base so far (upper bound)
+                    fuelNow = baseR.endStates[a].fuel - fCost;
+                }
+            }
+            // v2 return-to-base: walk home before the pad WAIT if it fits
+            if (p2 != pos0) {
+                int dHome = ap->steps(p2, pos0);
+                if (dHome >= 0 && t2 + dHome <= day.steps) {
+                    while (p2 != pos0) {
+                        int h = ap->hop(p2, pos0);
+                        if (h < 0) break;
+                        auto [cs, cf] = grid->cost(p2, day.roadState[p2]);
+                        if (t2 + cs > day.steps) break;
+                        acts.push_back({Action::MOVE, h, 0});
+                        t2 += cs; p2 = h;
+                    }
+                }
             }
             if (visits == 0) continue;
             if (t2 < day.steps) acts.push_back({Action::WAIT, 0, day.steps - t2});

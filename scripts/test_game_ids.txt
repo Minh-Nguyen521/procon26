@@ -1140,3 +1140,27 @@ changes needed for the 3 boards.
 # cancels confirmed duties — duty-ledger law respected). Diagnostic-driven:
 # targets the (h_min<10 AND low tanker tail-idle) crash signature found in the
 # 60-day telemetry run. First promotion since PORT2_K=6.
+
+# 2026-12-01 IDLE-MINER ZOMBIE FIX (portions-gap forensics aa3/bab):
+# ROOT CAUSE: IdleMiner computed tEnd = max t1 over ALL timeline segments —
+# including the compiler's terminal pad-WAIT — so idleT was always ~0 and the
+# miner NEVER FIRED in the entire history (0 "idle-miner accepted" lines
+# across all 229 archived game logs). Meanwhile aa3 leaves ~115 spare
+# stock-servings/DAY unharvested (160 stock vs 35-54 taken); gap vs P37 on
+# aa3 = 31 srv total.
+# FIX: tEnd now = end of last WORK (moving) or BOOKED-wait segment; terminal
+# pad-WAIT (t1==day.steps, not booked) counts as free mining time. Same fix in
+# PatrolTailHarvest (IDLEM_OFF arm). Exact-sim gate unchanged (strict portions
+# improvement + chains nondecreasing), stock dedup unchanged.
+# SMOKE aa3bb06f solo: c3 425 (band was 418), miner fires daily. Validating via
+# paired campaign next (aa3+bab, n=3 pairs each).
+
+# 2026-12-01 MINER-FIX v1 VERDICT (paired n=4 each, fix vs IDLEM_LEGACY bug-arm):
+# aa3bb06f: W3-L1 mean dC3=+6.2 dC2=+2.2 (q0 +34) — POSITIVE.
+# bab7743c: W1-L3 mean dC3=-10.8 dC2=-4.0 — NEGATIVE, mechanism understood:
+# telemetry shows FIX-arm bab dawn h_mins collapsed to 0-9 (vs legacy 19-68):
+# mining trips burn end-of-day fuel + displace EOD park cells (breaks STO
+# rendezvous), costing tomorrow's morning more than the mined portions.
+# => v2 SAFETY GATES added (env-gated, default ON): IDLEM_FLOOR=30 per-trip
+# fuel reserve + RETURN-TO-BASE walk home before pad-WAIT. v2 campaign next
+# on bab FIRST (the board that broke v1), then 5-board sweep if clean.

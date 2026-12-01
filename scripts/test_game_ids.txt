@@ -1121,3 +1121,22 @@ changes needed for the 3 boards.
 # NEXT per swarm plan: tactic #5 soft tail-reserve (decline-new-grace when it would
 # strand a <E_MIN patrol AND eat the tail) targeting the crash signature; then #2
 # greedy fuel floor for the chronic 55%.
+
+# 2026-12-01 TAIL_RESERVE v1 (swarm tactic #5): decline COMFORT grace bookings
+# (patrol fuel >= TAIL_E_MIN=5) when the projected tanker would end with < TAIL_BUDGET=24
+# trailing idle steps; rescue bookings always pass; booking-time only (ledger law).
+# Interim live n=5 (d7471f1d x3, bab x2): W3-L1 mean dC3=+4.2 dC2=+4.8.
+# d7471f1d (crash-class board): ALL 3 pairs positive (+15/+5/+2 dC3) — matches the
+# (dry + busy-tanker) crash signature this targets. bab (control): wash (0,-1).
+# Not yet promoted (n=5, need stronger margin). EXTEND d747 pairs to n>=5 on the
+# target board before verdict.
+
+# 2026-12-01 TAIL_RESERVE FINAL + PROMOTED: d7471f1d extended to n=5:
+# W4-L1 mean dC3=+7.4 dC2=+5.6 (q3 +22 the largest single pair win since PORT2).
+# Combined with bab control wash: overall n=7 W4-L2 mean +4.9. PROMOTED default ON
+# (TAIL_RESERVE=0 kill-switch retained). Mechanism recap: comfort grace bookings
+# (fuel>=TAIL_E_MIN=5) declined when they'd leave the tanker < TAIL_BUDGET=24
+# trailing-idle steps; rescue bookings always pass; booking-time only (never
+# cancels confirmed duties — duty-ledger law respected). Diagnostic-driven:
+# targets the (h_min<10 AND low tanker tail-idle) crash signature found in the
+# 60-day telemetry run. First promotion since PORT2_K=6.

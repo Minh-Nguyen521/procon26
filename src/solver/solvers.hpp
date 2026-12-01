@@ -2718,7 +2718,28 @@ public:
                     // unlimited behavior), >0 sets bookings-per-day.
                     static const int graceBudget = getenv("GRACE_BUDGET")
                         ? atoi(getenv("GRACE_BUDGET")) : 4;
-                    bool graceBooked = false;
+                     // TAIL-RESERVE (2026-12-01 swarm tactic #5, diagnostic-
+                     // driven): the crash signature is (dry patrol at EOD) AND
+                     // (tanker trailing idle eaten by comfort duties). GRACE
+                     // bookings by comfortable patrols (fuel >= TAIL_E_MIN)
+                     // that would consume the last TAIL_BUDGET steps of the
+                     // tanker's day are DECLINED at booking time — the
+                     // tanker's evening stays free for STO overnight rescue.
+                     // Rescue bookings (patrol fuel < TAIL_E_MIN) always
+                     // pass — dying patrols keep priority (dying-first STO
+                     // ordering analog). Booking-time decline only: never
+                     // cancels a confirmed duty (duty-ledger law). Env
+                     // TAIL_RESERVE=1 opts in (default OFF until validated).
+                     static const bool tailReserve = getenv("TAIL_RESERVE")
+                         ? atoi(getenv("TAIL_RESERVE")) != 0 : true;
+                     // ^ PROMOTED 2026-12-01: live d7471f1d n=5 W4-L1 mean dC3
+                     // +7.4 / dC2 +5.6 (all-signature board); bab control n=2
+                     // wash (0,-1) as expected for a tail-targeting gate.
+                     static const int tailBudgetMin = getenv("TAIL_BUDGET")
+                         ? std::max(0, atoi(getenv("TAIL_BUDGET"))) : 24;
+                     static const int tailEMin = getenv("TAIL_E_MIN")
+                         ? std::max(1, atoi(getenv("TAIL_E_MIN"))) : 5;
+                     bool graceBooked = false;
                     // GRACE YIELD-TO-DYING (collapse-day forensics vf5adef6:
                     // day-4 tanker spent the whole day SHADOWING ag0 at fuel
                     // 100 (grace events for a full tank) while ag1 (fuel 1)
@@ -2745,13 +2766,24 @@ public:
                             }
                         }
                     }
-                    if (graceTop && hasRefueler(types, A) && !lastDay
-                        && !fleetCritical
-                        && fuel[a] < this->cfg_->F_max / 2
-                        && (graceBudget <= 0 || graceMeetCnt < graceBudget)) {
-                        // grace ALSO obeys the hopeless gate: a top-up the
+                     if (graceTop && hasRefueler(types, A) && !lastDay
+                         && !fleetCritical
+                         && fuel[a] < this->cfg_->F_max / 2
+                         && (graceBudget <= 0 || graceMeetCnt < graceBudget)) {
+                         // grace ALSO obeys the hopeless gate: a top-up the
                         // projected tanker can't serve is the same donation.
                         bool graceViable = true;
+                        // TAIL-RESERVE comfort filter (declared here to sit
+                        // next to the viability gates): comfort bookings
+                        // (patrol NOT critically low) must leave the tanker
+                        // TAIL_BUDGET steps of trailing day for STO /
+                        // tomorrow-dawn rescue. Rescue bookings (fuel <
+                        // TAIL_E_MIN) always pass.
+                        if (tailReserve && tkCell >= 0 && fuel[a] >= tailEMin) {
+                            int etaNow = tkT + this->ap_->steps(tkCell, dst);
+                            int finishNow = std::max(etaNow, t[a]) + hopeServe;
+                            if (S - finishNow < tailBudgetMin) graceViable = false;
+                        }
                         if (hopeGate && tkCell >= 0) {
                             int etaTk = tkT + this->ap_->steps(tkCell, dst);
                             if (etaTk + hopeServe > S - 1) graceViable = false;

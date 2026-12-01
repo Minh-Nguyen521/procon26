@@ -1471,6 +1471,9 @@ struct IdleMiner {
             // IDLEM_LEGACY=1 restores the buggy max-t1 (A/B arm).
             static const bool idlemLegacy2 = getenv("IDLEM_LEGACY")
                 && atoi(getenv("IDLEM_LEGACY")) == 1;
+            static const int idlemModeLocal = getenv("IDLEM_MODE")
+                ? atoi(getenv("IDLEM_MODE")) : 0;
+            if (idlemModeLocal == 0) continue; // zombie default (2026-12-01)
             // 2026-12-01 FIX (portions-gap forensics): the old tEnd took the
             // max t1 over ALL timeline segments — including the plan's pad
             // WAITs — so idleT was always ~0 and the miner NEVER fired
@@ -1495,19 +1498,32 @@ struct IdleMiner {
             }
             int idleT = day.steps - tEnd;
              if (idleT < 4) continue;
-             // 2026-12-01 v2 SAFETY: mining must not buy portions with
-             // tomorrow's morning. bab paired n=4 W1-L3 -10.8: the miner's
-             // extra trips drained end-of-day fuel (post-fix dawn h_mins
-             // 0-9 on bab vs 19-68 legacy) and displaced park cells; aa3
-             // (+6.2 W3-L1) tolerated it. Gates: (a) per-trip fuel reserve —
-             // projected end fuel must stay >= IDLEM_FLOOR (default 30);
-             // (b) RETURN-TO-BASE — after mining, walk home to the pre-mining
-             // cell if steps permit, restoring the EOD park position and the
-             // overnight-refuel rendezvous (same invariant PIPE_FIX sought,
-             // achieved without pipeline reorder). Both legs inside the
-             // exact-sim gate as before.
+             // 2026-12-01 v2/v4 SAFETY: mining must not buy portions with
+             // tomorrow's morning. bab paired n=4 v1 W1-L3 -10.8: mining trips
+             // drained end-of-day fuel (dawn h_mins 0-9) and displaced park
+             // cells (breaks STO rendezvous). aa3 tolerates aggressive
+             // mining (+6.2 W3-L1 v1). v2's ABSOLUTE floor=30 fixed bab
+             // (+18.2) but wrongly banned legitimate low-fuel mining on
+             // fuel-tight aa3 (-25.7). v4 = DYNAMIC ROUND-TRIP GATE:
+             // a mining trip is allowed iff fuel covers GO + HARVEST +
+             // RETURN-to-dock + a spare margin that scales with the trip's
+             // length (longer exposure = bigger buffer). Board-adaptive by
+             // construction: bab's long trips self-ban, aa3's short hops
+             // self-allow, regardless of absolute fuel level.
+             //   IDLEM_MODE=4 (default)  v4 dynamic round-trip gate
+             //   IDLEM_MODE=2            v2 absolute floor (IDLEM_FLOOR=30)
+             //   IDLEM_MODE=1            v1 raw fix (no gates)
+             //   IDLEM_LEGACY=1          original zombie (never mines)
+             static const int idlemMode = getenv("IDLEM_MODE")
+                 ? atoi(getenv("IDLEM_MODE")) : 0; // 0 = legacy zombie (default
+             // after v4 5-board sweep 1717 vs band 1805-1904: see ledger
+             // 2026-12-01. Modes 1/2/4 available per-board experiments.
              static const int idlemFloor = getenv("IDLEM_FLOOR")
                  ? atoi(getenv("IDLEM_FLOOR")) : 30;
+             // v4 margin per unit of round-trip fuel spent (default: half
+             // the trip's fuel cost kept in reserve).
+             static const int idlemMarginNum = getenv("IDLEM_MARGIN")
+                 ? atoi(getenv("IDLEM_MARGIN")) : 50; // percent of trip cost
              int fuelNow = baseR.endStates[a].fuel;
              int pos0 = pos; // remember park/dock cell
              int t = tEnd;
@@ -1529,8 +1545,18 @@ struct IdleMiner {
                     int d = ap->steps(p2, map->spots[si].cell);
                     if (d < 0) continue;
                     if (d + 1 > day.steps - t2) continue; // must fit incl. settle
-                    // v2 fuel gate: don't volunteer below the floor
-                    {
+                    // v4 dynamic round-trip fuel gate (replaces v2's
+                    // absolute floor for the default mode): trip allowed
+                    // iff fuel covers go+harvest+return+margin.
+                    if (idlemMode == 4) {
+                        int fGo = ap->fuel(p2, map->spots[si].cell);
+                        int fBack = ap->fuel(map->spots[si].cell, pos0);
+                        int trip = fGo + fBack;
+                        long long need = trip
+                            + (long long)trip * idlemMarginNum / 100;
+                        if (fuelNow < need) continue;
+                    } else if (idlemMode == 2) {
+                        // v2: absolute floor per-trip
                         int fCost = 0;
                         int u = p2;
                         while (u != map->spots[si].cell) {
@@ -1541,6 +1567,7 @@ struct IdleMiner {
                         }
                         if (fuelNow - fCost < idlemFloor) continue;
                     }
+                    // mode 1: no fuel gate at all
                     long long den = 100000LL / (d + 1);
                     if (den > bestDen) { bestDen = den; bestSi = si; }
                 }

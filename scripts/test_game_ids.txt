@@ -1164,3 +1164,24 @@ changes needed for the 3 boards.
 # => v2 SAFETY GATES added (env-gated, default ON): IDLEM_FLOOR=30 per-trip
 # fuel reserve + RETURN-TO-BASE walk home before pad-WAIT. v2 campaign next
 # on bab FIRST (the board that broke v1), then 5-board sweep if clean.
+
+# 2026-12-01 MINER v4 (dynamic round-trip fuel gate, IDLEM_MODE=4 default):
+# mine trip allowed iff fuel covers go+harvest+return + 50% trip margin —
+# board-adaptive by construction. Paired vs legacy (zombie) n=3 each:
+#   bab: W3-L0 mean dC3=+26.3 dC2=+12.3 (q10 +58!) — STRONGEST bab result ever
+#   aa3: W0-L2-1 mean dC3=-14.7 — still negative; aa3 fuel ends 1-30 normally
+#   (dawn-rescue dependent), so round-trip gate bans most trips AND the
+#   allowed ones compete with STO overnight top-ups for scarce fuel.
+# 5-board sweep next to decide default.
+
+# 2026-12-01 MINER v4 VERDICT: NOT PROMOTED. 5-board solo sweep (v4 default +
+# TAIL_RESERVE stack): d747 336 (-24 vs yest), aa3 406 (-12), bab 405 (+35, matches
+# paired +26.3), ff3 336 (+7), b501 334 (-28). TOTAL 1717 vs stack band 1805-1904
+# => net harmful on the boards NOT covered by the paired campaign (d747/b501 pay
+# for bab's gain). Root: round-trip gate is still ONE global policy for boards
+# with different fuel economies; d747/b501 lose morning-rescue margin to mining
+# fuel they cannot spare. DECISION: revert default to IDLEM_LEGACY (zombie) —
+# miner fix stays env-gated (IDLEM_MODE 1/2/4) for future board-adaptive work.
+# P37 absence explained: the id-81 fronting token (commented .env line used as
+# P37_TOKEN by auto_battle.py) EXPIRED 2026-11-29 — needs manual re-login refresh.
+# Token id 82 expires ~EOD 12-02: refresh BOTH soon.

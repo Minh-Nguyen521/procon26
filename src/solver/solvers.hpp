@@ -1590,10 +1590,12 @@ struct IdleMiner {
              // length (longer exposure = bigger buffer). Board-adaptive by
              // construction: bab's long trips self-ban, aa3's short hops
              // self-allow, regardless of absolute fuel level.
-             //   IDLEM_MODE=4 (default)  v4 dynamic round-trip gate
-             //   IDLEM_MODE=2            v2 absolute floor (IDLEM_FLOOR=30)
-             //   IDLEM_MODE=1            v1 raw fix (no gates)
-             //   IDLEM_LEGACY=1          original zombie (never mines)
+              //   IDLEM_MODE=0 (default) legacy zombie — never mines (v4 sweep
+              //   1717 vs band 1805-1904, ledger 2026-12-01)
+              //   IDLEM_MODE=4            v4 dynamic round-trip gate
+              //   IDLEM_MODE=2            v2 absolute floor (IDLEM_FLOOR=30)
+              //   IDLEM_MODE=1            v1 raw fix (no gates)
+              //   IDLEM_LEGACY=1          also restores the old tEnd bug
              static const int idlemMode = getenv("IDLEM_MODE")
                  ? atoi(getenv("IDLEM_MODE")) : 0; // 0 = legacy zombie (default
              // after v4 5-board sweep 1717 vs band 1805-1904: see ledger
@@ -1667,16 +1669,15 @@ struct IdleMiner {
                 ++visits;
                 mineTaken[bestSi] = true;
                 if (stock[bestSi] > 0) --stock[bestSi];
-                // fuel bookkeeping for the floor gate
-                {
-                    int fCost = 0;
-                    int u = (visits == 1) ? pos0 : p2; // approx: leg start
-                    u = p2; // we already moved; approximate with current p2 leg
-                    (void)u;
-                    // subtract this leg's fuel (recomputed cheaply: distance * plain cost upper bound)
-                    fCost = ap->fuel(pos0, p2); // total fuel spent from base so far (upper bound)
-                    fuelNow = baseR.endStates[a].fuel - fCost;
-                }
+                // fuel bookkeeping for the v4 gate: fuelNow recomputed from the
+                // agent's ORIGINAL end-fuel minus the total min-fuel spent
+                // walking from the dock cell (pos0) to wherever we now are —
+                // recomputed-from-origin each visit, monotone-consistent
+                // (ap->fuel is a lower bound of the actual routed fuel, which
+                // errs permissive; the exact-sim gate below still vetoes
+                // infeasible outcomes, so a permissive estimate only risks
+                // trying a candidate that gets rejected, never a bad adopt).
+                fuelNow = baseR.endStates[a].fuel - ap->fuel(pos0, p2);
             }
             // v2 return-to-base: walk home before the pad WAIT if it fits
             if (p2 != pos0) {

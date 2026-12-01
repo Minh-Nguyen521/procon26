@@ -2906,8 +2906,44 @@ public:
                     // a fraction of the day so crisis duties always keep
                     // headroom. GRACE_BUDGET=0 disables the cap (old
                     // unlimited behavior), >0 sets bookings-per-day.
-                    static const int graceBudget = getenv("GRACE_BUDGET")
-                        ? atoi(getenv("GRACE_BUDGET")) : 4;
+                     static const int graceBudget = getenv("GRACE_BUDGET")
+                         ? atoi(getenv("GRACE_BUDGET")) : 4;
+                     // SHIFT-SCHED (2026-12-02, live 004df232 forensics):
+                     // boards with day-steps >> fuel capacity need ~S/(2*F_max)
+                     // refills per patrol per day (that board: 192 steps vs
+                     // fuel 68 => ~3 refills/patrol/day; ours delivered 1.33
+                     // and stood drained at 5-7 fuel for half-days, 190 vs
+                     // winner 316). Raise the grace budget & widen the tender
+                     // radius in proportion to the fuel deficit so the tanker
+                     // works continuous shifts on such boards; leave practice
+                     // boards (ratio < 1.4) untouched. Env SHIFT_SCHED=0 off.
+                     static const bool shiftSched = getenv("SHIFT_SCHED")
+                         ? atoi(getenv("SHIFT_SCHED")) != 0 : false;
+                         // ^ 2026-12-02 offline 13-board A/B: NET HARMFUL.
+                         // Harmful on its own target board (live 004df232
+                         // deficit board: 172->109 offline bench) and bab;
+                         // helps aa3/ff3 (+21/+11 c3). Uncapped grace MEETs
+                         // flood the tanker duty ledger on deep-deficit
+                         // boards — barriers beat pumps (tanker-barrier law).
+                         // Default OFF; revisit only with a cadence-limited
+                         // variant (cap ~6, serve-window spacing).
+                     int graceBudgetEff = graceBudget;
+                     if (shiftSched) {
+                         int nPat = 0;
+                         for (int b = 0; b < A; ++b)
+                             if (types[b] == AgentType::PATROL) ++nPat;
+                         // fleet demand per day ~= nPat * S / 2 (avg 2 fuel/step
+                         // on mixed terrain approximated by APSP fuel tables
+                         // later); supply = nPat * F_max + tanker shifts
+                         long long demandRatio = nPat > 0
+                             ? (long long)S / std::max(1, 2 * this->cfg_->F_max)
+                             : 0;
+                         if (demandRatio >= 2) {
+                             // deep-deficit board: unlimited grace MEETs
+                             // bounded only by duty-feasibility gates above
+                             graceBudgetEff = 0; // 0 = uncapped
+                         }
+                     }
                      // TAIL-RESERVE (2026-12-01 swarm tactic #5, diagnostic-
                      // driven): the crash signature is (dry patrol at EOD) AND
                      // (tanker trailing idle eaten by comfort duties). GRACE
@@ -2956,10 +2992,10 @@ public:
                             }
                         }
                     }
-                     if (graceTop && hasRefueler(types, A) && !lastDay
-                         && !fleetCritical
-                         && fuel[a] < this->cfg_->F_max / 2
-                         && (graceBudget <= 0 || graceMeetCnt < graceBudget)) {
+                      if (graceTop && hasRefueler(types, A) && !lastDay
+                          && !fleetCritical
+                          && fuel[a] < this->cfg_->F_max / 2
+                          && (graceBudgetEff <= 0 || graceMeetCnt < graceBudgetEff)) {
                          // grace ALSO obeys the hopeless gate: a top-up the
                         // projected tanker can't serve is the same donation.
                         bool graceViable = true;
@@ -2988,10 +3024,20 @@ public:
                             int eta = this->ap_->steps(start[r].cell, dst);
                             if (eta >= 0 && eta < tkD) { tkD = eta; tkBest = r; }
                         }
-                        // 4 = junction-tender radius: closer MEETs cost the
-                        // tanker <=8 steps round trip; also require enough
-                        // remaining day for the duty to matter
-                        if (tkBest >= 0 && tkD <= 4 && t[a] + d + 1 <= S) {
+                         // 4 = junction-tender radius: closer MEETs cost the
+                         // tanker <=8 steps round trip; also require enough
+                         // remaining day for the duty to matter.
+                         // SHIFT-SCHED: on deep-deficit boards the tanker
+                         // runs continuous shifts — widen the tender radius
+                         // (deficit-scaled, cap 8) so far-leg patrols still
+                         // get mid-day pumps instead of standing drained.
+                         int tenderR = 4;
+                         if (shiftSched && graceBudgetEff == 0) {
+                             long long demandRatio =
+                                 (long long)S / std::max(1, 2 * this->cfg_->F_max);
+                             tenderR = std::min(8, 4 + (int)demandRatio / 2);
+                         }
+                         if (tkBest >= 0 && tkD <= tenderR && t[a] + d + 1 <= S) {
                             sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
                             fuel[a] = this->cfg_->F_max;
                             graceBooked = true;

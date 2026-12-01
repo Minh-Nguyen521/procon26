@@ -1207,3 +1207,17 @@ changes needed for the 3 boards.
 # — DAWN_SAFE d7-rescue visible (ag0 3->100 at d8 within one day).
 # Stack confirmed stable overall; paired verdicts remain the promote evidence.
 # TODO: refresh id-81 (P37) + id-82 tokens; watch d747 for repeat of the 328 draw.
+
+# 2026-12-02 LIVE-GAME FORENSICS (004df232 rank#3/61 c3=190 vs winner 316):
+# board = 20 spots x4 stock (80/day), steps 59-206, F=68, 3+1 kinds => demands
+# ~3 refills/patrol/day; we delivered 1.33/patrol/day with 28 total refills,
+# patrols stood drained (fuel 5-7) for half-days. NOT solvable by naive grace
+# uncapping: SHIFT_SCHED (budget->inf + tenderR 4->6-8 on deficit boards)
+# offline 13-board A/B: 004df232 172->109 (!), bab 326->289, de0d 497->471,
+# HELPED aa3 330->351 / ff3 312->323 / 2dd1 566->577. NET HARMFUL => default
+# OFF. Lesson: unlimited MEET bookings = duty-ledger flooding = barriers
+# between patrols and pumps (law confirmed AGAIN). The live gap on deficit
+# boards is ROUTE/SERVING efficiency (winner 78 harvests 75% of stock vs our
+# 45% with similar move counts), not refuel count alone.
+# bench5 offline harness now has 13 real boards converted (/tmp/board_*.board)
+# — future solver changes can triage offline before burning live runs.

@@ -1082,3 +1082,21 @@ changes needed for the 3 boards.
 # fresh-brand spots with collectAtDayStart dawn-harvest — the remaining P37 gap is NOT
 # dawn-harvest placement on bab; deprioritize the rest-quota variant (park machinery
 # saturated).
+
+# 2026-12-01 LATECAP restoration experiment — IMPORTANT SUPERSESSION FINDING:
+# Forensics: 653ab51 (GRACE_TOPUP merge, Nov-29) accidentally DELETED the
+# HEX_LATECAP=12 patience guard (promoted Nov-26 6a9a086, +6.8 ours-only).
+# All post-Nov-29 campaigns (SPOT_AGE/STO_V2/PORT2/GRACE) ran WITHOUT it; the
+# d7471f1d day-4 collapse (ag1 fuel=1 dawn, waits 58 steps for cross-map tanker,
+# types=18) traced directly to the missing cap in the autopsy run vf5adef6.
+# RESTORE + retest live paired (d7471f1d+bab7743c, ABBA): d7471f1d n=3
+# W0-L3 mean dC3=-32 (dC2 -5/-42/-19), bab incomplete => CAPPED patience is
+# HARMFUL on the modern stack. Interpretation: the dry-dawn patrol REQUIRES the
+# far-MEET confirmation (unconfirmed = fuel<=1 whole day, the collapse-day
+# signature itself). Nov-26 +6.8 verdict SUPERSEDED — stack pre-STO/GRACE relied
+# on tanker hogging differently. VERDICT: HEX_LATECAP default 0 (unlimited
+# patience), code kept env-gated. Commit includes the collapse-day root-cause
+# writeup: day-3 tanker busy to step 95/96 => no STO trailing idle => day-4
+# dawn-fuel=1 far from tanker. TRUE fix for the tail event remains open;
+# candidates: reserve tanker trailing idle fraction, or dawn-aware park of
+# dying patrols near tanker lane at day-3 EOD.

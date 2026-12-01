@@ -387,6 +387,27 @@ struct PlanCompiler {
                 for (int q = ev.idx + 1; q < sched.len[pat]; ++q)
                     if (sched.macro[pat][q].kind == MacroKind::MEET_REFUEL) { isLastMeet = false; break; }
                 int patience = (ev.t == 0 || isLastMeet) ? S : 0;
+                // LATECAP (restored 2026-12-01: was promoted 6a9a086 Nov-26
+                // then lost in a later refactor — d7471f1d day-4 autopsy
+                // vf5adef6: ag1 dawn fuel=1 booked a last-MEET the tanker
+                // needed 58 steps to reach; patrol stood dead 2..66 while
+                // the tanker crossed the map. day4 types=18 vs 24-32 normal.
+                // Cap effective patience: an arrival LATER than lateCap
+                // steps past the patrol's rendezvous time goes UNCONFIRMED
+                // (patrol salvages its tail via the FUEL_CRAWL/nearest-spot
+                // fallback instead of donating its whole day). Env
+                // HEX_LATECAP=0 restores unlimited patience.
+                // (restored 2026-12-01 then re-tested: live d7471f1d n=3 pairs
+                // W0-L3 mean dC3=-32 (dC2 -5/-42/-19) => CAPPED patience is
+                // HARMFUL with the modern stack (STO_V2+GRACE+PORT2): the
+                // dry-dawn patrol NEEDS the far-MEET confirmed — unconfirmed
+                // means fuel=1 all day. The Nov-26 +6.8 promotion predates
+                // STO/GRACE; superseded. Default 0 = unlimited patience;
+                // HEX_LATECAP=N opts in.)
+                static const int lateCap = getenv("HEX_LATECAP")
+                    ? atoi(getenv("HEX_LATECAP")) : 0;
+                if (lateCap > 0 && patience == S && arrive - ev.t > lateCap)
+                    continue;
                 if (arrive > ev.t + patience) continue;   // must overlap patrol's wait
                 int wait = ev.t + 1 - arrive;
                 if (wait < 1) wait = 1;

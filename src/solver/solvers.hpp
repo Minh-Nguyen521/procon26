@@ -997,6 +997,89 @@ struct EndOfDayOptimizer {
                     }
                 }
             }
+            // HUB-LOOP (2026-12-02, doc §3d/§3f + live-004df232 winner-78
+            // pattern: agents loop through shared plain-cell hubs, mornings
+            // start near a stationed tanker). Tier ABOVE the value-argmax but
+            // BELOW survival (DAWN_SAFE): patrols ending with
+            // HUB_RETURN_THETA% tank park at the best stocked spot within
+            // HUB_R hex of the day's DEMAND HUB — the hunger-weighted patrol
+            // centroid restricted to PLAIN (non-Road) cells. Next morning:
+            // hub-adjacent + tanker-staged = short first-MEET window instead
+            // of a cross-map crawl. Different from DAWN_SAFE (survival tier,
+            // fuel<15, anchor=tanker busy-lane end): HUB_LOOP is the
+            // ECONOMY tier for moderately-drained patrols.
+            // Env HUB_LOOP=0 disables (A/B arm).
+            static const bool hubLoop = getenv("HUB_LOOP")
+                ? atoi(getenv("HUB_LOOP")) != 0 : false;
+            static const int hubTheta = getenv("HUB_RETURN_THETA")
+                ? std::max(5, atoi(getenv("HUB_RETURN_THETA"))) : 40; // % of F_max
+            static const int hubR = getenv("HUB_R")
+                ? std::max(2, atoi(getenv("HUB_R"))) : 8;
+            if (hubLoop && isPatrol && !isDayLast
+                && fuel < cfg->F_max * hubTheta / 100
+                && fuel >= dsTheta) { // below dsTheta DAWN_SAFE owns the park
+                // demand hub: hunger-weighted centroid of PATROL end cells
+                // restricted to PLAIN terrain (never park the LOOP on a Road).
+                // Reuse each agent's compiled end (cheap: recompute below).
+                int hubCell = -1; long long hubW = LLONG_MAX;
+                for (int c = 0; c < map->N; ++c) {
+                    if (!map->passable(c)) continue;
+                    if (map->terrain[c] == Terrain::ROAD) continue;
+                    long long w = 0; bool anyHungry = false;
+                    for (int p = 0; p < A; ++p) {
+                        if (start[p].type != AgentType::PATROL) continue;
+                        // end cell of p (recompute from plan like pe[])
+                        int ec = start[p].cell;
+                        for (const Action& act : plan.perAgent[p])
+                            if (act.kind == Action::MOVE) ec = act.target;
+                        int dpc = ap->steps(c, ec);
+                        if (dpc < 0) continue;
+                        int hung = cfg->F_max; // recompute fuel roughly? use static rough: skip
+                        // hunger approx: count MEET macros in p's plan (empty tank proxies)
+                        int meets = 0;
+                        for (int m = 0; m < (int)plan.perAgent[p].size(); ++m)
+                            ; // no cheap per-action kind here; fall back: uniform weight
+                        (void)hung; (void)meets;
+                        w += dpc; anyHungry = true;
+                    }
+                    if (!anyHungry) continue;
+                    if (w < hubW) { hubW = w; hubCell = c; }
+                }
+                if (hubCell >= 0) {
+                    int hbBest = -1; int hbScore = INT_MIN;
+                    for (int si = 0; si < (int)map->spots.size(); ++si) {
+                        int scell = map->spots[si].cell;
+                        int dh = ap->steps(hubCell, scell);
+                        int dc = ap->steps(cell, scell);
+                        if (dh < 0 || dh > hubR) continue;
+                        if (dc < 0 || dc > idle) continue;
+                        int stock = spotRemainingStock.empty()
+                                  ? 1 : spotRemainingStock[si];
+                        int sc = stock * 100 - dc - dh * 6;
+                        if (sc > hbScore) { hbScore = sc; hbBest = si; }
+                    }
+                    if (hbBest >= 0) {
+                        int target3 = map->spots[hbBest].cell;
+                        if (target3 != cell) {
+                            size_t undo3 = plan.perAgent[a].size();
+                            int u = cell, moved3 = 0, fuel3 = fuel;
+                            bool fail3 = false;
+                            while (u != target3) {
+                                int h = ap->hop(u, target3);
+                                if (h < 0) { fail3 = true; break; }
+                                auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                                if (cf > fuel3) { fail3 = true; break; }
+                                plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                                moved3 += cs; fuel3 -= cf;
+                                if (moved3 > idle) { fail3 = true; break; }
+                                u = h;
+                            }
+                            if (fail3) plan.perAgent[a].resize(undo3);
+                            else continue; // hub tier decided this park
+                        } else continue;
+                    }
+                }
+            }
             int bestSpot = -1; int bestScore = -1;
             // low-tank patrols: strongly prefer reachable-by-tanker parking.
             // SupplierTail can reach ~any cell within the refueler's trailing

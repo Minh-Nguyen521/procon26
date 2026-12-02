@@ -1251,3 +1251,17 @@ changes needed for the 3 boards.
 # different plan representation (tour/flow). NEXT: implement min-cost-flow or
 # multi-commodity route assignment as a SEPARATE planner competing with greedy
 # in the portfolio (accept-gate protects).
+
+# 2026-12-02 HUB_LOOP v1 (EOD economy-tier park: moderate-fuel patrols return to
+# stocked spots within HUB_R=8 of the PLAIN-cell demand-hub; doc §3d/§3f port;
+# winner-78 live pattern). Offline paired BENCH_SEED n=24 (8 boards x 3 seeds):
+# ALL mean -5.2 W8-L13, but SPLIT: fuel-tight practice boards POSITIVE
+# (aa3 +18.7, d747 +18.7, bab +4.0), large surplus boards NEGATIVE
+# (1addebd7 -50, ff3 -16, b501 -13). Theta ladder (fuel-tight boards):
+# 40 best for aa3/d747; 55 flips ff3 to +17.7 but degrades d747 to -5; 70
+# degrades everything. => no single theta wins; mechanism is real on
+# fuel-tight geometry but the theta optimum is board-dependent (again).
+# Default HUB_LOOP=0 (OFF). Candidate follow-up: board-fingerprint gate
+# (fuel-tightness ratio) enabling hub-return only when F_max/steps tight —
+# same fingerprint idea from swarm #2; OR restrict hub-return to patrols
+# whose END cell is > HUB_R from hub already (no double-parking).

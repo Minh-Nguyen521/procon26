@@ -1483,7 +1483,30 @@ int main() {
             bs.setMatchCollected(matchMask);
             bs.setOpponentForecast(forecast);
             DayEvaluation ev;
-            Schedule bsched = bs.run(states, day, types, sched, scfg.beamWidth, scfg.beamBranch, tmB, ev);
+            // BEAM_FAT (2026-12-02, live 004df232 forensics): on stock-surplus
+            // boards (total daily stock >> realistic patrol capacity) the
+            // portions-tier is route-bound — a wider beam explores long
+            // harvest chains the greedy misses. Scale width with the stock/
+            // step-budget surplus; leave the default 64 on tight boards.
+            // Env BEAM_FAT=0 disables (A/B arm).
+            int beamW = scfg.beamWidth;
+            int beamB = scfg.beamBranch;
+            {
+                static const bool beamFat = getenv("BEAM_FAT")
+                    ? atoi(getenv("BEAM_FAT")) != 0 : false;
+                if (beamFat) {
+                    long long stockUnits = 0;
+                    for (const auto& s : bi.map.spots) stockUnits += s.maxStock;
+                    long long capacity = 0;
+                    for (int a = 0; a < A; ++a)
+                        if (types[a] == AgentType::PATROL)
+                            capacity += day.steps / 2;   // ~1 serve / 4 steps incl. travel
+                    if (capacity > 0 && stockUnits > capacity * 3 / 2)
+                        beamW = std::max(beamW, 256),
+                        beamB = std::max(beamB, 8);
+                }
+            }
+            Schedule bsched = bs.run(states, day, types, sched, beamW, beamB, tmB, ev);
             printf("[rest] day %d phases: greedy=%lld,%d,%d beam=%lld,%d,%d(v%d)\n",
                    dayDone, bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
                    ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
@@ -1531,9 +1554,29 @@ int main() {
                 // (live: SA found 75-80 portion plans, server kept the 41
                 // greedy anchor for 6 of 10 days).
                 DayEvaluation preSA = bestEv;
+                // REPLAN_SPREAD (2026-12-02 Exp B): on stock-surplus boards
+                // (same gate as BEAM_FAT) widen the SA portfolio — more
+                // restarts = more noise-diverse plans racing (P37 runs 16
+                // tomorrow-replans; ours: 3). Cheap: restarts share the time
+                // budget. Env REPLAN_SPREAD=0 off.
+                int saRestarts = scfg.saRestartCount;
+                {
+                    static const bool rsOn = getenv("REPLAN_SPREAD")
+                        ? atoi(getenv("REPLAN_SPREAD")) != 0 : false;
+                    if (rsOn) {
+                        long long stockUnits = 0;
+                        for (const auto& s : bi.map.spots) stockUnits += s.maxStock;
+                        long long capacity = 0;
+                        for (int a = 0; a < A; ++a)
+                            if (types[a] == AgentType::PATROL)
+                                capacity += day.steps / 2;
+                        if (capacity > 0 && stockUnits > capacity * 3 / 2)
+                            saRestarts = std::max(saRestarts, 8);
+                    }
+                }
                 Schedule improved = an.runPortfolio(states, day, types, sched, bestEv,
                                                     saT0, saT1, tmS,
-                                                    scfg.saRestartCount);
+                                                    saRestarts);
                 // adopt the SA result if it is at least as good (guard vs eval drift)
                 RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
                 ra.setFuelPenalty(fpToday);

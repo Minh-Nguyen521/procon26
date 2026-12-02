@@ -1234,3 +1234,20 @@ changes needed for the 3 boards.
 # with SPREAD penalties (their observed kinds: agents converge to SAME rich spots
 # via multi-claim, stock=4/spot boards), or min-cost-flow assignment.
 # Offline harness: /tmp/board_*.board (13 boards) via PROD_ASSIGN=1 bench5.
+
+# 2026-12-02 EXP-A BEAM_FAT (width 64->256 + branch 6->8 on stock-surplus boards):
+# offline 13-board single pass: total -15, ups {004df232,+16;1addebd7,+32;b501,+30;
+# de0d,+17} downs {2dd1,-42;5892,-17;aa3,-39;d747,-17} => MIXED/negative, NOT promoted.
+# Default OFF. Wider beams find better harvest chains on sparse-stock boards but
+# degrade on dense (width 256 dilutes the chain-tier frontier).
+#
+# 2026-12-02 EXP-B REPLAN_SPREAD (saRestartCount 3->8 on surplus boards): offline
+# paired BENCH_SEED A/B n=30 (6 boards x 5 seeds): mean -4.1 W12-L13 => WASH.
+# The earlier single-pass +24 was seed luck; more restarts split the time budget
+# thinner without improving the best-of distribution. NOT promoted, default OFF.
+# META-LESSON (repeated 3x today): all four deficit-board fixes (SHIFT_SCHED,
+# CLUSTER_PULL, BEAM_FAT, REPLAN_SPREAD) fail because the live winner's advantage
+# (0.176 vs 0.106 srv/fuel) is NOT parameterizable greedy juice — it needs a
+# different plan representation (tour/flow). NEXT: implement min-cost-flow or
+# multi-commodity route assignment as a SEPARATE planner competing with greedy
+# in the portfolio (accept-gate protects).

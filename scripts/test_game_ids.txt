@@ -1300,3 +1300,17 @@ changes needed for the 3 boards.
 #   undo-log mutation (46x copy cut, per-mutator journal table done),
 #   incremental fastEval (bit-identity PROVEN 1e6 trials, 1.3-1.6x realistic),
 #   beam slim-node 10.7KB->344B + dom/buf destaticization + survivor eval pool.
+
+# 2026-12-02 (late) ff3e79e8 MT-full-stack solo: K=4 run1 c3=372 (P37 ref 378,
+#   gap -6; SEQ today 328-335). K=6 solo x4 in flight. Binary full-stack =
+#   commit 822d6a8 + NEON freshChains (offline d747 8-seed mean 419.5).
+# NEXT WORK (not started): beam multicore — K-parallel-widths beams reusing
+#   SA_MULTITRIAL K. Prereq verified by research agents: buf[2]/dom[512] are
+#   function-local STATICS shared across all invocations/threads (race
+#   landmine, no live race today — beam runs main-thread only, 4 callers);
+#   must destaticize BEFORE parallel beams. Survivor evalSchedule calls
+#   (solvers.hpp ~3586) are embarrassingly parallel AFTER giving each
+#   BeamSearch a private PlanCompiler (claimMask/fuelDummy_ are the only
+#   mutable members — racy under concurrent compile). Design + migration
+#   order in research notes 2026-12-02; implement as separate A/B-gated
+#   change per process rules.

@@ -138,33 +138,33 @@ try:
         for t in day.get("teams", []):
             if t.get("team_id") == "82":
                 served[day.get("day")] = t.get("servings")
-rows = []
-for d in sorted(sa):
-    rows.append({
-        "day": d, "sa_planned_portions": sa[d],
-        "server_credited": served.get(d),
-        "submit_skipped": d in sk,
-    })
-gap_total = sum((r["sa_planned_portions"] or 0) - (r["server_credited"] or 0)
-                for r in rows)
-# opponent kinds + per-day served for breadth comparison (P37 plan≈served,
-# so its served count IS its achievable plan ceiling per day)
-p37k, p37s = [], {}
-try:
-    for day in rp.get("days") or []:
-        for t in day.get("teams", []):
-            if t.get("team_id") == "81":
-                p37k = t.get("kinds") or p37k
-                p37s[day.get("day")] = t.get("servings")
-    for r in rows:
-        r["p37_served_same_day"] = p37s.get(r["day"])
-except Exception:
-    pass
-out = {"rows": rows, "planned_minus_served_total": gap_total,
-       "p37_kinds": p37k,
-       "note": "p37 plan==served (validated); if our sa_planned << p37_served "
-               "with gap≈0, the deficit is PLANNING QUALITY (breadth/route), "
-               "not sim accuracy — see plan-shape lines in ours_runner.log"}
+    rows = []
+    for d in sorted(sa):
+        rows.append({
+            "day": d, "sa_planned_portions": sa[d],
+            "server_credited": served.get(d),
+            "submit_skipped": d in sk,
+        })
+    gap_total = sum((r["sa_planned_portions"] or 0) - (r["server_credited"] or 0)
+                    for r in rows)
+    # opponent kinds + per-day served for breadth comparison (P37 plan≈served,
+    # so its served count IS its achievable plan ceiling per day)
+    p37k, p37s = [], {}
+    try:
+        for day in rp.get("days") or []:
+            for t in day.get("teams", []):
+                if t.get("team_id") == "81":
+                    p37k = t.get("kinds") or p37k
+                    p37s[day.get("day")] = t.get("servings")
+        for r in rows:
+            r["p37_served_same_day"] = p37s.get(r["day"])
+    except Exception:
+        pass
+    out = {"rows": rows, "planned_minus_served_total": gap_total,
+           "p37_kinds": p37k,
+           "note": "p37 plan==served (validated); if our sa_planned << p37_served "
+                   "with gap≈0, the deficit is PLANNING QUALITY (breadth/route), "
+                   "not sim accuracy — see plan-shape lines in ours_runner.log"}
 except Exception as e:
     out = {"error": str(e)}
 json.dump(out, open(os.path.join(rd, "plan_vs_served.json"), "w"), indent=1)

@@ -1265,3 +1265,38 @@ changes needed for the 3 boards.
 # (fuel-tightness ratio) enabling hub-return only when F_max/steps tight —
 # same fingerprint idea from swarm #2; OR restrict hub-return to patrols
 # whose END cell is > HUB_R from hub already (no double-parking).
+
+# 2026-12-02 PMETA-persistent-pool (spawn-per-iter fix) vs SEQ — live paired, 5 practice boards
+# Verdict: WASH-to-slight-PMETA n=3 pairs (d747 -22,-16 PMETA wins; aa3 +14 SEQ). Offline d747:
+#   SEQ 359 -> PMETA-pool 392 -> MULTITRIAL(K=8) 404 -> MT-auto 421 srv. PMETA superseded by
+#   SA_MULTITRIAL (P37 runParallel semantics: K=min(hw-1,32) independent full-deadline annealers,
+#   baseSeed+7919*t). P37 own client measured: 726% CPU, threads=8, 7.8M-50M SA iters/day.
+# Decision: PMETA stays OFF (SA_PMETA=0); SA_MULTITRIAL default AUTO ON (K=hw-1). MT server
+# campaign pending (1-board-at-a-time runner).
+
+# 2026-12-02 MT sizing audit (offline bench5 wclock 2000ms, d747 x3 seeds):
+#   SEQ 379 | K=4 399 (+20, stable) | K=8 386 (variance explodes 426/382/350
+#   — HT oversubscription: M2 = 4P+4E logical-8). Best-of-K law holds: all
+#   MT configs >= SEQ; no worker-copy bug found in audit (K=4 clean win).
+#   Default AUTO set to K = hw/2 = 4 (M2 perf-cluster sized).
+# Beam phase (~30% of live day budget) still single-thread — parallel
+#   K-widths beam is the NEXT multicore lever, unimplemented.
+
+# 2026-12-02 VERDICT: SA_MULTITRIAL (P37 runParallel semantics, K=min(hw/2,32)
+# default AUTO=4 on M2) — server paired A/B vs SEQ, 5 practice boards, 7 pairs:
+#   bab7743c 4p mean -2 (W3-L1) | b501dcef -38 | d747 -8 | aa3 -2 | ff3 SKIPPED
+#   TOTAL: SEQ W1-L6, mean -8 srv for SEQ. Matches offline d747 (+33).
+# Perf stack landed same day (all ctest 5/5, semantics-invariant):
+#   - getenv hoist out of fastEval hot loop (was ~50% of SA CPU, env locks)
+#   - dead Schedule cand removed; pmr[8] hoisted out of outer loop (-74KB memset/iter)
+#   - NEON freshChains: 1024-trip bitset::test chain (~2870 cyc, 40-60% of
+#     fastEval) -> word popcount via matchCollectedBB_ mirror (~7 cyc)
+#   - QoS: MT workers USER_INITIATED (P-cores), owner demoted back after burst
+# Offline d747 8-seed trace: SEQ 379 -> 381.6 -> MT 412.25 -> +NEON 419.5.
+# K=8 measured harmful (HT oversubscription: 426/382/350), K=4 stable.
+# PMETA (parallel proposals) retired OFF: stale-ctx race corrupted MEET cells
+# (pond assert + segfault on live boots), marginal live verdict anyway.
+# Deep-research followups queued (designs verified, NOT implemented):
+#   undo-log mutation (46x copy cut, per-mutator journal table done),
+#   incremental fastEval (bit-identity PROVEN 1e6 trials, 1.3-1.6x realistic),
+#   beam slim-node 10.7KB->344B + dom/buf destaticization + survivor eval pool.

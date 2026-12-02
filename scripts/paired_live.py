@@ -132,6 +132,9 @@ def main():
     ap.add_argument("--p1", type=float, default=0.65)
     ap.add_argument("--label", default="")
     ap.add_argument(
+        "--env-file", default=None, help="alternate env file (e.g. second team token)"
+    )
+    ap.add_argument(
         "--parallel-boards",
         type=int,
         default=1,
@@ -141,7 +144,13 @@ def main():
     )
     args = ap.parse_args()
 
-    base_env = env_from(os.path.join(ROOT, "scripts", ".env.h2h"))
+    global STATE, LEDGER
+    if args.env_file:
+        STATE = STATE + "." + os.path.basename(args.env_file)
+        LEDGER = LEDGER + "." + os.path.basename(args.env_file)
+    base_env = env_from(
+        os.path.join(ROOT, "scripts", args.env_file if args.env_file else ".env.h2h")
+    )
 
     def parse_arm(items):
         d = {}

@@ -12,6 +12,14 @@
 #include <array>
 #include <span>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <memory>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <cstdio>
 #include <cmath>
 #include <climits>
@@ -2013,7 +2021,12 @@ public:
     }
 public:
     // match-wide collected-chain mask (kyogi globalBrands port)
-    void setMatchCollected(const std::bitset<1024>& m) { matchCollected_ = m; }
+    void setMatchCollected(const std::bitset<1024>& m) {
+        matchCollected_ = m;
+        matchCollectedBB_.clear();
+        for (int c = 0; c < 1024; ++c)
+            if (m.test(c)) matchCollectedBB_.set(c);
+    }
     // P-3 STALENESS PREMIUM (cross-day cohort): per-spot days-since-last-visit
     // (0 = visited yesterday). Candidate gain multiplied by (1 + 0.15*cold),
     // cap x1.6 — makes P37-style rotation emergent: cold neighborhoods win
@@ -2022,6 +2035,15 @@ public:
     std::vector<int> spotAge_{};
     void setSpotAge(const std::vector<int>& age) { spotAge_ = age; }
     const std::bitset<1024>& matchCollected() const { return matchCollected_; }
+    // BitBoard mirror of matchCollected_, maintained by setMatchCollected —
+    // lets the fastEval hot path use word-wise popcount (40-60% of eval was
+    // the old 1024-trip bitset::test chain). std::bitset exposes no words.
+    BitBoard matchCollectedBB_{};
+    void refreshMatchCollectedBB() {
+        matchCollectedBB_.clear();
+        for (int c = 0; c < 1024; ++c)
+            if (matchCollected_.test(c)) matchCollectedBB_.set(c);
+    }
     const GameMap* mapPtr() const { return map_; }
     void setFuelPenalty(long long fp) { fuelPenalty_ = fp; }
     long long fuelPenalty() const { return fuelPenalty_; }
@@ -2207,7 +2229,12 @@ public:
                     // earn a unit from the same spot up to maxStock; per-agent
                     // dedup via perAgentSeen. Falls back to strict 1/spot/day
                     // with MULTI_CLAIM_OFF to mirror greedyRollout's gate.
-                    const int cap = getenv("MULTI_CLAIM_OFF")
+                    // PERF (2026-12-02 profile): getenv() in this per-macro
+                    // hot loop took ~50% of SA CPU (env lock + ulock_wake).
+                    // Resolve once per process; env cannot change mid-run.
+                    static const int mcOff = getenv("MULTI_CLAIM_OFF") != nullptr;
+                    static const int dbOff  = getenv("DRIVEBY_OFF") != nullptr;
+                    const int cap = mcOff
                         ? 1 : (int)map_->spots[m.spot].maxStock;
                     if (claimedCnt[m.spot] < cap
                         && !(perAgentSeen[a].test(m.spot))) {
@@ -2223,7 +2250,7 @@ public:
                     // corridor-overlapping plans were undervalued. Walk the
                     // APSP hops and credit intermediate spots with the same
                     // per-agent dedup + stock cap. DRIVEBY_OFF retires it.
-                    if (!getenv("DRIVEBY_OFF")) {   // default ON (cheap via per-dst mask)
+                    if (!dbOff) {   // default ON (cheap via per-dst mask)
                         const BitBoard* db = driveByMask(dst);
                         for (int si2 = db->first(); si2 >= 0; si2 = db->next(si2)) {
                             if (claimedCnt[si2] < cap
@@ -2246,13 +2273,18 @@ public:
         // Match evalSchedule's weighting: fresh chains count wChain+wDailyChain,
         // already-collected chains only wDailyChain (criterion 2 still rewards
         // re-covering them daily; criterion 1 only the first time).
+        // PERF (2026-12-02 NEON proto): this 1024-trip bitset::test loop was
+        // ~40-60% of fastEval (~2870 cycles/call — serial 2.8-cycle/bit
+        // dependency chain). Word-wise popcount turns it into ~7 cycles.
         int freshChains = 0;
-        for (int c = 0; c < 1024; ++c)
-            if (dayChains.test(c) && !matchCollected_.test(c)) ++freshChains;
+        for (int wi = 0; wi < (int)dayChains.w.size(); ++wi)
+            freshChains += std::popcount(dayChains.w[wi]
+                                         & ~matchCollectedBB_.w[wi]);
+        static const int dbOffEpilogue = getenv("DRIVEBY_OFF") != nullptr;
         fe.energy = w.wChain * (long long)freshChains
                   + w.wDailyChain * (long long)fe.chains
                   + w.wUdon * ((long long)fe.portions
-                               + (getenv("DRIVEBY_OFF") ? 0 : (long long)fe.driveBy))
+                               + (dbOffEpilogue ? 0 : (long long)fe.driveBy))
                    - fuelPenalty_ * fuelDeficit
                    - jamPen;
         fe.valid = true;
@@ -3627,6 +3659,7 @@ struct Annealer : SolverBase<SimT> {
     Xoshiro256 rng{0x123456789abcdefULL};
     EnergyWeights weights_;
     int fuelMargin_ = 4;
+    ~Annealer() { pmetaPoolShutdown(); }
 
     // ---- Phase-2 (R3): mutation-slot + acceptance gates (all default OFF) --
     // OR-transfer/seg-rev add 2 slots to the uniform mutation draw; LAHC
@@ -3651,6 +3684,67 @@ struct Annealer : SolverBase<SimT> {
     static bool energyLex() {
         static const bool v = getenv("ENERGY_LEX") && atoi(getenv("ENERGY_LEX")) == 1;
         return v;
+    }
+    // Persistent PMETA thread pool (fix 2026-12-02): spawning std::thread
+    // per outer-iteration cost ~50-100us x hundreds of thousands of iters
+    // and starved the search (M2 8c: -274 srv across 6 boards). Workers are
+    // spawned ONCE per run() call and park on a condvar until the owner
+    // publishes a proposal round. Owner does k=0 itself.
+    struct PmetaPool {
+        std::mutex mu;
+        std::condition_variable cvWork, cvDone;
+        int B = 0;                 // candidates this round (0 = park)
+        bool shutdown = false;
+        int doneCount = 0;
+        uint64_t gen = 0;          // round generation (stale-worker guard)
+        std::atomic<int> nxt{0};    // work-stealing index for k in [0, B-1)
+        std::vector<std::thread> workers;
+        // round state (written by owner before notify, read by workers)
+        void (*proposeFn)(void*, int) = nullptr; // fn(ctx, k) fills slot k
+        void* ctx = nullptr;
+    };
+    mutable std::shared_ptr<PmetaPool> pmetaPool_;
+    // shared_ptr so Annealer stays copyable (runPortfolioCapped chains copy
+    // the solver); only the LAST owner joins the workers.
+    void pmetaPoolShutdown() const {
+        PmetaPool* pool = pmetaPool_.get();
+        if (!pool || pool->workers.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(pool->mu);
+            pool->shutdown = true;
+        }
+        pool->cvWork.notify_all();
+        for (auto& t : pool->workers) t.join();
+        pool->workers.clear();
+    }
+    template <typename Propose>
+    static void pmetaProposeTrampoline(void* ctx, int k) {
+        (*static_cast<Propose*>(ctx))(k);
+    }
+    template <typename Propose>
+    void pmetaFanout(PmetaPool& pool, Propose& prop, int B) {
+        // owner runs k = B-1 itself; workers steal 0..B-2 via atomic nxt.
+        uint64_t myGen;
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            pool.proposeFn = &pmetaProposeTrampoline<Propose>;
+            pool.ctx = static_cast<void*>(const_cast<Propose*>(&prop));
+            pool.nxt.store(0);
+            pool.B = B;
+            pool.doneCount = 0;
+            myGen = ++pool.gen;
+        }
+        pool.cvWork.notify_all();
+        prop(B - 1); // owner does one slot itself
+        {
+            std::unique_lock<std::mutex> lk(pool.mu);
+            pool.cvDone.wait(lk, [&] { return pool.doneCount >= (int)pool.workers.size(); });
+            // CLEAR fn/ctx UNDER THE SAME LOCK workers use to validate their
+            // round snapshot — a worker that woke late can never touch the
+            // previous round's stack-allocated filler.
+            pool.B = 0; pool.proposeFn = nullptr; pool.ctx = nullptr; ++pool.gen;
+        }
+        (void)myGen;
     }
     static constexpr int LAHC_L = 64;          // FIFO length
     long long lahcQueue_[LAHC_L]{};
@@ -3699,6 +3793,16 @@ struct Annealer : SolverBase<SimT> {
         auto deadline = tm.deadline();
         double temp = t0;
         double logRatio = std::log(t1 / t0);
+        // PERF (2026-12-02): PMETA candidate buffer hoisted OUT of the outer
+        // loop — constructing pmr[8] per iteration zero-initialized ~74KB of
+        // stack every pass (3.7GB/s of memset at 50k iters/s). Slots are now
+        // reused; proposeRun fully overwrites s/fe/ok before any use.
+        struct PMC {
+            Schedule s; typename SolverBase<SimT>::FastEval fe{};
+            bool ok = false;
+        };
+        PMC pmr[8];
+        int pmrN = 0;
         while (!tm.shouldStop()) {
             ++iters;
             if ((iters & 1023) == 0) {
@@ -3735,64 +3839,154 @@ struct Annealer : SolverBase<SimT> {
                     }
                 }
             }
-            Schedule cand = cur;
-            // pick mutation: 5 ops, weighted — diversify gets a big share since
-            // criterion 2 (daily unique chains) outranks portions.
-            // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
-            // jam-shift reordering targeting CROWDED/JAMMED crossings.
-            // Phase-2 (R3): OR-transfer + seg-rev extend to 9/10 slots.
-            static const int MUT_SLOTS_RUN =
-                (jamMutOn() ? 8 : 7) + (orMoveOn() ? 1 : 0) + (segRevOn() ? 1 : 0);
-            static const int OR_SLOT_RUN = (jamMutOn() ? 8 : 7);
-            static const int SR_SLOT_RUN = OR_SLOT_RUN + (orMoveOn() ? 1 : 0);
-            int mut = (int)rng.below(MUT_SLOTS_RUN);
-            bool ok = true;
-            if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
-            else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
-            else if (mut == 2) ok = mutateRendezvousCell(cand, patrolList, np);
-            else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
-            else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
-            else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
-            else if (mut == 7) ok = mutateShiftAroundJam(cand, patrolList, np, day, start);
-            else if (orMoveOn() && mut == OR_SLOT_RUN) ok = mutateOrTransfer(cand, patrolList, np);
-            else if (mut == SR_SLOT_RUN) ok = mutateSegReverse(cand, patrolList, np);
-            else ok = mutateLocalCluster(cand, patrolList, np, start);
-            if (!ok) continue;
-            // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
-            // cheaper than compile+simulateDay. Reject obviously-worse
-            // candidates without paying the full evaluation. Survivors are
-            // confirmed with the REAL simulator before acceptance, so the
-            // trajectory's legality never relies on the estimate.
-            auto fe = this->fastEvalSchedule(day, start, cand, types, weights_);
-            if (!fe.valid) continue;
-            bool promising = fe.energy >= curFast_
-                          || (temp > 0 && rng.unit() <
-                                 std::exp((double)(fe.energy - curFast_) / temp));
-            if (!promising) continue;
-            // verify exact legality via the adapter before accepting
-            DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
-            if (!ev.valid) continue;
-            long long d = ev.energy - curEv.energy;
-            // Phase-2 (R3): LAHC replaces Metropolis when HEX_LAHC=1 — the
-            // fast gate above still uses temp as a cheap prefilter (queue
-            // drift on the full-eval scale, filtering on fastEstimate scale).
-            bool accept;
-            if (lahcOn()) accept = lahcAccept(ev.energy, curEv.energy);
-            else if (energyLex()) {
-                // ENERGY_LEX (A8 hybrid): accept lex-KEY wins outright;
-                // on lex ties run Metropolis on the scalar residual (jam/
-                // fuel channel) — zeroes cross-criterion bleed (105-portion
-                // compensations for a daily-chain loss) while keeping the
-                // plateau-escape channel. Env ENERGY_LEX=1 (default OFF).
-                if (ev.dayChains.count() != curEv.dayChains.count())
-                    accept = ev.dayChains.count() > curEv.dayChains.count();
-                else if (ev.portions != curEv.portions)
-                    accept = ev.portions > curEv.portions;
-                else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
-            }
-            else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
-            if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains;
-                         curFast_ = fe.energy; }
+             // PERF: the old `Schedule cand = cur;` here was dead code
+             // (vestigial from pre-PMETA days; only (void)cand referenced
+             // it). Removed: saves a 9.25KB copy per outer iteration.
+             // pick mutation: 5 ops, weighted — diversify gets a big share since
+             // criterion 2 (daily unique chains) outranks portions.
+             // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
+             // jam-shift reordering targeting CROWDED/JAMMED crossings.
+             // Phase-2 (R3): OR-transfer + seg-rev extend to 9/10 slots.
+             static const int MUT_SLOTS_RUN =
+                 (jamMutOn() ? 8 : 7) + (orMoveOn() ? 1 : 0) + (segRevOn() ? 1 : 0);
+             static const int OR_SLOT_RUN = (jamMutOn() ? 8 : 7);
+             static const int SR_SLOT_RUN = OR_SLOT_RUN + (orMoveOn() ? 1 : 0);
+             // SA_PMETA (ported from runCappedInner 2026-12-02): propose
+             // pmetaB_run candidates (worker threads, private rng streams,
+             // member-rng swap for thread safety), then apply sequentially
+             // through the gate below — same chain, wider proposals.
+              // NOT static: seqForce_ differs between owner and multitrial
+              // workers, so the batch width must be computed per-call.
+              // DEFAULT OFF since 2026-12-02: the persistent-pool round had
+              // a stale-ctx race (worker dereferencing pmr/ctx of a prior
+              // run() frame) that corrupted MEET cells into ponds on live
+              // boots; live A/B verdict was marginal anyway (n=3, mean -8)
+              // and SA_MULTITRIAL supersedes it for multicore. Set SA_PMETA>0
+              // to re-enable.
+              const int pmetaB_run = [this]() {
+                  bool seqWorker = this->seqForce_;
+                  if (seqWorker) return 1;
+                  if (!getenv("SA_PMETA")) return 1;
+                  if (atoi(getenv("SA_PMETA")) == 0) return 1;
+                 if (getenv("SA_PMETA") && atoi(getenv("SA_PMETA")) > 0)
+                     return atoi(getenv("SA_PMETA"));
+                 unsigned hc = std::thread::hardware_concurrency();
+                 return hc >= 4 ? 8 : 1;
+             }();
+             {
+                 auto proposeRun = [&](PMC& pc, Xoshiro256& rr) {
+                     pc.s = cur;
+                     Xoshiro256 saved = rng;
+                     rng = rr;
+                     int mut = (int)rng.below(MUT_SLOTS_RUN);
+                     bool ok = true;
+                     if (mut == 0) ok = mutateSwapSpot(pc.s, patrolList, np);
+                     else if (mut == 1) ok = mutateInsertRemoveSpot(pc.s, patrolList, np, (int)spots.size());
+                     else if (mut == 2) ok = mutateRendezvousCell(pc.s, patrolList, np);
+                     else if (mut == 3) ok = mutateAvoidRoadStop(pc.s, patrolList, np);
+                     else if (mut == 4) ok = mutateDiversifyChain(pc.s, patrolList, np, types, A);
+                     else if (mut == 6) ok = mutateStationCell(pc.s, patrolList, np);
+                     else if (mut == 7) ok = mutateShiftAroundJam(pc.s, patrolList, np, day, start);
+                     else if (orMoveOn() && mut == OR_SLOT_RUN) ok = mutateOrTransfer(pc.s, patrolList, np);
+                     else if (mut == SR_SLOT_RUN) ok = mutateSegReverse(pc.s, patrolList, np);
+                     else ok = mutateLocalCluster(pc.s, patrolList, np, start);
+                     rng = saved;
+                     if (!ok) { pc.ok = false; return; }
+                     pc.fe = this->fastEvalSchedule(day, start, pc.s, types, weights_);
+                     pc.ok = pc.fe.valid;
+                 };
+              uint64_t base = this->rng.below(1u<<30);
+              if (pmetaB_run <= 1) {
+                  pmrN = 1;
+                  proposeRun(pmr[0], this->rng);
+              } else {
+                  pmrN = pmetaB_run;
+                  // persistent pool: workers fill k = 0..B-2, owner k = B-1.
+                  int nWorkers = (int)std::min((unsigned)(pmrN - 1),
+                                  std::min<unsigned>(std::thread::hardware_concurrency(),
+                                                     (unsigned)pmrN - 1));
+                  auto filler = [&](int k) {
+                      Xoshiro256 rr(0x9e3779b97f4a7c15ULL
+                                    ^ (base * 0x100000001b3ULL)
+                                    ^ (uint64_t)(k * 2654435761u + 1));
+                      proposeRun(pmr[k], rr);
+                  };
+                   if (nWorkers <= 0) {
+                       for (int k = 0; k < pmrN - 1; ++k) filler(k);
+                       filler(pmrN - 1);
+                   } else {
+                       // lazy-init persistent workers (shared across restarts)
+                       if (!pmetaPool_) pmetaPool_ = std::make_shared<PmetaPool>();
+                       PmetaPool* pool = pmetaPool_.get();
+                       if ((int)pool->workers.size() != nWorkers) {
+                           pmetaPoolShutdown();
+                           for (int t = 0; t < nWorkers; ++t) {
+                               pool->workers.emplace_back([pool]() {
+                                   std::unique_lock<std::mutex> lk(pool->mu);
+                                   for (;;) {
+                                       pool->cvWork.wait(lk, [&] {
+                                           return pool->shutdown || pool->B > 0; });
+                                       if (pool->shutdown) return;
+                                       int localB = pool->B;
+                                       auto fn = pool->proposeFn;
+                                       void* ctx = pool->ctx;
+                                       lk.unlock();
+                                       // work-stealing over shared atomic index
+                                       for (;;) {
+                                           int k = pool->nxt.fetch_add(1);
+                                           if (k + 1 >= localB) break;
+                                           fn(ctx, k);
+                                       }
+                                       lk.lock();
+                                       if (++pool->doneCount >= (int)pool->workers.size())
+                                           pool->cvDone.notify_one();
+                                   }
+                               });
+                           }
+                       }
+                       pmetaFanout(*pool, filler, pmrN);
+                   }
+              }
+             }
+             bool pmetaAppliedAny = false;
+             for (int pk = 0; pk < pmrN; ++pk) {
+                 PMC& pc = pmr[pk];
+                 Schedule& candL = pc.s;
+                 if (!pc.ok) continue;
+                  auto feL = pc.fe;
+             // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
+             // cheaper than compile+simulateDay. Reject obviously-worse
+             // candidates without paying the full evaluation. Survivors are
+             // confirmed with the REAL simulator before acceptance, so the
+             // trajectory's legality never relies on the estimate.
+             bool promising = feL.energy >= curFast_
+                           || (temp > 0 && rng.unit() <
+                                  std::exp((double)(feL.energy - curFast_) / temp));
+             if (!promising) continue;
+             // verify exact legality via the adapter before accepting
+             DayEvaluation ev = this->evalSchedule(day, start, candL, types, weights_);
+             if (!ev.valid) continue;
+             long long d = ev.energy - curEv.energy;
+             // Phase-2 (R3): LAHC replaces Metropolis when HEX_LAHC=1 — the
+             // fast gate above still uses temp as a cheap prefilter (queue
+             // drift on the full-eval scale, filtering on fastEstimate scale).
+             bool accept;
+             if (lahcOn()) accept = lahcAccept(ev.energy, curEv.energy);
+             else if (energyLex()) {
+                 // ENERGY_LEX (A8 hybrid): accept lex-KEY wins outright;
+                 // on lex ties run Metropolis on the scalar residual (jam/
+                 // fuel channel) — zeroes cross-criterion bleed (105-portion
+                 // compensations for a daily-chain loss) while keeping the
+                 // plateau-escape channel. Env ENERGY_LEX=1 (default OFF).
+                 if (ev.dayChains.count() != curEv.dayChains.count())
+                     accept = ev.dayChains.count() > curEv.dayChains.count();
+                 else if (ev.portions != curEv.portions)
+                     accept = ev.portions > curEv.portions;
+                 else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+             }
+             else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
+             if (accept) { cur = candL; curEv = ev; curDayChains_ = ev.dayChains;
+                          curFast_ = feL.energy; pmetaAppliedAny = true; }
             // Item 2 rider (lex-strict): resolve EQUAL energies
             // lexicographically so equal-energy moves that gain a chain are
             // always adopted. Default OFF — paired live5 A/B showed flat-to-
@@ -3802,20 +3996,22 @@ struct Annealer : SolverBase<SimT> {
                 const char* e = getenv("HEX_LEX_STRICT");
                 return e && atoi(e) == 1;
             }();
-            bool adopt;
-            if (ev.energy == bestEv.energy && lexOn)
-                adopt = ev.dayChains.count() > bestEv.dayChains.count()
-                     || (ev.dayChains.count() == bestEv.dayChains.count()
-                         && ev.portions > bestEv.portions);
-            else adopt = ev.energy > bestEv.energy;
-            if (adopt) {
-                bestEv = ev;
-                best = cand;
-                sinceBest = 0;
-            } else ++sinceBest;
-        }
-        return best;
-    }
+             bool adopt;
+             if (ev.energy == bestEv.energy && lexOn)
+                 adopt = ev.dayChains.count() > bestEv.dayChains.count()
+                      || (ev.dayChains.count() == bestEv.dayChains.count()
+                          && ev.portions > bestEv.portions);
+             else adopt = ev.energy > bestEv.energy;
+             if (adopt) {
+                 bestEv = ev;
+                 best = candL;
+                 sinceBest = 0;
+             } else ++sinceBest;
+             } // end sequential apply over pmeta batch
+             (void)pmetaAppliedAny;
+         }
+         return best;
+     }
 
     // Deterministic variant for benchmarking: caps by iteration count instead
     // of wall-clock; same body as run() otherwise.
@@ -3831,12 +4027,122 @@ struct Annealer : SolverBase<SimT> {
         return r;
     }
 
+    static int mtKEnv() {
+        // Default AUTO (P37 planThreadCount semantics): min(hw_concurrency,32)
+        // threads, minus one core left for the REST/I-O loop of the live
+        // client. Measured on P37's own client: 726% CPU (7.3/8 cores), SA
+        // threads=8, 7.8M-50M iters/day — that is the compute depth we are
+        // matching. SA_MULTITRIAL=0 forces single-chain (A/B off-arm),
+        // SA_MULTITRIAL=K pins K explicitly.
+        const char* e = getenv("SA_MULTITRIAL");
+        if (e) {
+            int k = atoi(e);
+            if (k <= 0) return 1;
+            if (k >= 2) return (int)std::min((unsigned)k, 32u);
+            // k == 1: AUTO — fall through to the sizing rule below
+        }
+        unsigned hc = std::thread::hardware_concurrency();
+        if (hc <= 2) return 1;
+        // M2 arm64 reality: 8 "logical" cores = 4 performance + 4 efficiency.
+        // K=8 measured: mean +7 with exploding variance (426/382/350) —
+        // HT oversubscription starves every chain. K=4 (perf-cluster sized,
+        // leaving REST/main the E-cluster) won cleanly: +20 on 3/3 seeds.
+        // rule: K = max(2, hc/2 - 1) — main REST loop shares the E-cluster.
+        return (int)std::min(std::max(2u, hc / 2), 32u);
+    }
+    static bool lexBetterMT(const DayEvaluation& a, const DayEvaluation& b) {
+        if (a.dayChains.count() != b.dayChains.count())
+            return a.dayChains.count() > b.dayChains.count();
+        return a.portions > b.portions;
+    }
     // ---- Portfolio multi-restart (exploit 1): split the budget across R
     // independent re-heats. Each restart kicks off from an ALNS-diversified
     // copy of the incumbent (different seed => different basin), so a longer
     // overall budget widens the search instead of annealing one trajectory to
     // death. Deterministic under runCapped.
     Schedule runPortfolio(std::span<const AgentState> start, const DayInfo& day,
+                          const std::array<AgentType, MAX_AGENTS>& types,
+                          Schedule best, DayEvaluation& bestEv,
+                          double t0, double t1, TimeManager& tm, int restarts) {
+        // SA_MULTITRIAL (2026-12-02, proton37 Parallel.h/SimulatedAnnealing.h
+        // pattern): K INDEPENDENT annealers racing the SAME wall-clock budget
+        // on K threads (K = min(hw_concurrency, 32), P37 planThreadCount),
+        // each seeded differently (P37: baseSeed + 7919*t), pick best-of at
+        // the end. Unlike the sequential portfolio, threads do NOT share a
+        // time budget — each gets the full deadline, exactly P37's
+        // runParallel(threads, runAnneal(...)) semantics.
+        const int mtK = mtKEnv();
+        if (mtK > 1 && !seqForce_ && restarts >= 1 && bestEv.valid) {
+            struct MTRes { Schedule s; DayEvaluation ev; bool valid = false; };
+            std::vector<MTRes> res(mtK);
+            unsigned baseSeed = (unsigned)std::chrono::steady_clock::
+                now().time_since_epoch().count();
+            {
+                // CRITICAL: snapshot this-> BEFORE any thread mutates it —
+                // owner's inner portfolio writes rng/ALNS caches concurrently
+                // with worker copies, racing the copy constructor.
+                std::vector<Annealer> snaps;
+                snaps.reserve(mtK);
+                for (int t = 0; t < mtK; ++t) {
+                    Annealer w(*this);
+                    w.seqForce_ = true;  // workers run sequential (no
+                                         // nested pools/threads)
+                    w.rng = Xoshiro256(0x123456789abcdefULL
+                                       ^ ((uint64_t)baseSeed
+                                          + 7919ull * (unsigned)t));
+                    snaps.push_back(std::move(w));
+                }
+                std::vector<std::thread> th;
+                for (int t = 1; t < mtK; ++t)
+                    th.emplace_back([this, &start, &day, &types, &best, &bestEv,
+                                     t0, t1, &tm, &res, &snaps, &restarts, t]() {
+#ifdef __APPLE__
+                        // QoS steering (M2 4P+4E): SA trials are the compute
+                        // product — demand P-cores. Without this, CLPC splits
+                        // the K workers evenly across P+E and trials land on
+                        // E-cores at ~1/3 throughput, exploding best-of-K
+                        // variance (measured K=8: 426/382/350).
+                        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+                        DayEvaluation ev0 = bestEv;
+                        Schedule got = snaps[t].runPortfolio(
+                            start, day, types, best, ev0, t0, t1, tm, restarts);
+                        res[t] = {got, ev0, ev0.valid};
+                    });
+                // owner runs trial 0 (keeps this->rng continuity); force seq
+                // — interleaving the persistent PMETA pool with K racing
+                // chains oversubscribes cores and re-races the pool round
+                // state (asan: stale worker reading pmr[] of a prior round).
+                bool seqSave = this->seqForce_;
+                this->seqForce_ = true;
+#ifdef __APPLE__
+                // owner trial also deserves a P-core while annealing
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+                DayEvaluation ev0 = bestEv;
+                Schedule got = this->runPortfolioInner(start, day, types, best,
+                                                       ev0, t0, t1, tm, restarts);
+#ifdef __APPLE__
+                // back to default for the REST/network phases after SA burst
+                pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+#endif
+                this->seqForce_ = seqSave;
+                res[0] = {got, ev0, ev0.valid};
+                for (auto& x : th) x.join();
+            }
+            bool improved = false;
+            for (auto& r : res) {
+                if (r.valid && (!bestEv.valid || r.ev.energy > bestEv.energy
+                    || (r.ev.energy == bestEv.energy && lexBetterMT(r.ev, bestEv)))) {
+                    bestEv = r.ev; best = r.s; improved = true;
+                }
+            }
+            (void)improved;
+            return best;
+        }
+        return runPortfolioInner(start, day, types, best, bestEv, t0, t1, tm, restarts);
+    }
+    Schedule runPortfolioInner(std::span<const AgentState> start, const DayInfo& day,
                           const std::array<AgentType, MAX_AGENTS>& types,
                           Schedule best, DayEvaluation& bestEv,
                           double t0, double t1, TimeManager& tm, int restarts) {
@@ -3921,7 +4227,7 @@ struct Annealer : SolverBase<SimT> {
              for (int k = 0; k < K; ++k) {
                  pool.emplace_back([this, &start, &day, &types, &best, &bestEv,
                                     t0, t1, maxIters, restarts, K, k, &res]() {
-                     Annealer w(*this);         // private copy: own rng & caches
+                      Annealer w(*this);         // private copy: own rng & caches
                      w.seqForce_ = true;         // chain workers must not respawn threads
                      w.setSeed(0x9e3779b97f4a7c15ULL * (k + 1)
                                ^ (uint64_t)&day ^ 0xd1b54a32d192ed03ULL);
@@ -4248,6 +4554,36 @@ private:
         double temp = t0;
         double logRatio = std::log(t1 / t0);
         auto tStart = std::chrono::steady_clock::now();
+        // SA_PMETA (2026-12-02): parallel move-EVALUATION, sequential
+        // SEMANTICS preserved. Per outer iteration we propose PMB moves
+        // (each on a private copy of cur, mutated + fastEval'd on worker
+        // threads — fastEval is pure/read-only), then the owner thread
+        // applies them ONE BY ONE through the Metropolis gate in proposal
+        // order, advancing cur exactly as the sequential loop would.
+        // Same chain, ~PMBx proposals per wall-second => wider path without
+        // losing chaining (dominates the restart-split parallel form which
+        // measured -6.9 vs sequential). Workers share `this` read-only.
+        // Env SA_PMETA=0 restores pure sequential (default ON when >=4 hw
+        // threads; the practice fixtures run on laptops where it pays).
+        static const int pmetaB = []() {
+            if (getenv("SA_PMETA") && atoi(getenv("SA_PMETA")) == 0) return 1;
+            if (getenv("SA_PMETA") && atoi(getenv("SA_PMETA")) > 0)
+                return atoi(getenv("SA_PMETA"));
+            unsigned hc = std::thread::hardware_concurrency();
+            return hc >= 4 ? 8 : 1;
+        }();
+        struct PMetaCand {
+            Schedule s; typename SolverBase<SimT>::FastEval fe{};
+            int mutSlot = -1; bool ok = false;
+         };
+         std::vector<PMetaCand> pmeta(pmetaB);
+         std::vector<std::thread> ppool;
+        // mutation slot table hoisted out of the loop (referenced by the
+        // proposal lambda; same values as the legacy in-loop statics)
+        const int MUT_SLOTS =
+            (jamMutOn() ? 8 : 7) + (orMoveOn() ? 1 : 0) + (segRevOn() ? 1 : 0);
+        const int OR_SLOT = (jamMutOn() ? 8 : 7);
+        const int SR_SLOT = OR_SLOT + (orMoveOn() ? 1 : 0);
         while (true) {
             ++iters;
             if (capIters_ >= 0 && iters >= capIters_) break;
@@ -4280,34 +4616,77 @@ private:
                     }
                 }
             }
-            Schedule cand = cur;
-            // Item 3 / component 2: HEX_JAM_MUT adds an 8th op slot —
-            // jam-shift reordering targeting CROWDED/JAMMED crossings.
-            // Phase-2 (R3): OR-transfer + seg-rev extend to 9/10 slots.
-            static const int MUT_SLOTS =
-                (jamMutOn() ? 8 : 7) + (orMoveOn() ? 1 : 0) + (segRevOn() ? 1 : 0);
-            static const int OR_SLOT = (jamMutOn() ? 8 : 7);
-            static const int SR_SLOT = OR_SLOT + (orMoveOn() ? 1 : 0);
-            int mut = (int)rng.below(MUT_SLOTS);
-            bool ok = true;
-            if (mut == 0) ok = mutateSwapSpot(cand, patrolList, np);
-            else if (mut == 1) ok = mutateInsertRemoveSpot(cand, patrolList, np, (int)spots.size());
-            else if (mut == 2) ok = mutateRendezvousCell(cand, patrolList, np);
-            else if (mut == 3) ok = mutateAvoidRoadStop(cand, patrolList, np);
-            else if (mut == 4) ok = mutateDiversifyChain(cand, patrolList, np, types, A);
-            else if (mut == 6) ok = mutateStationCell(cand, patrolList, np);
-            else if (mut == 7) ok = mutateShiftAroundJam(cand, patrolList, np, day, start);
-            else if (orMoveOn() && mut == OR_SLOT) ok = mutateOrTransfer(cand, patrolList, np);
-            else if (mut == SR_SLOT) ok = mutateSegReverse(cand, patrolList, np);
-            else ok = mutateLocalCluster(cand, patrolList, np, start);
-            if (!ok) continue;
-            // same fast-gate discipline as run()
-            auto fe = this->fastEvalSchedule(day, start, cand, types, weights_);
-            if (!fe.valid) continue;
-            bool promising = fe.energy >= curFast_
-                          || (temp > 0 && rng.unit() <
-                                 std::exp((double)(fe.energy - curFast_) / temp));
-            if (!promising) continue;
+            // SA_PMETA: propose pmetaB candidates on worker threads (private
+            // copies of cur), then apply sequentially below. When pmetaB==1
+            // this collapses to the original sequential code path (same rng
+            // draws modulo batching: note the rng advances B MUT draws per
+            // outer iter instead of 1 — chains differ from legacy runs but
+            // stay internally consistent).
+            auto proposeOne = [&](PMetaCand& pc, Xoshiro256& rr) {
+                pc.s = cur;
+                // THREAD-SAFETY SWAP: mutators draw from the MEMBER rng
+                // (this->rng) — swap in the per-worker stream so parallel
+                // proposals never race on member state. The owner restores
+                // `saved` after proposing (owner advances only via `base`
+                // and the accept draws below → chains stay reproducible).
+                Xoshiro256 saved = rng;
+                rng = rr;
+                int mut = (int)rng.below(MUT_SLOTS);
+                bool ok = true;
+                if (mut == 0) ok = mutateSwapSpot(pc.s, patrolList, np);
+                else if (mut == 1) ok = mutateInsertRemoveSpot(pc.s, patrolList, np, (int)spots.size());
+                else if (mut == 2) ok = mutateRendezvousCell(pc.s, patrolList, np);
+                else if (mut == 3) ok = mutateAvoidRoadStop(pc.s, patrolList, np);
+                else if (mut == 4) ok = mutateDiversifyChain(pc.s, patrolList, np, types, A);
+                else if (mut == 6) ok = mutateStationCell(pc.s, patrolList, np);
+                else if (mut == 7) ok = mutateShiftAroundJam(pc.s, patrolList, np, day, start);
+                else if (orMoveOn() && mut == OR_SLOT) ok = mutateOrTransfer(pc.s, patrolList, np);
+                else if (mut == SR_SLOT) ok = mutateSegReverse(pc.s, patrolList, np);
+                else ok = mutateLocalCluster(pc.s, patrolList, np, start);
+                pc.mutSlot = mut;
+                rng = saved;
+                if (!ok) { pc.ok = false; return; }
+                pc.fe = this->fastEvalSchedule(day, start, pc.s, types, weights_);
+                pc.ok = pc.fe.valid;
+            };
+            // worker rng: derived from the OWNER rng per outer iter so runs
+            // are reproducible given a fixed seed (BENCH_SEED discipline).
+            if (pmetaB <= 1) {
+                proposeOne(pmeta[0], this->rng);
+            } else {
+                uint64_t base = this->rng.below(1u<<30);
+                // spawn B-1 workers; owner proposes index 0 concurrently
+                ppool.clear();
+                std::atomic<int> nextIdx{1};
+                auto worker = [&](int k0) {
+                    for (;;) {
+                        int k = nextIdx.fetch_add(1);
+                        if (k >= pmetaB) return;
+                        Xoshiro256 rr(0x9e3779b97f4a7c15ULL
+                                   ^ (base * 0x100000001b3ULL)
+                                   ^ (uint64_t)(k * 2654435761u + 1));
+                        proposeOne(pmeta[k], rr);
+                    }
+                };
+                for (int t = 0; t < std::min((unsigned)(pmetaB - 1),
+                        std::thread::hardware_concurrency()); ++t)
+                    ppool.emplace_back(worker, t + 1);
+                Xoshiro256 ownerRng(0x9e3779b97f4a7c15ULL
+                                    ^ (base * 0x100000001b3ULL));
+                proposeOne(pmeta[0], ownerRng);
+                for (auto& t : ppool) t.join();
+            }
+            bool anyAccepted = false;
+            for (int k = 0; k < pmetaB; ++k) {
+                PMetaCand& pc = pmeta[k];
+                Schedule& cand = pc.s;
+                if (!pc.ok) continue;
+                auto& fe = pc.fe;
+                (void)pc.mutSlot;
+                bool promising = fe.energy >= curFast_
+                              || (temp > 0 && rng.unit() <
+                                     std::exp((double)(fe.energy - curFast_) / temp));
+                if (!promising) continue;
             DayEvaluation ev = this->evalSchedule(day, start, cand, types, weights_);
             if (!ev.valid) continue;
             long long d = ev.energy - curEv.energy;
@@ -4321,11 +4700,13 @@ private:
                 else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
             }
             else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
-            if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains; curFast_ = fe.energy; }
+            if (accept) { cur = cand; curEv = ev; curDayChains_ = ev.dayChains; curFast_ = fe.energy; anyAccepted = true; }
             if (ev.energy > bestEv.energy) { bestEv = ev; best = cand; sinceBest = 0; }
             else ++sinceBest;
-        }
+            } // end sequential apply over pmeta batch
+        } // end SA loop
         (void)tStart;
+
         return best;
     }
 

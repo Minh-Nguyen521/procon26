@@ -1314,3 +1314,10 @@ changes needed for the 3 boards.
 #   mutable members — racy under concurrent compile). Design + migration
 #   order in research notes 2026-12-02; implement as separate A/B-gated
 #   change per process rules.
+
+# 2026-12-02 beam destaticize (prereq for K-parallel beams): buf[2]+dom[512]
+#   function-local statics -> per-call heap (2x512x10.7KB). NOT bit-identical:
+#   deterministic bench (SA_MT=0) old 350 vs new 358 — old code's static
+#   buffers carried stale node data across beam invocations (only root node
+#   was re-initialized), new zero-init removes that hidden state dependence.
+#   Treat as correctness IMPROVEMENT; watch next paired live for regression.

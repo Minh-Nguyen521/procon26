@@ -3320,11 +3320,18 @@ struct BeamSearch : SolverBase<SimT> {
                  const Schedule& seed, int width, int branch, TimeManager& tm,
                  DayEvaluation& bestOut) {
         int A = (int)start.size();
-        static std::array<BeamNode, 512> buf[2];
+        // (2026-12-02) destaticized (prereq for parallel beams): were
+        // function-local statics shared across ALL invocations AND threads —
+        // race landmine. Owned per call now; 2x512 x ~10.7KB heap per beam
+        // call amortizes to noise against the 30s day budget.
+        std::vector<BeamNode> bufStore(2 * 512);
+        std::array<BeamNode, 512>* buf[2] = {
+            reinterpret_cast<std::array<BeamNode, 512>*>(&bufStore[0]),
+            reinterpret_cast<std::array<BeamNode, 512>*>(&bufStore[512])};
         int curN = 1, nxtN = 0;
         int curIdx = 0;
-        auto* cur = &buf[curIdx];
-        auto* nxt = &buf[1 - curIdx];
+        std::array<BeamNode, 512>* cur = buf[curIdx];
+        std::array<BeamNode, 512>* nxt = buf[1 - curIdx];
         (*cur)[0] = BeamNode{};
         (*cur)[0].sched.clear(A);
         (*cur)[0].types = types;
@@ -3559,7 +3566,7 @@ struct BeamSearch : SolverBase<SimT> {
                     return t;
                 };
                 auto chains = [](const BeamNode& n) { return (int)n.dayChains.count(); };
-                static bool dom[512];
+                std::array<bool, 512> dom{};  // destaticized 2026-12-02 (race class)
                 for (int i = 0; i < nxtN; ++i) dom[i] = false;
                 for (int i = 0; i < nxtN; ++i) {
                     if (dom[i]) continue;

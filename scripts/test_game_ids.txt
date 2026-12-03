@@ -1321,3 +1321,17 @@ changes needed for the 3 boards.
 #   buffers carried stale node data across beam invocations (only root node
 #   was re-initialized), new zero-init removes that hidden state dependence.
 #   Treat as correctness IMPROVEMENT; watch next paired live for regression.
+
+# 2026-12-03 UNDO-LOG (SA_UNDOLOG) — NOT promoted, default OFF:
+#   Implemented full journal (MutJournal 2-entry row snapshots, all 10
+#   run() mutators save-at-first-write, seq path mutates cur in place).
+#   Shadow verification PASSED (bit-exact restore on both reject paths,
+#   6 wclock runs). BUT live-path wclock d747 3 seeds: ON mean -80 srv
+#   (344/322/332 vs OFF 439/395/375) — behavioral divergence upstream of
+#   restore correctness: RNG streams diverge <1024 iters (extra/missing
+#   rng draw or state-dependent flow in jmode). +18% iters only — the
+#   9.25KB copy was NOT the bottleneck after the 12-02 getenv fix.
+#   Root cause open. Code retained, SA_UNDOLOG=1 re-enables.
+# LESSON: perf fixes must be re-paired AFTER each prior perf change —
+#   the 3-6x copy-savings estimate predates the getenv hoist that had
+#   dominated; measure before building (study's profiling was pre-fix).

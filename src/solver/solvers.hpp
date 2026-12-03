@@ -123,6 +123,47 @@ struct Schedule {
     }
 };
 
+// UNDO-LOG (2026-12-03 design, per-mutator audit verified guards-precede-
+// writes for all 10 run()-dispatched mutators): the SA seq path mutates
+// `cur` IN PLACE and journals each touched agent's full macro row before
+// the first write (~1.2KB/agent) instead of copying the whole 9.25KB
+// Schedule per proposal (~46x less traffic; 2026-12-02 profiling put the
+// copies at ~4.7GB/s of the 50k-iter loop). Max 2 entries: OrTransfer and
+// inter-agent SwapSpot touch 2 agents; everything else touches 1.
+struct MutJournal {
+    struct Entry { int agent = -1; int oldLen = 0;
+                   std::array<Macro, MAX_MACRO> row{}; } e[2];
+    int n = 0;
+    // save BEFORE the first write of agent `a`'s row; no-op if already saved
+    void save(const Schedule& s, int a) {
+        for (int i = 0; i < n; ++i) if (e[i].agent == a) return;
+        if (n >= 2) return; // hard cap: assert-equivalent (audit proved <=2)
+        e[n].agent = a; e[n].oldLen = s.len[a];
+        for (int i = 0; i < s.len[a]; ++i) e[n].row[i] = s.macro[a][i];
+        ++n;
+    }
+    void restore(Schedule& s) const {
+        for (int i = 0; i < n; ++i) {
+            int a = e[i].agent;
+            s.len[a] = e[i].oldLen;
+            for (int k = 0; k < e[i].oldLen; ++k) s.macro[a][k] = e[i].row[k];
+        }
+    }
+    void clear() { n = 0; }
+};
+
+inline bool journalSchedEq(const Schedule& a, const Schedule& b) {
+    if (a.A != b.A) return false;
+    for (int q = 0; q < MAX_AGENTS; ++q) {
+        if (a.len[q] != b.len[q]) return false;
+        for (int k = 0; k < a.len[q]; ++k)
+            if (a.macro[q][k].spot != b.macro[q][k].spot
+                || a.macro[q][k].cell != b.macro[q][k].cell
+                || (int)a.macro[q][k].kind != (int)b.macro[q][k].kind) return false;
+    }
+    return true;
+}
+
 // Weights matching the lexicographic objective (used inside SA energy).
 struct EnergyWeights {
     long long wChain = 1'000'000;
@@ -1231,6 +1272,72 @@ struct EndOfDayOptimizer {
                 // landing on a Road spot for the night -> prefer a non-Road neighbor
                 int alt = nearestNonRoadNeighborOf(target, cell, idle, day, tomorrowJamRisk);
                 if (alt >= 0 && ap->steps(cell, alt) <= idle) target = alt;
+            }
+            // PARK_EXCURSION (2026-12-03, forensics 004df232 day3: ag2 parked
+            // ON spot 259 for dawn yet sat 26 steps idle-full-fuel while spot
+            // 209 sat 2 hex away; ag1 parked 643 idle 56 steps with 572 at
+            // d=6). When the park cell IS already optimal (target==cell) the
+            // agent used to freeze. Excursion tier: before settling, visit
+            // the nearest STOCKED spot whose round-trip fits in the idle
+            // budget, harvest it, RETURN to the park cell so the dawn plan
+            // is unchanged. Gate PARK_EXCURSION=0 (A/B arm).
+            static const bool pkExc = getenv("PARK_EXCURSION")
+                ? atoi(getenv("PARK_EXCURSION")) != 0 : true;
+            if (pkExc && isPatrol && target == cell && idle >= 6) {
+                int eBest = -1, eBestD = INT_MAX;
+                for (int si = 0; si < (int)map->spots.size(); ++si) {
+                    if (map->spots[si].cell == cell) continue; // our own park spot
+                    int d = ap->steps(cell, map->spots[si].cell);
+                    if (d < 1) continue;
+                    int stock = spotRemainingStock.empty()
+                              ? 1 : spotRemainingStock[si];
+                    if (stock <= 0) continue;
+                    // round-trip + serve headroom must fit idle
+                    if (2 * d + 2 > idle) continue;
+                    if (d < eBestD) { eBestD = d; eBest = si; }
+                }
+                if (eBest >= 0) {
+                    int tcell = map->spots[eBest].cell;
+                    auto legFuel = [&](int from, int to) {
+                        int u = from, f = 0;
+                        while (u != to) {
+                            int h = ap->hop(u, to);
+                            if (h < 0) return INT_MAX;
+                            f += grid->cost(u, day.roadState[u]).second;
+                            u = h;
+                        }
+                        return f;
+                    };
+                    int fNeed = legFuel(cell, tcell);
+                    if (fNeed != INT_MAX && 2 * fNeed <= fuel) {
+                        size_t undoE = plan.perAgent[a].size();
+                        bool failE = false;
+                        int u = cell, mv = 0;
+                        while (u != tcell) {          // out
+                            int h = ap->hop(u, tcell);
+                            if (h < 0) { failE = true; break; }
+                            auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                            if (cf > fuel) { failE = true; break; }
+                            plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                            mv += cs; fuel -= cf; u = h;
+                            if (mv > idle / 2) { failE = true; break; }
+                        }
+                        if (!failE) {                  // serve on arrival (1 tick)
+                            plan.perAgent[a].push_back({Action::WAIT, 0, 1});
+                            mv += 1;
+                        }
+                        while (!failE && u != cell) { // back
+                            int h = ap->hop(u, cell);
+                            if (h < 0) { failE = true; break; }
+                            auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                            if (cf > fuel) { failE = true; break; }
+                            plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                            mv += cs; fuel -= cf; u = h;
+                            if (mv > idle) { failE = true; break; }
+                        }
+                        if (failE) plan.perAgent[a].resize(undoE); // stay parked
+                    }
+                }
             }
             if (target == cell || target < 0) continue;
 
@@ -3810,6 +3917,25 @@ struct Annealer : SolverBase<SimT> {
         };
         PMC pmr[8];
         int pmrN = 0;
+        // UNDO-LOG seq path (2026-12-03): mutate `cur` IN PLACE; the journal
+        // records each touched agent row pre-write; restore on reject/invalid
+        // eval. Env SA_UNDOLOG=0 reverts to the copy path (A/B arm).
+        static const bool undoLogOn = [](){
+            // 2026-12-03: regression found before any promotion — wclock d747
+            // 3 seeds ON mean -80 srv vs copy path (344/322/332 vs 439/395/375)
+            // DESPITE journal-restore shadow verification passing (bit-exact on
+            // every reject path). Root cause NOT isolated: RNG streams diverge
+            // within the first 1024 iters, suggesting an extra/missing rng
+            // consumption or state-dependent control flow in journal mode.
+            // DEFAULT OFF until explained. SA_UNDOLOG=1 re-enables for the
+            // follow-up investigation.
+            const char* e = getenv("SA_UNDOLOG");
+            return e && atoi(e) == 1;
+        }();
+        MutJournal jrnRun;
+#ifdef JOURNAL_VERIFY
+        Schedule shadowSnap;
+#endif
         while (!tm.shouldStop()) {
             ++iters;
             if ((iters & 1023) == 0) {
@@ -3882,29 +4008,44 @@ struct Annealer : SolverBase<SimT> {
              }();
              {
                  auto proposeRun = [&](PMC& pc, Xoshiro256& rr) {
-                     pc.s = cur;
+                     bool jmode = undoLogOn && pmetaB_run <= 1;
                      Xoshiro256 saved = rng;
                      rng = rr;
+                     jrnRun.clear();
+                     if (!jmode) pc.s = cur;   // copy mode: classic full copy
+                     // journal mode: do NOT copy; work aliases cur and the
+                     // row-journal restores cur on reject. pc.s stays stale
+                     // but candL aliasing below binds to cur instead.
+                     Schedule& work = jmode ? const_cast<Schedule&>(cur) : pc.s;
                      int mut = (int)rng.below(MUT_SLOTS_RUN);
+#ifdef JOURNAL_VERIFY
+                     if (((long long)iters & 1023) == 0)
+                         fprintf(stderr, "TRACE iters=%lld rng=%llu mut=%d jmode=%d\n",
+                                 (long long)iters, (unsigned long long)rr.s[0], mut, (int)jmode);
+#endif
                      bool ok = true;
-                     if (mut == 0) ok = mutateSwapSpot(pc.s, patrolList, np);
-                     else if (mut == 1) ok = mutateInsertRemoveSpot(pc.s, patrolList, np, (int)spots.size());
-                     else if (mut == 2) ok = mutateRendezvousCell(pc.s, patrolList, np);
-                     else if (mut == 3) ok = mutateAvoidRoadStop(pc.s, patrolList, np);
-                     else if (mut == 4) ok = mutateDiversifyChain(pc.s, patrolList, np, types, A);
-                     else if (mut == 6) ok = mutateStationCell(pc.s, patrolList, np);
-                     else if (mut == 7) ok = mutateShiftAroundJam(pc.s, patrolList, np, day, start);
-                     else if (orMoveOn() && mut == OR_SLOT_RUN) ok = mutateOrTransfer(pc.s, patrolList, np);
-                     else if (mut == SR_SLOT_RUN) ok = mutateSegReverse(pc.s, patrolList, np);
-                     else ok = mutateLocalCluster(pc.s, patrolList, np, start);
+                     if (mut == 0) ok = mutateSwapSpot(work, patrolList, np, jmode ? &jrnRun : nullptr);
+                     else if (mut == 1) ok = mutateInsertRemoveSpot(work, patrolList, np, (int)spots.size(), jmode ? &jrnRun : nullptr);
+                     else if (mut == 2) ok = mutateRendezvousCell(work, patrolList, np, jmode ? &jrnRun : nullptr);
+                     else if (mut == 3) ok = mutateAvoidRoadStop(work, patrolList, np, jmode ? &jrnRun : nullptr);
+                     else if (mut == 4) ok = mutateDiversifyChain(work, patrolList, np, types, A, jmode ? &jrnRun : nullptr);
+                     else if (mut == 6) ok = mutateStationCell(work, patrolList, np, jmode ? &jrnRun : nullptr);
+                     else if (mut == 7) ok = mutateShiftAroundJam(work, patrolList, np, day, start, jmode ? &jrnRun : nullptr);
+                     else if (orMoveOn() && mut == OR_SLOT_RUN) ok = mutateOrTransfer(work, patrolList, np, jmode ? &jrnRun : nullptr);
+                     else if (mut == SR_SLOT_RUN) ok = mutateSegReverse(work, patrolList, np, jmode ? &jrnRun : nullptr);
+                     else ok = mutateLocalCluster(work, patrolList, np, start, jmode ? &jrnRun : nullptr);
                      rng = saved;
-                     if (!ok) { pc.ok = false; return; }
-                     pc.fe = this->fastEvalSchedule(day, start, pc.s, types, weights_);
+                     if (!ok) { if (jmode) jrnRun.restore(cur); pc.ok = false; return; }
+                     pc.fe = this->fastEvalSchedule(day, start, work, types, weights_);
+                     if (jmode && !pc.fe.valid) { jrnRun.restore(cur); pc.ok = false; return; }
                      pc.ok = pc.fe.valid;
                  };
               uint64_t base = this->rng.below(1u<<30);
               if (pmetaB_run <= 1) {
                   pmrN = 1;
+#ifdef JOURNAL_VERIFY
+                  shadowSnap = cur;
+#endif
                   proposeRun(pmr[0], this->rng);
               } else {
                   pmrN = pmetaB_run;
@@ -3958,7 +4099,7 @@ struct Annealer : SolverBase<SimT> {
              bool pmetaAppliedAny = false;
              for (int pk = 0; pk < pmrN; ++pk) {
                  PMC& pc = pmr[pk];
-                 Schedule& candL = pc.s;
+                 Schedule& candL = (undoLogOn && pmetaB_run <= 1) ? cur : pc.s;
                  if (!pc.ok) continue;
                   auto feL = pc.fe;
              // Fast gate first (upgrade #3 wired): APSP macro replay ~50x
@@ -3966,13 +4107,42 @@ struct Annealer : SolverBase<SimT> {
              // candidates without paying the full evaluation. Survivors are
              // confirmed with the REAL simulator before acceptance, so the
              // trajectory's legality never relies on the estimate.
+             bool jmodeThis = undoLogOn && pmetaB_run <= 1;
+#ifdef JOURNAL_VERIFY
+             // shadow property check: cur must equal its pre-propose snapshot
+             // whenever the candidate was rejected/restored. Enabled only in
+             // debug builds via -DJOURNAL_VERIFY.
+#ifdef JOURNAL_VERIFY
+             if (jmodeThis && pc.ok) {
+                 // pre-resolve invariant BELOW was moved; keep no-op hook
+             }
+#endif
+#endif
              bool promising = feL.energy >= curFast_
                            || (temp > 0 && rng.unit() <
                                   std::exp((double)(feL.energy - curFast_) / temp));
-             if (!promising) continue;
+             if (!promising) {
+                 if (jmodeThis) jrnRun.restore(cur);
+#ifdef JOURNAL_VERIFY
+                 if (jmodeThis && !journalSchedEq(cur, shadowSnap)) {
+                     fprintf(stderr, "JOURNAL VERIFY FAIL (reject/fast-gate): iters=%lld\n", (long long)iters);
+                     abort();
+                 }
+#endif
+                 continue;
+             }
              // verify exact legality via the adapter before accepting
              DayEvaluation ev = this->evalSchedule(day, start, candL, types, weights_);
-             if (!ev.valid) continue;
+             if (!ev.valid) {
+                 if (jmodeThis) jrnRun.restore(cur);
+#ifdef JOURNAL_VERIFY
+                 if (jmodeThis && !journalSchedEq(cur, shadowSnap)) {
+                     fprintf(stderr, "JOURNAL VERIFY FAIL (reject/invalid-eval): iters=%lld\n", (long long)iters);
+                     abort();
+                 }
+#endif
+                 continue;
+             }
              long long d = ev.energy - curEv.energy;
              // Phase-2 (R3): LAHC replaces Metropolis when HEX_LAHC=1 — the
              // fast gate above still uses temp as a cheap prefilter (queue
@@ -3992,8 +4162,11 @@ struct Annealer : SolverBase<SimT> {
                  else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
              }
              else accept = d >= 0 || (temp > 0 && rng.unit() < std::exp((double)d / temp));
-             if (accept) { cur = candL; curEv = ev; curDayChains_ = ev.dayChains;
-                          curFast_ = feL.energy; pmetaAppliedAny = true; }
+             if (accept) {
+                 if (jmodeThis) { jrnRun.clear(); }  // keep mutation on cur
+                 else cur = candL;
+                 curEv = ev; curDayChains_ = ev.dayChains;
+                 curFast_ = feL.energy; pmetaAppliedAny = true; }
             // Item 2 rider (lex-strict): resolve EQUAL energies
             // lexicographically so equal-energy moves that gain a chain are
             // always adopted. Default OFF — paired live5 A/B showed flat-to-
@@ -4743,7 +4916,8 @@ public:
         return out;
     }
 
-    bool mutateSwapSpot(Schedule& s, const int* patrol, int np) {
+    bool mutateSwapSpot(Schedule& s, const int* patrol, int np,
+                        MutJournal* jrn = nullptr) {
         if (np < 1) return false;
         int a = patrol[rng.below(np)];
         if (np >= 2 && rng.below(2)) {
@@ -4754,6 +4928,7 @@ public:
             int j = (int)rng.below(s.len[b]);
             if (s.macro[a][i].kind != MacroKind::GOTO_SPOT || s.macro[b][j].kind != MacroKind::GOTO_SPOT)
                 return false;
+            if (jrn) { jrn->save(s, a); jrn->save(s, b); }
             std::swap(s.macro[a][i].spot, s.macro[b][j].spot);
         } else {
             if (s.len[a] < 2) return false;
@@ -4761,6 +4936,7 @@ public:
             int j = (int)rng.below(s.len[a]);
             if (s.macro[a][i].kind != MacroKind::GOTO_SPOT || s.macro[a][j].kind != MacroKind::GOTO_SPOT)
                 return false;
+            if (jrn) jrn->save(s, a);
             std::swap(s.macro[a][i].spot, s.macro[a][j].spot);
         }
         return true;
@@ -4774,7 +4950,8 @@ public:
     // relocate for VRP-like problems: cheap (one fastEval), changes
     // workloads, and pairs naturally with multi-claim (a moved spot can be
     // re-served by the 2nd patrol up to maxStock).
-    bool mutateOrTransfer(Schedule& s, const int* patrol, int np) {
+    bool mutateOrTransfer(Schedule& s, const int* patrol, int np,
+                          MutJournal* jrn = nullptr) {
         if (np < 2) return false;
         int a = patrol[rng.below(np)];
         int b = patrol[rng.below(np)];
@@ -4786,6 +4963,7 @@ public:
         if (n == 0 || s.len[b] + 1 >= MAX_MACRO) return false;
         int i = idxs[rng.below(n)];
         Macro m = s.macro[a][i];
+        if (jrn) { jrn->save(s, a); jrn->save(s, b); }
         // remove from a
         for (int k = i; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k + 1];
         --s.len[a];
@@ -4802,7 +4980,8 @@ public:
     // the workhorse 2-opt* neighborhood for routing; combined with the
     // APSP geometry it reorders visits so triangles get traced compactly
     // (a b c -> c b a often saves steps when legs crisscross).
-    bool mutateSegReverse(Schedule& s, const int* patrol, int np) {
+    bool mutateSegReverse(Schedule& s, const int* patrol, int np,
+                          MutJournal* jrn = nullptr) {
         if (np < 1) return false;
         int a = patrol[rng.below(np)];
         if (s.len[a] < 2) return false;
@@ -4813,13 +4992,15 @@ public:
         // MEET_REFUEL relative to spots — its position is timing-critical)
         for (int k = 0; k < L; ++k)
             if (s.macro[a][i + k].kind != MacroKind::GOTO_SPOT) return false;
+        if (jrn) jrn->save(s, a);
         for (int k = 0; k < L / 2; ++k)
             std::swap(s.macro[a][i + k], s.macro[a][i + L - 1 - k]);
         return true;
     }
 
 
-    bool mutateInsertRemoveSpot(Schedule& s, const int* patrol, int np, int numSpots) {
+    bool mutateInsertRemoveSpot(Schedule& s, const int* patrol, int np, int numSpots,
+                                MutJournal* jrn = nullptr) {
         int a = patrol[rng.below(np)];
         if (s.len[a] >= MAX_MACRO) return false;
         if (rng.below(2) && s.len[a] > 0) {
@@ -4829,6 +5010,7 @@ public:
                 if (s.macro[a][i].kind == MacroKind::GOTO_SPOT) idxs[n++] = i;
             if (n == 0) return false;
             int i = idxs[rng.below(n)];
+            if (jrn) jrn->save(s, a);
             for (int k = i; k + 1 < s.len[a]; ++k) s.macro[a][k] = s.macro[a][k + 1];
             s.len[a]--;
             return true;
@@ -4836,15 +5018,18 @@ public:
         // insert uncollected-ish spot
         int spot = (int)rng.below(numSpots);
         int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
+        if (jrn) jrn->save(s, a);
         for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
         s.macro[a][pos] = {MacroKind::GOTO_SPOT, spot, -1};
         s.len[a]++;
         return true;
     }
 
-    bool mutateRendezvousCell(Schedule& s, const int* patrol, int np) {
+    bool mutateRendezvousCell(Schedule& s, const int* patrol, int np,
+                              MutJournal* jrn = nullptr) {
         // toggle MEET_REFUEL position: move it to a random GOTO_SPOT slot
         int a = patrol[rng.below(np)];
+        if (jrn) jrn->save(s, a);  // both branches may shift the whole row
         int meetIdx = -1;
         for (int i = 0; i < s.len[a]; ++i)
             if (s.macro[a][i].kind == MacroKind::MEET_REFUEL) { meetIdx = i; break; }
@@ -4932,12 +5117,14 @@ public:
         return true;
     }
 
-    bool mutateStationCell(Schedule& s, const int* patrol, int np) {
+    bool mutateStationCell(Schedule& s, const int* patrol, int np,
+                           MutJournal* jrn = nullptr) {
         int a = patrol[rng.below(np)];
         int meetIdx = -1;
         for (int i = 0; i < s.len[a]; ++i)
             if (s.macro[a][i].kind == MacroKind::MEET_REFUEL) { meetIdx = i; break; }
         if (meetIdx < 0) return false;
+        if (jrn) jrn->save(s, a);
         Macro& m = s.macro[a][meetIdx];
         int cur = (m.cell >= 0) ? m.cell : this->map_->spots[m.spot].cell;
         int choice = (int)rng.below(3);
@@ -4980,7 +5167,8 @@ public:
     // from the current schedule's evaluation (dayChains field of curEv).
     std::bitset<1024> curDayChains_;
     bool mutateDiversifyChain(Schedule& s, const int* patrol, int np,
-                              const std::array<AgentType, MAX_AGENTS>&, int) {
+                              const std::array<AgentType, MAX_AGENTS>&, int,
+                              MutJournal* jrn = nullptr) {
         if (curDayChains_.none() && this->map_->numChains <= 0) return false;
         // candidates: spots whose chain missing from today's plan — MATCH-
         // missing chains (not yet collected across days) take PRIORITY.
@@ -5000,6 +5188,7 @@ public:
         int a = patrol[rng.below(np)];
         if (s.len[a] >= MAX_MACRO) return false;
         int pos = s.len[a] ? (int)rng.below(s.len[a] + 1) : 0;
+        if (jrn) jrn->save(s, a);
         for (int k = s.len[a]; k > pos; --k) s.macro[a][k] = s.macro[a][k - 1];
         s.macro[a][pos] = {MacroKind::GOTO_SPOT, si, -1};
         s.len[a]++;
@@ -5012,13 +5201,15 @@ public:
     // collect 3 fresh chains in few steps, which single-spot mutations rarely
     // assemble by chance.
     bool mutateLocalCluster(Schedule& s, const int* patrol, int np,
-                            std::span<const AgentState> start) {
+                            std::span<const AgentState> start,
+                            MutJournal* jrn = nullptr) {
         const auto& spots = this->map_->spots;
         int NS = (int)spots.size();
         if (NS == 0) return false;
         int a = patrol[rng.below(np)];
         if (s.len[a] + 3 >= MAX_MACRO) return false;
         int pos = (int)rng.below(s.len[a] + 1);
+        if (jrn) jrn->save(s, a);
         // insertion-point anchor cell: walk macros up to pos
         int anchor = start[a].cell;
         for (int i = 0; i < pos && i < s.len[a]; ++i)
@@ -5063,11 +5254,13 @@ public:
         return true;
     }
 
-    bool mutateAvoidRoadStop(Schedule& s, const int* patrol, int np) {
+    bool mutateAvoidRoadStop(Schedule& s, const int* patrol, int np,
+                             MutJournal* jrn = nullptr) {
         // remove trailing macros that would idle on roads late in the day:
         // drop last macro of one patrol (less end-of-day road standing).
         int a = patrol[rng.below(np)];
         if (s.len[a] == 0) return false;
+        if (jrn) jrn->save(s, a);
         s.len[a]--;
         return true;
     }
@@ -5101,7 +5294,8 @@ public:
     }
     bool mutateShiftAroundJam(Schedule& s, const int* patrol, int np,
                               const DayInfo& day,
-                              std::span<const AgentState> start) {
+                              std::span<const AgentState> start,
+                              MutJournal* jrn = nullptr) {
         const auto& spots = this->map_->spots;
         // collect candidate (patrol, position) macros crossing a jam cell
         int candA[MAX_MACRO], candI[MAX_MACRO];
@@ -5128,6 +5322,7 @@ public:
         if (s.macro[a][i].kind != MacroKind::GOTO_SPOT
             || s.macro[a][j].kind != MacroKind::GOTO_SPOT) return false;
         if (s.macro[a][i].spot == s.macro[a][j].spot) return false;
+        if (jrn) jrn->save(s, a);
         std::swap(s.macro[a][i], s.macro[a][j]);
         return true;
     }

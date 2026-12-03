@@ -1282,7 +1282,7 @@ struct EndOfDayOptimizer {
             // budget, harvest it, RETURN to the park cell so the dawn plan
             // is unchanged. Gate PARK_EXCURSION=0 (A/B arm).
             static const bool pkExc = getenv("PARK_EXCURSION")
-                ? atoi(getenv("PARK_EXCURSION")) != 0 : true;
+                ? atoi(getenv("PARK_EXCURSION")) != 0 : false;  // 2026-12-03: live W0-L2-t1 mean -16; breaks dawn-MEET positioning
             if (pkExc && isPatrol && target == cell && idle >= 6) {
                 int eBest = -1, eBestD = INT_MAX;
                 for (int si = 0; si < (int)map->spots.size(); ++si) {

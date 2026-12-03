@@ -1335,3 +1335,14 @@ changes needed for the 3 boards.
 # LESSON: perf fixes must be re-paired AFTER each prior perf change —
 #   the 3-6x copy-savings estimate predates the getenv hoist that had
 #   dominated; measure before building (study's profiling was pre-fix).
+
+# 2026-12-03 PARK_EXCURSION — NOT promoted, default OFF:
+#   Forensics 004df232 day3 found patrols idling 26-56 steps post-refill
+#   full-fuel next to stocked spots (ag2@259: spot209 d=2; ag1@643: 572 d=6).
+#   Excursion tier: pre-settle visit nearest stocked spot, harvest, return.
+#   Live paired (practice only, campaign died early on reset-400): ff3 q0
+#   350/350, ff3 q1 372/341 OFF+31, d747 q1 362/346 OFF+16 -> W0-L2-t1,
+#   mean -16 for ON. Hypothesis: excursion burns the trailing-WAIT window
+#   that positions patrols for the dawn MEET (TAIL_RESERVE/DAWN_SAFE
+#   interplay); the handful of extra servings loses more than it gains.
+#   Code retained behind PARK_EXCURSION=1.

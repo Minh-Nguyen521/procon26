@@ -1346,3 +1346,29 @@ changes needed for the 3 boards.
 #   that positions patrols for the dawn MEET (TAIL_RESERVE/DAWN_SAFE
 #   interplay); the handful of extra servings loses more than it gains.
 #   Code retained behind PARK_EXCURSION=1.
+
+================================================================================
+2026-12-05 EARLY_BOOK (design + 3-agent risk review + offline paired verdict)
+================================================================================
+# Design: book MEET on FORECAST (fuel-after-this-leg minus pessimistic next-leg
+# cost) instead of waiting for the near-empty crisis trigger. Data (meet_cost.py
+# 557 team-days): 76% of refills happen with patrol already <F/2, wait-cost
+# 3.7x worse than fuel-rich bookings. Guards shipped with the gate: R1
+# backlog-window check (tkFreeArr open near arrival) + HEX_EARLY_N=1 per-patrol
+# cap; R2 hybrid-pessimistic f_hat_nextLeg = max(nearest, predicted-top-gain
+# soft-radius) + pad min(F/8, 6*c_bar); R3 20%S tanker-steps budget (bookMeet
+# isEarly) + 40%-day cutoff preserving STO overnight tail.
+# Env HEX_EARLY_BOOK=1 (default OFF). Ran on prod-merge tree 7840ed4 (a4ced36
+# merged with f3569d7 main).
+# OFFLINE paired (25 pairs, 5 live5 maps x 5 seeds, SA_MODE=wclock MT K=4,
+# sequential runner paired_ab_seq.py — ProcessPool executor deadlocks on this
+# box were bypassed): W10-L15 mean dPortions=-2.0 95% CI [-4.9,+1.0].
+# Per-board: aa3 A+ sweep; ff3e79e8 B+ 4/5 (-11..-13) — same tanker-saturated
+# board that killed GRACE unbounded (ff3e79e8 A/B -23). Pump-barrier pattern
+# instance #4: extra mid-day duty load loses on patrol-heavy/few-tanker maps.
+# VERDICT: WASH-negative => LAND-OFF (stays default OFF; gate retained for
+# later variants e.g. per-board-kind gating on S/F_max deficit ratio).
+# Infra lessons (paid tuition): paired_ab ProcessPoolExecutor silently dies
+# (leaked semaphores) -> use scripts/paired_ab_seq.py (sequential, flushes per
+# pair); wclock MT burst only in SA phase (~5s SA_MS/day); bench stdout is
+# "dailyTypes=" not "daily=".

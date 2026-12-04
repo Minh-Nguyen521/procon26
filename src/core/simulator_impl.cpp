@@ -100,6 +100,20 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
                 for (const auto& rs : res.timelines[r]) {
                     if (rs.cell != seg.cell) continue;
                     if (rules.refill == RefillMode::BOTH_IDLE && (seg.moving || rs.moving)) continue;
+                    // PATROL_IDLE (refill probe 2026-11-25): only a STANDING
+                    // patrol receives; the tanker may be moving through.
+                    // cfg_24 chain-forensics 2026-11-27 (10/10-day dawn-fuel
+                    // sync vs the local server): a patrol's MOVE DEPARTURE
+                    // step still grants a refill — the patrol occupies the
+                    // departure cell at step seg.t0 (empirical: day5 a5 was
+                    // refilled exactly at its departure step 17; every other
+                    // model missed the server's dawn fuel). Move-INTERIOR
+                    // steps (t0, t1) grant nothing.
+                    if (rules.refill == RefillMode::PATROL_IDLE && seg.moving) {
+                        if (rs.t0 <= seg.t0 && rs.t1 > seg.t0)
+                            refillTimes[a].push_back(-(seg.t0 + 1));
+                        continue;
+                    }
                     int t0 = std::max(seg.t0, rs.t0);
                     int t1 = std::min(seg.t1, rs.t1);
                     if (t1 <= t0) continue;
@@ -107,7 +121,17 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
                 }
             }
         }
-        std::sort(refillTimes[a].begin(), refillTimes[a].end());
+        // Sort by DECODED step: negative entries encode PRE-CHARGE departure
+        // refills (time = -(x+1)); a raw sort would place them before smaller
+        // positive times and strand later refill applications (edgecases
+        // stress caught this as spurious NOT_ENOUGH_FUEL).
+        std::sort(refillTimes[a].begin(), refillTimes[a].end(),
+                  [](int x, int y) {
+                      int tx = x < 0 ? -(x + 1) : x;
+                      int ty = y < 0 ? -(y + 1) : y;
+                      if (tx != ty) return tx < ty;
+                      return x < y;
+                  });
     }
 
     // --- Bước 3: mô phỏng nhiên liệu patrol theo thời gian ---
@@ -119,9 +143,21 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         size_t ri = 0; // con trỏ trong refillTimes[a]
         const auto& rt = refillTimes[a];
         for (const auto& seg : res.timelines[a]) {
-            // Áp các lần nạp TRƯỚC thời điểm bắt đầu segment (nạp ở step t xảy ra
-            // sau khi trừ nhiên liệu của lệnh bắt đầu ở step t, nên dùng < chặt).
-            while (ri < rt.size() && rt[ri] < seg.t0) { fuel = cfg.F_max; ++ri; }
+            // Áp các lần nạp TRƯỚC thời điểm bắt đầu segment. Nạp xảy ra ở
+            // step t được áp dụng sau khi trừ nhiên liệu của lệnh bắt đầu
+            // ở step t (nạp 'thường'). Riêng nạp DEPARTURE-STEP của chính
+            // segment MOVE này (mã hóa âm trong refillTimes) áp TRƯỚC khi
+            // trừ chi phí — đúng ngữ nghĩa server (cfg_24 forensics:
+            // patrol đứng ở ô xuất phát đúng step khởi hành, được nạp trước
+            // khi trừ fuel của chính lệnh đó).
+            while (ri < rt.size()) {
+                int x = rt[ri];
+                bool preCharge = x < 0;
+                int tx = preCharge ? -(x + 1) : x;
+                if (tx > seg.t0) break;
+                if (tx == seg.t0 && !preCharge && seg.moving) break;
+                fuel = cfg.F_max; ++ri;
+            }
             if (!seg.moving) continue;
             int cfuel = grid.cost(seg.cell, day.roadState[seg.cell]).second;
             if (fuel < cfuel) {
@@ -159,7 +195,14 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         size_t ri = 0;
         const auto& rt = refillTimes[a];
         for (const auto& seg : res.timelines[a]) {
-            while (ri < rt.size() && rt[ri] < seg.t0) { fuel = cfg.F_max; ++ri; }
+            while (ri < rt.size()) {
+                int x = rt[ri];
+                bool preCharge = x < 0;
+                int tx = preCharge ? -(x + 1) : x;
+                if (tx > seg.t0) break;
+                if (tx == seg.t0 && !preCharge && seg.moving) break;
+                fuel = cfg.F_max; ++ri;
+            }
             if (!seg.moving) continue;
             fuel -= grid.cost(seg.cell, day.roadState[seg.cell]).second;
         }
@@ -168,42 +211,68 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
     }
 
     // --- Bước 4: thu udon ---
-    // REGEN_SIM (T4): server-truth regen — mỗi unit hồi sau ~70 steps cho
-    // agent KHÁC (492/492 verified, overnight full reset). Legacy OFF:
-    // stock chỉ giảm trong ngày. Env REGEN_SIM=1 bật; REGEN_RATE chỉnh chu kỳ.
-    static const bool regenOn = []() {
-        const char* e = getenv("REGEN_SIM");
+    // REGENERATION MODEL (h2h 087d9b9a forensics, 3-agent deep research):
+    // the server does NOT keep a static 30x4=120 pool per day — combined
+    // ours+P37 servings hit 137/128 > 120, and revisit-yield data shows a
+    // TIME COOLDOWN: revisit <=50 steps after last pickup yields only
+    // ~33-38%, >=100 steps yields ~80%, first visit ~84%. Model: each spot
+    // dispenses 1 unit then regenerates after REGEN_STEPS — a 222-step day
+    // then affords ~4.4 units/spot ≈ the observed 137/120 overshoot.
+    // The old maxStock-cap (both static-cap and yesterday's ungated
+    // re-harvest) is replaced by this cooldown accounting.
+    const int REGEN_STEPS = []() {
+        // REGEN_STEPS env: paired-A/B knob for the cooldown length. Replay
+        // mining (de0d6219) suggests the true server cooldown is well under
+        // 60 steps; sweep offline before lowering the default.
+        const char* e = getenv("REGEN_STEPS");
+        return e ? std::max(1, atoi(e)) : 60;
+    }();
+    // STACK_HARVEST (de0d6219 replay forensics): the server CREDITS multiple
+    // agents picking the same spot at the same step (day7 step1: 5 agents on
+    // spot 638 -> 5 servings), and a drained spot is FULL again at the next
+    // day boundary. Both contradict the binary 1-unit cooldown model. The
+    // stock-counter model: stock starts at maxStock, each pickup drains 1,
+    // stock regrows linearly at rate maxStock/(REGEN_STEPS) slots until cap
+    // — but rather than a smooth rate, grant +1 slot every
+    // REGEN_STEPS/maxStock steps (discrete quantum, matches short-gap
+    // re-availabilities observed at 1-3 steps on cap-5 spots).
+    const bool STACK_HARVEST = []() {
+        const char* e = getenv("STACK_HARVEST");
         return e && atoi(e) == 1;
     }();
-    static const int regenRate = []() {
-        const char* e = getenv("REGEN_RATE");
-        return e ? std::max(10, atoi(e)) : 70;
-    }();
+    std::vector<int> spotLastTaken(map.spots.size(), -REGEN_STEPS * 4);
     std::vector<int> spotStock(map.spots.size());
-    for (size_t i = 0; i < map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
-    std::vector<int> spotNextRegen(map.spots.size(), 0);
-    auto regenAt = [&](int si, int t) {
-        if (!regenOn) return;
-        while (spotStock[si] < (int)map.spots[si].maxStock && spotNextRegen[si] > 0
-               && spotNextRegen[si] <= t) {
-            ++spotStock[si];
-            spotNextRegen[si] += regenRate;
-        }
-    };
+    std::vector<int> spotDrainStep(map.spots.size(), -(1 << 28));
+    for (int i = 0; i < (int)map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
     std::vector<int> spotAtCell(map.N, -1);
     for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell[map.spots[i].cell] = i;
+    // STACK_HARVEST model: stock counter per spot; drains 1 per pickup (any
+    // number of agents per step, unlike the binary cooldown); regrows +1
+    // slot every period = REGEN_STEPS/maxStock steps elapsed since the last
+    // drain, capped at maxStock.
+    auto stockTake = [&](int si, int step) {
+        if (STACK_HARVEST) {
+            int cap = map.spots[si].maxStock;
+            int period = std::max(1, REGEN_STEPS / std::max(1, cap));
+            spotStock[si] = std::min(cap, spotStock[si] + (step - spotDrainStep[si]) / period);
+            spotDrainStep[si] = step;
+            if (spotStock[si] <= 0) return false;
+            spotStock[si]--;
+            return true;
+        }
+        if (step - spotLastTaken[si] < REGEN_STEPS) return false;
+        spotLastTaken[si] = step;
+        return true;
+    };
 
     // collectAtDayStart: patrol đứng sẵn trên spot ở step 0 => thu.
     if (rules.collectAtDayStart) {
         for (int a = 0; a < A; ++a) {
             if (start[a].type != AgentType::PATROL) continue;
             int si = spotAtCell[start[a].cell];
-            if (si >= 0 && spotStock[si] > 0) {
+            if (si >= 0) {
+                if (!stockTake(si, 0)) continue;
                 res.harvest.push_back({a, si, 0});
-                spotStock[si]--;
-                if (regenOn)
-                    spotNextRegen[si] = (spotNextRegen[si] > 0)
-                        ? spotNextRegen[si] : regenRate;
                 res.dayChains.set(map.spots[si].chain);
                 res.portions++;
             }
@@ -215,12 +284,13 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
     std::vector<Arrival> arrivals;
     for (int a = 0; a < A; ++a) {
         if (start[a].type != AgentType::PATROL) continue;
-        std::vector<char> visited(map.spots.size(), 0);
         for (const auto& seg : res.timelines[a]) {
             if (!seg.moving) continue;
             int si = spotAtCell[seg.dstCell];
-            if (si < 0 || visited[si]) continue; // (agent, spot, ngày) tối đa 1 lần
-            visited[si] = 1;
+            if (si < 0) continue; // không phải spot
+            // re-harvest governed by the per-spot REGEN cooldown below, not
+            // by a per-agent once-per-day gate (server allows same patrol to
+            // re-collect a spot once it has regenerated).
             arrivals.push_back({seg.t1, a, si});
         }
     }
@@ -229,14 +299,7 @@ SimResult simulateDay(const GameMap& map, const HexGrid& grid, const RuleVariant
         return x.agent < y.agent;
     });
     for (const auto& arv : arrivals) {
-        regenAt(arv.spot, arv.step);
-        if (spotStock[arv.spot] <= 0) continue;
-        spotStock[arv.spot]--;
-        if (regenOn && spotNextRegen[arv.spot] <= 0)
-            spotNextRegen[arv.spot] = arv.step + regenRate;
-        else if (regenOn)
-            spotNextRegen[arv.spot] =
-                std::min(spotNextRegen[arv.spot], arv.step + regenRate);
+        if (!stockTake(arv.spot, arv.step)) continue; // chưa hồi/hết stock
         res.harvest.push_back({arv.agent, arv.spot, arv.step});
         res.dayChains.set(map.spots[arv.spot].chain);
         res.portions++;

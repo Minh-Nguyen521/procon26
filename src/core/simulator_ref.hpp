@@ -14,6 +14,7 @@
 #include "hexgrid.hpp"
 #include <vector>
 #include <algorithm>
+#include <cstdlib>
 
 namespace hexudon {
 
@@ -43,15 +44,43 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
     int A = (int)start.size();
     std::vector<int> fuel(A), cell(A);
     std::vector<int> ai(A, 0), rem(A, 0), mv(A, -1);
+    std::vector<int> moveSpan(A, 0); // full step count of the in-flight move
     std::vector<char> arrivedPending(A, 0); // MOVE hoàn tất ở cuối step trước
 
     for (int a = 0; a < A; ++a) { fuel[a] = start[a].fuel; cell[a] = start[a].cell; }
 
+    // REGENERATION MODEL — same as simulator_impl.cpp (h2h 087d9b9a: server
+    // regenerates spot stock after a time cooldown; static maxStock caps and
+    // per-agent dedup were both wrong).
+    const int REGEN_STEPS = []() {
+        const char* e = getenv("REGEN_STEPS");
+        return e ? std::max(1, atoi(e)) : 60;
+    }();
+    const bool STACK_HARVEST = []() {
+        const char* e = getenv("STACK_HARVEST");
+        return e && atoi(e) == 1;
+    }();
+    std::vector<int> spotLastTaken(map.spots.size(), -REGEN_STEPS * 4);
     std::vector<int> spotStock(map.spots.size());
-    for (size_t i = 0; i < map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
-    std::vector<std::vector<char>> visited(A, std::vector<char>(map.spots.size(), 0));
+    std::vector<int> spotDrainStep(map.spots.size(), -(1 << 28));
+    for (int i = 0; i < (int)map.spots.size(); ++i) spotStock[i] = map.spots[i].maxStock;
     std::vector<int> spotAtCell(map.N, -1);
     for (int i = 0; i < (int)map.spots.size(); ++i) spotAtCell[map.spots[i].cell] = i;
+
+    auto stockTake = [&](int si, int step) {
+        if (STACK_HARVEST) {
+            int cap = map.spots[si].maxStock;
+            int period = std::max(1, REGEN_STEPS / std::max(1, cap));
+            spotStock[si] = std::min(cap, spotStock[si] + (step - spotDrainStep[si]) / period);
+            spotDrainStep[si] = step;
+            if (spotStock[si] <= 0) return false;
+            spotStock[si]--;
+            return true;
+        }
+        if (step - spotLastTaken[si] < REGEN_STEPS) return false;
+        spotLastTaken[si] = step;
+        return true;
+    };
 
     auto isPatrol = [&](int a) { return start[a].type == AgentType::PATROL; };
     auto isMoving = [&](int a) { return rem[a] > 0 && mv[a] >= 0; };
@@ -63,9 +92,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
             arrivedPending[a] = 0;
             if (!isPatrol(a)) continue;
             int si = spotAtCell[cell[a]];
-            if (si < 0 || visited[a][si] || spotStock[si] <= 0) continue;
-            visited[a][si] = 1;
-            spotStock[si]--;
+            if (si < 0 || !stockTake(si, t)) continue;
             res.harvest.push_back({a, si, t});
             res.dayChains.set(map.spots[si].chain);
             res.portions++;
@@ -76,9 +103,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
         for (int a = 0; a < A; ++a) {
             if (!isPatrol(a)) continue;
             int si = spotAtCell[cell[a]];
-            if (si >= 0 && !visited[a][si] && spotStock[si] > 0) {
-                visited[a][si] = 1;
-                spotStock[si]--;
+            if (si >= 0 && stockTake(si, 0)) {
                 res.harvest.push_back({a, si, 0});
                 res.dayChains.set(map.spots[si].chain);
                 res.portions++;
@@ -108,7 +133,7 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
                 if (t + cs > day.steps) { res.errorCode = SimError::NOT_ENOUGH_STEPS; res.badAgent = a; res.badActionIdx = ai[a]; return res; }
                 if (isPatrol(a) && fuel[a] < cf) { res.errorCode = SimError::NOT_ENOUGH_FUEL; res.badAgent = a; res.badActionIdx = ai[a]; return res; }
                 if (isPatrol(a)) fuel[a] -= cf;
-                rem[a] = cs; mv[a] = v;
+                rem[a] = cs; mv[a] = v; moveSpan[a] = cs;
             }
         }
         // c) Nạp nhiên liệu.
@@ -119,6 +144,23 @@ inline SimResultRef simulateDayRef(const GameMap& map, const HexGrid& grid,
                 if (cell[a] != cell[r]) continue;
                 if (rules.refill == RefillMode::BOTH_IDLE) {
                     if (!isMoving(a) && !isMoving(r)) { fuel[a] = cfg.F_max; break; }
+                } else if (rules.refill == RefillMode::PATROL_IDLE) {
+                    // refill probe 2026-11-25: standing patrol receives;
+                    // moving tanker may serve. A moving patrol gets NOTHING
+                    // mid-move — EXCEPT the DEPARTURE step of its move
+                    // (cfg_24 chain-forensics 2026-11-27): the patrol still
+                    // occupies the departure cell the step the move begins,
+                    // and the server grants that refill BEFORE the move's
+                    // fuel is charged. (b) already charged the cost, so
+                    // reimburse it: fuel = F_max + cost_in_flight keeps the
+                    // same post-charge state the server reaches.
+                    bool justDeparted = isMoving(a) && rem[a] == moveSpan[a];
+                    if (!isMoving(a) || justDeparted) {
+                        int bonus = 0;
+                        if (justDeparted)
+                            bonus = grid.cost(cell[a], day.roadState[cell[a]]).second;
+                        fuel[a] = cfg.F_max + bonus; break;
+                    }
                 } else {
                     fuel[a] = cfg.F_max; break;
                 }

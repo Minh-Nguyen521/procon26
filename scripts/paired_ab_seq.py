@@ -8,7 +8,8 @@ import argparse, itertools, os, re, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 sys.path.insert(0, ROOT)
-BENCH = os.path.join(ROOT, "build-cmake", "bench5")
+BENCH = os.environ.get("BENCH_OVERRIDE") or os.path.join(ROOT, "build-cmake", "bench5")
+BENCH_B = os.environ.get("BENCH_B_OVERRIDE") or BENCH
 CONV = os.path.join(ROOT, "scripts", "conv_testgame.py")
 
 ap = argparse.ArgumentParser()
@@ -86,8 +87,9 @@ for i, (mf, seed) in enumerate(jobs):
         e2.update({k: v for k, v in env.items()})
         e2.update({k: v for k, v in ae.items()})
         try:
+            bench_bin = BENCH if arm == "A" else BENCH_B
             r = subprocess.run(
-                [BENCH, mode, str(args.iters), str(args.restarts), str(args.fp)],
+                [bench_bin, mode, str(args.iters), str(args.restarts), str(args.fp)],
                 input=inp,
                 capture_output=True,
                 text=True,

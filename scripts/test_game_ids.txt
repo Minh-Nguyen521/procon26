@@ -1398,3 +1398,25 @@ changes needed for the 3 boards.
 # a naive per-agent gap model (matches the live REGEN sweep 60>30>0 from
 # earlier today). Idle-block campaign conclusion: idle was NOT the gap;
 # remaining gaps are short-day planning ceiling (d747/ff3) and tanker cadence.
+
+================================================================================
+2026-12-05 SHORT_DAY_PARK (W1 short-day design: d747/ff3 per-day forensics)
+================================================================================
+# Finding: every day <=73 steps plans only 21-30 daily types while >=79-step
+# days reach 30-32 (d747 day6 65 steps -> 21; ff3 day4/5 70/73 -> 30/28);
+# W1 isolated structural causes (dawn fixed-cost, regen spacing, EOD park
+# blind to tomorrow's length) and proposed: when tomorrow is short
+# (<75% of today), boost park score by cluster density (+25/spot within
+# nextSteps/4 hops) and penalize long repositions (-8/step). Inserted in
+# EOD argmax + joint branch + DPRP top-K. Env SHORT_DAY_PARK (was default
+# ON for the experiment).
+# LIVE (d747 x2: 324/309 vs band 332; ff3 x2: 339/342 vs 337): d747 -15
+# NEGATIVE, ff3 +3 wash. No board helped; the density bonus drags d747
+# parks into central clusters that hurt its spread-out chains.
+# VERDICT: WASH-negative => LAND-OFF (default flipped to opt-in).
+# Campaign-level lesson (5 gates tested live today: EARLY_BOOK, DUTY_SKIP,
+# FARM_EVAL, SDP + REGEN sweep): NONE moved any board beyond noise. The
+# remaining P37 gaps (aa3 -92, d747 -47, ff3 -40 per band) do not sit in
+# micro-policy tweaks; they sit in compute depth / tanker sweep cadence
+# (JUNC_MEET designed, unimplemented) — or P37's own variance band is
+# tighter than our single-run noise allows us to see (need paired ABBA H2H).

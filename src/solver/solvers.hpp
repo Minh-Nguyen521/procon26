@@ -899,6 +899,22 @@ struct EndOfDayOptimizer {
                     int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
                     int score = stock * 100 - d
                               - 40 * tomorrowJamRisk(scell) * std::max(1, 4 - d);
+                    // SHORT_DAY_PARK (joint branch, same as main argmax)
+                    static const bool sdpOn = []() {
+                        const char* e = getenv("SHORT_DAY_PARK");
+                        return e && atoi(e) == 1;   // default OFF (live wash-neg)
+                    }();
+                    if (sdpOn && tmrDay && tmrDay->steps > 0
+                        && tmrDay->steps * 4 < 3 * day.steps) {
+                        int radius = std::max(2, tmrDay->steps / 4);
+                        int density = 0;
+                        for (int sj = 0; sj < (int)map->spots.size(); ++sj) {
+                            int dd2 = ap->steps(scell, map->spots[sj].cell);
+                            if (dd2 >= 0 && dd2 <= radius) ++density;
+                        }
+                        score += std::min(density, 12) * 25;
+                        score -= d * 8;
+                    }
                     if (spotBrandFresh && !spotBrandFresh->empty()
                         && (*spotBrandFresh)[si])
                         score += BRAND_BONUS;
@@ -1209,6 +1225,17 @@ struct EndOfDayOptimizer {
                         }
                         tankerReach = std::max(tankerReach, day.steps - rt);
                     }
+            // SHORT_DAY_PARK (see DPRP top-K block for the full comment):
+            // tomorrow-short => park inside a dense cluster, penalize long
+            // repositions. Env SHORT_DAY_PARK=0 disables; inactive for long
+            // days (zero risk to normal boards).
+            static const bool sdpOn = []() {
+                const char* e = getenv("SHORT_DAY_PARK");
+                return e && atoi(e) == 1;   // default OFF (live wash-neg)
+            }();
+            bool sdpActive = sdpOn && tmrDay && tmrDay->steps > 0
+                             && tmrDay->steps * 4 < 3 * day.steps;
+            int sdpRadius = sdpActive ? std::max(2, tmrDay->steps / 4) : 0;
             for (int si = 0; si < (int)map->spots.size(); ++si) {
                 int scell = map->spots[si].cell;
                 int d = ap->steps(cell, scell);
@@ -1216,6 +1243,15 @@ struct EndOfDayOptimizer {
                 int stock = spotRemainingStock.empty() ? 1 : spotRemainingStock[si];
                 int score = stock * 100 - d
                           - 40 * tomorrowJamRisk(map->spots[si].cell) * std::max(1, 4 - d);
+                if (sdpActive) {
+                    int density = 0;
+                    for (int sj = 0; sj < (int)map->spots.size(); ++sj) {
+                        int dd2 = ap->steps(scell, map->spots[sj].cell);
+                        if (dd2 >= 0 && dd2 <= sdpRadius) ++density;
+                    }
+                    score += std::min(density, 12) * 25;
+                    score -= d * 8;   // long repositions waste a short day
+                }
                 // P37 PARK-brand port: fresh (match-uncollected) brand spot
                 // is worth extra tomorrow-dawn credit (its dawn serve banks a
                 // NEW chain for criterion 1 AND counts for criterion 2).
@@ -1282,6 +1318,34 @@ struct EndOfDayOptimizer {
                               - 40 * tomorrowJamRisk(scell) * std::max(1, 4 - d)
                               + (spotBrandFresh && !spotBrandFresh->empty()
                                  && (*spotBrandFresh)[si] ? BRAND_BONUS : 0);
+                    // SHORT_DAY_PARK (W1 d747/ff3 forensics 2026-12-05):
+                    // every day <=73 steps plans only 21-30 daily types while
+                    // >=79-step days reach 30-32 — fixed dawn-travel costs
+                    // don't amortize and regen spacing bites harder on short
+                    // days. When TOMORROW is short, parking must end INSIDE
+                    // a dense spot cluster: count spots reachable within
+                    // nextSteps/4 hops and boost by density; long walks to
+                    // lonely stock (big d) lose their appeal. Env
+                    // SHORT_DAY_PARK=0 disables; inactive for long days
+                    // (zero risk to normal boards).
+                    static const bool sdpOn = []() {
+                        const char* e = getenv("SHORT_DAY_PARK");
+                        return e && atoi(e) == 1;   // default OFF (live wash-neg)
+                    }();
+                    if (sdpOn && tmrDay && tmrDay->steps > 0) {
+                        int nextSteps = tmrDay->steps;
+                        bool shortTmr = nextSteps * 4 < 3 * day.steps;
+                        if (shortTmr) {
+                            int radius = std::max(2, nextSteps / 4);
+                            int density = 0;
+                            for (int sj = 0; sj < (int)map->spots.size(); ++sj) {
+                                int dd2 = ap->steps(scell, map->spots[sj].cell);
+                                if (dd2 >= 0 && dd2 <= radius) ++density;
+                            }
+                            score += std::min(density, 12) * 25;
+                            score -= d * 8;   // long repositions waste a short day
+                        }
+                    }
                     if (spotOrphanDist && !spotOrphanDist->empty()) {
                         int od = (*spotOrphanDist)[si];
                         if (od >= 0) {

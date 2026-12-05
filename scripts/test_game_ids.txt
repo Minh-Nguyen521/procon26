@@ -1420,3 +1420,26 @@ changes needed for the 3 boards.
 # micro-policy tweaks; they sit in compute depth / tanker sweep cadence
 # (JUNC_MEET designed, unimplemented) — or P37's own variance band is
 # tighter than our single-run noise allows us to see (need paired ABBA H2H).
+
+================================================================================
+2026-12-06 Levers L1+L2 (remaining-untouched-levers round, solo live n=1-2 each)
+================================================================================
+# L1 MID_DAILY_EARLY=70 (lower the C1-lock gate for the mid-match daily-boost
+# from >=90% to >=70%; W1 bench promised +28 daily on d747): live d747 292/316
+# vs band 332 (-16), bab 316/361 vs 349-353 (+8, first positive tilt of the
+# day). NET: wash. 4th instance of offline-bench-promise not transferring live.
+# L2 HEX_K_OVERRIDE=3 (force 3 patrol + 2 tanker on the two never-tested
+# boards): ff3 312/332 vs 337 (-5), b501 317/350 vs 341 (+9). NET: wash —
+# consistent with the historical "2-tanker neutral" verdict on bab. CAVEAT:
+# override sits AFTER the fast pre-boot kinds POST, so if the selection window
+# closed early the engine silently kept K=4 (unverifiable from telemetry/
+# result API; engine stdout wasn't flushed to the archive). Fix before any
+# rerun: move the override ABOVE the preSelectedK fast POST block.
+# Both gates default OFF. BEAM_MT=3 (3-lane K-width beams, ledger #1307
+# "next multicore lever"): bab 316/354 (+1), d747 297/317 (-15), aa3 318/394
+# (wash) => WASH-NEG, stays default OFF (1 lane). Answer to "is turning beam
+# on better?": NO — single-lane beam is the keeper.
+# Session totals: 8 gates measured live, 0 promotions. The remaining gap to
+# P37 (-295 c3) survives every micro-lever tried; next high-value moves are
+# DAWN_SAFE trigger widening (L3), LATECAP scoped (L4), or accepting that only
+# paired ABBA H2H can resolve signal from noise at this magnitude.

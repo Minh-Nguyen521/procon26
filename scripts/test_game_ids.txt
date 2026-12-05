@@ -1372,3 +1372,29 @@ changes needed for the 3 boards.
 # (leaked semaphores) -> use scripts/paired_ab_seq.py (sequential, flushes per
 # pair); wclock MT burst only in SA phase (~5s SA_MS/day); bench stdout is
 # "dailyTypes=" not "daily=".
+
+================================================================================
+2026-12-05 FARM_EVAL (aa3 forensics round: repeat-credit fastEval + farm-loop SA op)
+================================================================================
+# Hypothesis (W3 3-agent research): old-best trees scored aa3 439-472 via
+# 149-153 credited repeat picks (gap<=60); merged tree dropped to 68 repeats /
+# 387 because (1) fastEvalSchedule hard per-agent dedup paid 0 for EVERY
+# revisit (reward 0 minus fuel penalty => SA suicided farm-loop mutations),
+# (2) no SA op could ever propose a revisit. Fix: FARM_EVAL=1 replaces dedup
+# with regen-gap credit (per-spot lastClaimT + agent-bitset, day stock cap
+# maxStock*(S/REGEN_GATE+1)) + new mutation slot mutateFarmLoop (insert GOTO
+# to already-visited spot at regen-gap position). Default OFF = bit-identical.
+# BUG FOUND & FIXED during rollout: farmAgentAt declared as
+# array<BitBoard, MAX_AGENTS> but indexed by SPOT id (0..127) => OOB heap
+# write => SIGABRT (Abort trap 6) on every live run. Fixed to array<...,128>.
+# Offline smoke (seed 777): aa3 321->333 portions, dailyTypes +2. ctest 5/5.
+# LIVE (5 boards x 2 runs, solo, same epoch as default band):
+#   aa3 385/381 (band 384-397) -> wash; bab 371/342 (349-353) mixed;
+#   d747 319/317 (332) ~-12; ff3 335/322 (337) ~-8; b501 364/348 (341) mixed.
+# No board shifted beyond noise +-12; aa3 (the target) did NOT move toward 420.
+# VERDICT: WASH-negative => LAND-OFF (gate env-gated, default OFF).
+# Lesson (3rd instance): offline self-scoring with the new credit model
+# overvalues farm loops; the server's real regen/cooldown stays tighter than
+# a naive per-agent gap model (matches the live REGEN sweep 60>30>0 from
+# earlier today). Idle-block campaign conclusion: idle was NOT the gap;
+# remaining gaps are short-day planning ceiling (d747/ff3) and tanker cadence.

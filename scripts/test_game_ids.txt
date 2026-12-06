@@ -1443,3 +1443,28 @@ changes needed for the 3 boards.
 # P37 (-295 c3) survives every micro-lever tried; next high-value moves are
 # DAWN_SAFE trigger widening (L3), LATECAP scoped (L4), or accepting that only
 # paired ABBA H2H can resolve signal from noise at this magnitude.
+
+# 2026-12-06 DAWN_SAFE architecture fixes (stale-anchor + comment-lie + M2/M3
+# adversarial hardening) + HEX_EFLOOR verdict. 5-agent research session:
+# A1 found grace top-up feasibility measures the tanker's DAWN cell
+# (stale-position barrier ~1-1.5 refills/day lost); A2 dry-dawn stats: 23% of
+# days dawn with a patrol <=5 fuel on ALL 5 boards, same agent recidivist;
+# A3 srv/fuel 0.132-0.146 vs winner 0.176, deficit is LEG QUALITY (40% legs
+# >10 steps on d747/ff3, drive-by only 9%), VIA_CREDIT never swept; A4
+# adversarial: DAWN_SAFE fixes hold (centroid mirror line-equivalent, fuel
+# accounting clean) but found M2 (park emissions mutate plan between pre-pass
+# and tier => anchor recomputed lazily per-agent) and M3 (crawl abandoned
+# reachable food + road hygiene => relaxed-spot pass + road-shift added);
+# HEX_EFLOOR pumpAfter is a FALSE POSITIVE hole (window belongs to other
+# patrols' duties) + cold-start bias => HEX_EFLOOR default OFF.
+# Paired A/B (binary-new vs af51f30-old, both HEX_EFLOOR=0, 5 boards x s1000,
+# seq runner): d747 +13d/+16p, ff3 +8d/+5p (both TARGET boards of the bug
+# class positive), aa3 -6d/+2p, b501 -2d/-6p, bab -1d/-7p (within noise).
+# Overall W2-L3 wash mean +1.0 => BUG-FIX KEEP (not a tuning gate; no
+# significant regression, target boards improved). Solo smoke d747+bab
+# post-fix in-band, zero crashes. Committed with EFLOOR telemetry intact.
+# NEXT (session plan, user-approved order): GRACE_LEDGER_POS (grace feasibility
+# from tkCellArr/tkFreeArr instead of dawn cell, ~10 LOC, canary ff3) then
+# DAWN_BOOK (pre-book dawn-MEET for driest patrol at tomorrow compile, ~50-60
+# LOC) then VIA_CREDIT sweep offline {400,1000,2000,4000}. Sequential, one
+# thing at a time (user rule).

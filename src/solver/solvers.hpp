@@ -871,6 +871,59 @@ struct EndOfDayOptimizer {
             if (fuel < 0) fuel = 0;
             pe[a] = {cell, t, fuel, day.steps - t, isPatrol};
         }
+        // STALE-ANCHOR FIX (2026-12-06; DAWN_SAFE architecture bug #2, found
+        // by adversarial research): the DAWN_SAFE tier anchored patrols to
+        // the tanker's PROJECTED END cell computed BEFORE the JUNCTION
+        // STAGING pass later moves the tanker to the demand centroid — so
+        // low-fuel patrols slept beside a cell the tanker had abandoned
+        // (d7471f1d ag0 day-7: stood all day fuel 5->5 next to the old
+        // end-cell; dsRadius=6 found no stocked spot and the tier fell
+        // through silently — also comment-lie bug #1, no fallback code
+        // existed). Fix: compute the staging anchor HERE (same centroid
+        // model JUNCTION_STAGING will use, gates mirrored) so the park
+        // aims at where the tanker will ACTUALLY sleep.
+        std::vector<int> jsAnchor(A, -1);
+        do {
+            static const bool jsMirror = getenv("JUNCTION_STAGE")
+                ? atoi(getenv("JUNCTION_STAGE")) != 0 : true;
+            if (!jsMirror || isDayLast) break;
+            for (int r = 0; r < A; ++r) {
+                if (start[r].type != AgentType::REFUEL) continue;
+                int cell2 = start[r].cell;
+                int t2 = 0;
+                for (const Action& act : plan.perAgent[r]) {
+                    if (act.kind == Action::MOVE) {
+                        auto [cs, cf] = grid->cost(cell2, day.roadState[cell2]);
+                        (void)cf;
+                        t2 += cs; cell2 = act.target;
+                    } else t2 += act.k;
+                }
+                int idle2 = day.steps - t2;
+                if (idle2 < 3) { jsAnchor[r] = cell2; continue; }
+                int bestC = -1; long long bestW = LLONG_MAX;
+                for (int c = 0; c < map->N; ++c) {
+                    if (!map->passable(c)) continue;
+                    long long w = 0;
+                    bool anyHungry = false;
+                    for (int p = 0; p < A; ++p) {
+                        if (start[p].type != AgentType::PATROL) continue;
+                        int endC = pe[p].cell;
+                        int dd = ap->steps(c, endC);
+                        if (dd < 0) continue;
+                        int hung = cfg->F_max - pe[p].fuel;
+                        if (hung <= 0) continue;
+                        anyHungry = true;
+                        w += (long long)hung * (dd + 2);
+                    }
+                    if (!anyHungry) continue;
+                    int dc = ap->steps(cell2, c);
+                    if (dc < 0 || dc > idle2) continue;
+                    w += (long long)dc * 3;
+                    if (w < bestW) { bestW = w; bestC = c; }
+                }
+                jsAnchor[r] = (bestC >= 0) ? bestC : cell2;
+            }
+        } while (false);
         static const bool jointOn = getenv("PARK_JOINT_ON")
                                    ? atoi(getenv("PARK_JOINT_ON")) == 1 : false;
         if (jointOn && !isDayLast) {
@@ -1069,23 +1122,77 @@ struct EndOfDayOptimizer {
             static const int dsRadius = getenv("DAWN_SAFE_R")
                 ? atoi(getenv("DAWN_SAFE_R")) : 6;
             if (dawnSafe && isPatrol && fuel < dsTheta && !isDayLast) {
-                // anchor = tanker's projected end cell (scheduled end, not spawn)
+                // STALE-ANCHOR FIX (2026-12-06) + LAZY RECOMPUTE (adversarial
+                // M2): earlier park emissions (incl. refueler argmax moves)
+                // mutate plan.perAgent between the jsAnchor pre-pass and this
+               // tier — replay the tanker plan NOW to get its true current
+                // end cell/time, then derive the staging anchor exactly as
+                // JUNCTION_STAGING will (identical gates/weights) so the
+                // anchor tracks where the tanker will ACTUALLY sleep.
+                static const bool jsMirrorLazy = getenv("JUNCTION_STAGE")
+                    ? atoi(getenv("JUNCTION_STAGE")) != 0 : true;
                 int anchor = -1;
+                int bestD = INT_MAX;
                 for (int r = 0; r < A; ++r) {
                     if (start[r].type != AgentType::REFUEL) continue;
-                    if (anchor < 0) anchor = start[r].cell;
-                }
-                for (int r = 0; r < A; ++r) {
-                    if (start[r].type != AgentType::REFUEL) continue;
-                    int c = start[r].cell, t = 0;
+                    // lazy replay: tanker's CURRENT plan end + free time
+                    int cell2 = start[r].cell;
+                    int t2 = 0;
                     for (const Action& act : plan.perAgent[r]) {
                         if (act.kind == Action::MOVE) {
-                            c = act.target;
-                            t += grid->cost(0, RoadState::CLEAR).first;
-                        } else t += act.k;
+                            auto [cs, cf] = grid->cost(cell2, day.roadState[cell2]);
+                            (void)cf;
+                            t2 += cs; cell2 = act.target;
+                        } else t2 += act.k;
                     }
-                    (void)t;
-                    anchor = c; // last refueler's final cell
+                    int idle2 = day.steps - t2;
+                    int ac = -1;
+                    if (jsMirrorLazy && !isDayLast && idle2 >= 3) {
+                        // centroid mirror (weights identical to staging pass)
+                        int bestC = -1; long long bestW = LLONG_MAX;
+                        for (int c = 0; c < map->N; ++c) {
+                            if (!map->passable(c)) continue;
+                            long long w = 0;
+                            bool anyHungry = false;
+                            for (int p = 0; p < A; ++p) {
+                                if (start[p].type != AgentType::PATROL) continue;
+                                int endC = pe[p].cell;
+                                int dd = ap->steps(c, endC);
+                                if (dd < 0) continue;
+                                int hung = cfg->F_max - pe[p].fuel;
+                                if (hung <= 0) continue;
+                                anyHungry = true;
+                                w += (long long)hung * (dd + 2);
+                            }
+                            if (!anyHungry) continue;
+                            int dc = ap->steps(cell2, c);
+                            if (dc < 0 || dc > idle2) continue;
+                            w += (long long)dc * 3;
+                            if (w < bestW) { bestW = w; bestC = c; }
+                        }
+                        ac = (bestC >= 0) ? bestC : cell2;
+                    } else {
+                        ac = jsAnchor[r] >= 0 ? jsAnchor[r] : cell2;
+                    }
+                    if (ac < 0) continue;
+                    // nearest tanker anchor (multi-tanker boards)
+                    int dToMe = ap->steps(ac, cell);
+                    if (dToMe >= 0 && dToMe < bestD) { bestD = dToMe; anchor = ac; }
+                }
+                // legacy fallback (pre-fix behavior) if no anchor resolved
+                if (anchor < 0) {
+                    for (int r = 0; r < A; ++r) {
+                        if (start[r].type != AgentType::REFUEL) continue;
+                        int c = start[r].cell, t = 0;
+                        for (const Action& act : plan.perAgent[r]) {
+                            if (act.kind == Action::MOVE) {
+                                c = act.target;
+                                t += grid->cost(0, RoadState::CLEAR).first;
+                            } else t += act.k;
+                        }
+                        (void)t;
+                        anchor = c; // last refueler's final cell
+                    }
                 }
                 if (anchor >= 0) {
                     // candidates: stocked spots within dsRadius of anchor,
@@ -1122,6 +1229,95 @@ struct EndOfDayOptimizer {
                             if (fail2) plan.perAgent[a].resize(undo2);
                             else continue; // safety tier decided this park
                         } else continue;
+                    } else {
+                        // ADVERSARIAL M3 FIX (2026-12-06): before abandoning
+                        // the spot scan, do a RELAXED pass — the dsRadius
+                        // filter around the ANCHOR can exclude stocked spots
+                        // REACHABLE BY US. A guaranteed-zero dawn (blind
+                        // crawl) must never beat a reachable dawn-harvest;
+                        // only when even the relaxed scan is empty do we
+                        // crawl toward the tanker.
+                        int relBest = -1, relScore = INT_MAX;
+                        for (int si = 0; si < (int)map->spots.size(); ++si) {
+                            int scell = map->spots[si].cell;
+                            int dc = ap->steps(cell, scell);
+                            if (dc < 0 || dc > idle) continue;
+                            if (ap->fuel(cell, scell) > fuel) continue;
+                            int stock = spotRemainingStock.empty()
+                                      ? 1 : spotRemainingStock[si];
+                            // nearest-stocked-first; stock breaks ties
+                            int sc = dc - stock;
+                            if (sc < relScore) { relScore = sc; relBest = si; }
+                        }
+                        if (relBest >= 0) {
+                            int target2 = map->spots[relBest].cell;
+                            if (target2 != cell) {
+                                size_t undo2 = plan.perAgent[a].size();
+                                int u = cell, moved2 = 0, fuel2 = fuel;
+                                bool fail2 = false;
+                                while (u != target2) {
+                                    int h = ap->hop(u, target2);
+                                    if (h < 0) { fail2 = true; break; }
+                                    auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                                    if (cf > fuel2) { fail2 = true; break; }
+                                    plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                                    moved2 += cs; fuel2 -= cf;
+                                    if (moved2 > idle) { fail2 = true; break; }
+                                    u = h;
+                                }
+                                if (fail2) plan.perAgent[a].resize(undo2);
+                                else continue; // reachable food beats blind crawl
+                            } else continue;
+                        }
+                        // COMMENT-LIE FIX (bug #1, 2026-12-06): the original
+                        // comment promised "falling back to any reachable
+                        // cell near that anchor if no spot qualifies" but NO
+                        // code existed — the tier silently fell through to
+                        // value-argmax, stranding fuel-5 patrols for whole
+                        // days (d7471f1d ag0 day-7). Implement it: walk
+                        // toward the tanker anchor as far as idle/fuel
+                        // allow (stop one hop short of empty), so the
+                        // tanker's grace/staging finds us tonight or at
+                        // dawn. Survival beats dawn-harvest here — the
+                        // patrol was about to book nothing useful anyway.
+                        size_t undo3 = plan.perAgent[a].size();
+                        int u = cell, moved3 = 0, fuel3 = fuel;
+                        while (u != anchor) {
+                            int h = ap->hop(u, anchor);
+                            if (h < 0 || h == u) break;
+                            auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                            // keep a 1-fuel safety floor while crawling
+                            if (cf > fuel3 - 1 && cf > 0) break;
+                            if (moved3 + cs > idle) break;
+                            plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                            moved3 += cs; fuel3 -= cf;
+                            u = h;
+                        }
+                        if (moved3 > 0) {
+                            // ADVERSARIAL M3 (b): road hygiene — the crawl's
+                            // final cell may be a Road (jam-prone tomorrow);
+                            // shift to the nearest non-Road neighbor like
+                            // every other park path does.
+                            if (map->terrain[u] == Terrain::ROAD) {
+                                int alt = nearestNonRoadNeighborOf(
+                                    u, u, idle - moved3, day, tomorrowJamRisk);
+                                if (alt >= 0 && alt != u) {
+                                    while (u != alt) {
+                                        int h = ap->hop(u, alt);
+                                        if (h < 0) break;
+                                        auto [cs, cf] = grid->cost(u, day.roadState[u]);
+                                        if (cf > fuel3) break;
+                                        if (moved3 + cs > idle) break;
+                                        plan.perAgent[a].push_back({Action::MOVE, h, 0});
+                                        moved3 += cs; fuel3 -= cf;
+                                        u = h;
+                                    }
+                                }
+                            }
+                            continue; // crawled toward safety
+                        }
+                        // else: cannot move at all — fall through to
+                        // value-argmax as the last resort (stuck in place).
                     }
                 }
             }
@@ -2430,6 +2626,13 @@ public:
          int chains = 0;
          BitBoard dayChains{};   // chains covered today (for diversify mutation)
      };
+    // HEX_EFLOOR telemetry: candidate legs declined by the fuel floor
+    // since last reset (greedy candidate-scan side effect). Read from
+    // rest_main's fleet-health block after the anchor rollout.
+    mutable int floorDeclines_ = 0;
+    int floorDeclines() const { return floorDeclines_; }
+    void resetFloorDeclines() const { floorDeclines_ = 0; }
+
     FastEval fastEvalSchedule(const DayInfo& day, std::span<const AgentState> start,
                                const Schedule& sched,
                                const std::array<AgentType, MAX_AGENTS>& types,
@@ -3152,6 +3355,59 @@ public:
                     if (d < 0 || t[a] + d > S) continue;
                     int f = this->ap_->fuel(cell[a], dst);
                     if (f > fuel[a]) continue;
+                    // HEX_EFLOOR (2026-12-06; booking-time root-cause of the
+                    // dry-dawn class, "NEXT note" 2026-12-01 in the ledger):
+                    // every promoted mechanism (DAWN_SAFE, TAIL_RESERVE,
+                    // JUNCTION_STAGING, HUB_LOOP, FUEL_CRAWL) treats the
+                    // AFTERMATH of a dry dawn; none prevents the patrol from
+                    // BOOKING itself dry. Gate here instead: declining a
+                    // leg whose fuel-after < E_MIN when no confirmed MEET is
+                    // scheduled after it (tkDutyArr windows already closed).
+                    // Pure greedy bookkeeping — compiles Phase-2 exactly;
+                    // the safety margin (effMargin) still requests intercepts
+                    // for legs that DO pass. Pump-barrier law respected:
+                    // nothing stands between patrol and pump — the pump is
+                    // simply asked for earlier. Params: E_MIN absolute
+                    // (default 8) or HEX_EFLOOR_PCT of F_max when set.
+                    // DAWN_ANCHOR_FIX note: this gate also stops the
+                    // book-itself-dry patterns that strand patrols far from
+                    // any tanker end-cell (see DAWN_SAFE comment-lie below).
+                    // Env HEX_EFLOOR=1 opts in; DEFAULT OFF (2026-12-06:
+                    // paired A/B 3-1 for the old binary + adversarial M1 —
+                    // pumpAfter window belongs to OTHER patrols' duties
+                    // (false positive) and cold-start tkDutyArr==0 declines
+                    // the first dry patrol. Kept for telemetry/EPOOL future).
+                    static const bool eFloorOn = []() {
+                        const char* e = getenv("HEX_EFLOOR");
+                        return e && atoi(e) != 0;   // default OFF
+                    }();
+                    static const int eMinPct = getenv("HEX_EFLOOR_PCT")
+                        ? std::max(0, std::min(50, atoi(getenv("HEX_EFLOOR_PCT"))))
+                        : 0;
+                    static const int eMinAbs = getenv("HEX_EFLOOR_MIN")
+                        ? std::max(0, atoi(getenv("HEX_EFLOOR_MIN"))) : 8;
+                    if (eFloorOn) {
+                        int eMin = eMinPct > 0
+                            ? this->cfg_->F_max * eMinPct / 100
+                            : eMinAbs;
+                        if (fuel[a] - f < eMin) {
+                            // DAWN-safe check: is there a confirmed tanker
+                            // window after this leg? tkFreeArr holds the
+                            // tanker's last-booked free step per duty; a
+                            // window strictly AFTER t+d means the pump is
+                            // already en route later today — leg safe.
+                            bool pumpAfter = false;
+                            for (int r = 0; r < A && !pumpAfter; ++r) {
+                                if (types[r] != AgentType::REFUEL) continue;
+                                if (tkDutyArr[r] > 0 && tkFreeArr[r] > t[a] + d)
+                                    pumpAfter = true;
+                            }
+                            if (!pumpAfter) {
+                                ++this->floorDeclines_;
+                                continue;   // decline this candidate
+                            }
+                        }
+                    }
                     // SAFETY GATE (cfg_02 day-8 postmortem): when fuel after
                     // the leg would fall under the reserve margin AND we have
                     // no tanker coverage yet, the leg is only admissible if

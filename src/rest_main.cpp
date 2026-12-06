@@ -549,6 +549,23 @@ int main() {
         DayInfo d2; d2.steps = bi.daySteps.size() > 1 ? bi.daySteps[1] : d1.steps;
         d2.roadState.assign(bi.map.N, RoadState::CLEAR);
         int K = ra.assignTwoDay(states, d1, d2, types, scfg.tuning(), scfg.energyWeights(), tm);
+        // HEX_K_OVERRIDE (2026-12-05, L2 kinds lever): per-board kinds sweep —
+        // 2-tanker was only ever tested on bab (neutral); ff3/b501 may want
+        // K=3 (more pump redundancy on tanker-saturated boards). =N forces
+        // exactly N patrols (rest tankers), applied AFTER the assigner + the
+        // short-fuel heuristic so the sweep observes the true engine response.
+        // Default: absent = legacy behavior bit-identical.
+        {
+            const char* e = getenv("HEX_K_OVERRIDE");
+            if (e && *e) {
+                int ko = atoi(e);
+                if (ko > 0 && ko <= A) {
+                    K = ko;
+                    RoleAssigner<CoreSimulator>::fillTypes(types, A, K);
+                    printf("[rest] HEX_K_OVERRIDE=%d forced kinds\n", ko);
+                }
+            }
+        }
         // Short-fuel heuristic v2: decide by TOTAL MATCH DEMAND, not a bare
         // F_max cutoff. Non-resetting fuel means each patrol must cover its
         // share of ~1.5 fuel/step (plain 1, road 2) for the WHOLE match from
@@ -785,10 +802,20 @@ int main() {
             // novelty premium remains. Boost wDailyChain from THAT day on,
             // not just the final egDays window (debate consensus Nov-20: the
             // 2-day cliff was a top-3 cause of the proton37 dailyTypes gap).
-            // midDaily=true resumes the SAME profile as the endgame days.
-            bool midDaily = !endgame && egWDaily > 0
-                            && (int)matchMask.count() * 10
-                                   >= bi.map.numChains * 9; // >=90% C1 locked
+             // midDaily=true resumes the SAME profile as the endgame days.
+             // MID_DAILY_EARLY (2026-12-05, W1 short-day lever): W1 bench saw
+             // mid-match daily boost worth +28 total daily types on d747
+             // (307 vs 279) when applied from day 1; the >=90% gate delays it
+             // on boards that unlock C1 slowly (short days unlock later).
+             // =1 lowers the lock threshold to >=70%. Default OFF preserves
+             // the promoted 90% behavior bit-identically.
+             static const int mdEarlyPct = []() {
+                 const char* e = getenv("MID_DAILY_EARLY");
+                 return e ? std::max(51, std::min(90, atoi(e))) : 90;
+             }();
+             bool midDaily = !endgame && egWDaily > 0
+                             && (int)matchMask.count() * 100
+                                    >= bi.map.numChains * mdEarlyPct; // lock gate
             w = wBase;
             if (endgame || midDaily) {
                 if (egWDaily > 0) w.wDailyChain = egWDaily;
@@ -1346,6 +1373,7 @@ int main() {
         Schedule sched; sched.clear(A);
         DayEvaluation bestEv;
         DayPlan plan;
+        int efloorDeclinesToday = 0;   // HEX_EFLOOR anchor-rollout counter (telemetry)
         // True lexicographic preference (mirrors BTC criteria): dayChains >
         // portions > roadStops > energy. Used for ALL submit/adopt decisions
         // so weighted-energy drift can never trade chains for portions.
@@ -1363,6 +1391,9 @@ int main() {
             ra.setMatchCollected(matchMask);
             ra.setSpotAge(spotAge);
             ra.setOpponentForecast(forecast);
+            ra.resetFloorDeclines();
+            sched = ra.greedyRollout(states, day, types);
+            efloorDeclinesToday = ra.floorDeclines();
             double biasToday = (egDays > 0 && bi.numDays - (dayDone + 1) < egDays)
                                ? egBias : 1.0;
             ra.setDayPhaseBias(biasToday);
@@ -1506,10 +1537,60 @@ int main() {
                         beamB = std::max(beamB, 8);
                 }
             }
-            Schedule bsched = bs.run(states, day, types, sched, beamW, beamB, tmB, ev);
-            printf("[rest] day %d phases: greedy=%lld,%d,%d beam=%lld,%d,%d(v%d)\n",
-                   dayDone, bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
-                   ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
+             // BEAM_MT (2026-12-05, next multicore lever per ledger #1307:
+             // K-parallel-widths beams reusing the SA_MULTITRIAL best-of
+             // pattern; beam destaticize landed 12-02 made instances
+             // independent. K beams of DIFFERENT widths race the same
+             // wall-clock deadline; pick lexicographic best (c2 daily
+             // chains, then c3 portions). Widths: narrow 64 exploits quick,
+             // wide 256 explores long harvest chains (BEAM_FAT's own
+             // finding); on stock-surplus boards a third fat lane joins.
+             // Env BEAM_MT=K (default 1 = legacy single-lane, OFF).
+             static const int beamMt = []() {
+                 const char* e = getenv("BEAM_MT");
+                 return e ? std::max(1, atoi(e)) : 1;
+             }();
+             Schedule bsched;
+             if (beamMt > 1) {
+                 struct BmLane { Schedule s; DayEvaluation ev; bool pat = false; };
+                 std::vector<BmLane> lanes(beamMt);
+                 std::vector<int> laneW(beamMt), laneB(beamMt);
+                 laneW[0] = beamW; laneB[0] = beamB;                  // nominal
+                 laneW[1 % beamMt] = std::max(64, std::min(beamW, 64));
+                 laneB[1 % beamMt] = std::max(4, std::min(beamB, 6));
+                 if (beamMt > 2) {
+                     laneW[2] = 256; laneB[2] = 8;                   // wide lane
+                 }
+                 std::vector<std::thread> th(beamMt - 1);
+                 for (int k = 1; k < beamMt; ++k) {
+                     th[k-1] = std::thread([&, k]() {
+                         BeamSearch<CoreSimulator> bk(bi.map, grid, rules, bi.cfg, *apToday);
+                         bk.weights_ = w;
+                         bk.setFuelPenalty(fpToday);
+                         bk.setViaTable(viaTbl, viaNS);
+                         bk.setMatchCollected(matchMask);
+                         bk.setOpponentForecast(forecast);
+                         lanes[k].s = bk.run(states, day, types, sched,
+                                             laneW[k], laneB[k], tmB, lanes[k].ev);
+                         lanes[k].pat = true;
+                     });
+                 }
+                 {   // lane 0 on the calling thread (keeps rng/type order)
+                     lanes[0].s = bs.run(states, day, types, sched, laneW[0], laneB[0], tmB, lanes[0].ev);
+                     lanes[0].pat = true;
+                 }
+                 for (auto& t : th) t.join();
+                 for (const auto& L : lanes) {
+                     if (L.pat && L.ev.valid && (!ev.valid || lexBetter(L.ev, ev))) {
+                         ev = L.ev; bsched = L.s;
+                     }
+                 }
+             } else {
+                 bsched = bs.run(states, day, types, sched, beamW, beamB, tmB, ev);
+             }
+             printf("[rest] day %d phases: greedy=%lld,%d,%d beam=%lld,%d,%d(v%d)\n",
+                    dayDone, bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
+                    ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
             if (ev.valid && (!bestEv.valid || lexBetter(ev, bestEv))) {
                 bestEv = ev; sched = bsched;
                 DayPlan bp; if (finalizeSchedule(sched, bp)) { plan = bp; if (!holdSubmitNow) submitPlan(bp); }
@@ -1787,9 +1868,9 @@ int main() {
                 }
                 logf("{\"ev\":\"fleet_health\",\"day\":%d,\"h_min\":%d,"
                      "\"h_mean\":%.1f,\"h_lt25\":%d,\"tanker_tail_idle\":%d,"
-                     "\"dawn_fuel\":[%s]}",
+                     "\"efloor_declines\":%d,\"dawn_fuel\":[%s]}",
                      dayDone, hMin, nPat ? (double)hSum / nPat : 0.0,
-                     hLt25, tankerTrailingIdle, dawnBuf);
+                     hLt25, tankerTrailingIdle, efloorDeclinesToday, dawnBuf);
             }
         }
 

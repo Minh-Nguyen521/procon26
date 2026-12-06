@@ -1482,3 +1482,19 @@ changes needed for the 3 boards.
 # verdict since DAWN_SAFE. Default flipped ON, GRACE_LEDGER_POS=0 to A/B.
 # NEXT in queue (sequential per user rule): DAWN_BOOK (pre-book dawn-MEET
 # for driest patrol at tomorrow compile), then VIA_CREDIT sweep.
+
+# 2026-12-06 GRACE_BOOK_LEDGER PROMOTED (bab postmortem -> root cause H1 ->
+# fix -> clean W5-L0 sweep, same session). Bab diagnosis agent: bab is
+# structurally normal (32x32, F_max=96 LOWEST in cohort, 1 tanker) — the
+# regression was GRACE double-booking: legacy grace wrote MEET macros
+# directly and advanced ONLY the lazy tkCell/tkT projection; the duty
+# ledger (tkCellArr/tkFreeArr/tkDutyArr) stayed stale, so under GLP every
+# later grace/crisis check booked against a phantom-free tanker (parallel
+# promises, one tanker) — SHIFT_SCHED duty-flood reborn. Signature: bab
+# GLP h_min collapsed 1/6/1 mid-week (days 4-6) while GLP-off held 20/56/11.
+# Fix: route grace through bookMeet() — serial validation + ledger advance.
+# Paired A/B (binary self, GBM=1 vs GBM=0, 5 boards x s1000): W5-L0 CLEAN,
+# mean +5.5p; bab recovered to +9p (was -15p GLP-alone), ff3 kept +12p.
+# Combined GLP+GBM vs pre-session af51f30: ~+23d/+55p average per pair.
+# Default ON (GRACE_BOOK_LEDGER=0 to A/B). Both commits pushed to
+# prod-merge and merged to main (bea69e3).

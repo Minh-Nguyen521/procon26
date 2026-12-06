@@ -19,9 +19,15 @@ Archive.zip
 Testing/
 __pycache__/
 logs/
-.battle_runs/# P37 archive: keep only source/manual/test code in git; skip heavy server
+.battle_runs/
+
+# P37 archive: keep only source/manual/test code in git; skip heavy server
 # binaries, PDFs, nested repo metadata (Archive/Procon37_Kyogi/.git)
 Archive/Procon37_Kyogi/.git/
 Archive/Procon37_Kyogi/回答システムに関する情報・簡易版の回答用サーバー/
 Archive/Procon37_Kyogi/docs/
 Archive/Procon37_Kyogi/main/
+
+# secrets
+scripts/.env.h2h
+scripts/.env

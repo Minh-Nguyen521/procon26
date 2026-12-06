@@ -131,9 +131,26 @@ def main():
     ap.add_argument("--alpha", type=float, default=0.05)
     ap.add_argument("--p1", type=float, default=0.65)
     ap.add_argument("--label", default="")
+    ap.add_argument(
+        "--env-file", default=None, help="alternate env file (e.g. second team token)"
+    )
+    ap.add_argument(
+        "--parallel-boards",
+        type=int,
+        default=1,
+        help="run N boards concurrently (each board's queue is "
+        "sequential; boards never contend on the server "
+        "since each board hosts exactly one active match)",
+    )
     args = ap.parse_args()
 
-    base_env = env_from(os.path.join(ROOT, "scripts", ".env.h2h"))
+    global STATE, LEDGER
+    if args.env_file:
+        STATE = STATE + "." + os.path.basename(args.env_file)
+        LEDGER = LEDGER + "." + os.path.basename(args.env_file)
+    base_env = env_from(
+        os.path.join(ROOT, "scripts", args.env_file if args.env_file else ".env.h2h")
+    )
 
     def parse_arm(items):
         d = {}
@@ -149,7 +166,7 @@ def main():
 
     rng = random.Random(20261129)
     state = load_state()
-    done_keys = {(r["board"], r["quartet"], r["arm"]) for r in state}
+    done_keys = {(r["board"], r["quartet"], r["arm"], r["label"]) for r in state}
 
     schedule = []
     for q in range(args.quartets):
@@ -157,8 +174,99 @@ def main():
         for arm in pat:
             schedule.append((rng.choice(boards), q, arm))
 
+    def process(board, quartet, arm, label, arm_a, arm_b):
+        """One run; returns state row dict or None."""
+        for attempt in range(3):
+            res, took = run_one(base_env, board, arm_a if arm == "A" else arm_b, label)
+            if res is not None:
+                break
+            print(f"  fault, retry {attempt + 1}", flush=True)
+        if res is None:
+            print("  RUN FAULTED after retries — skipped", flush=True)
+            return None
+        return {
+            "board": board,
+            "quartet": quartet,
+            "arm": arm,
+            "c1": res[0],
+            "c2": res[1],
+            "c3": res[2],
+            "ts": time.time(),
+            "label": label,
+        }
+
+    def tally(state, board, label):
+        """Pair up + sequential stop for one board. Returns (stop, n_pairs)."""
+        byq = {}
+        for r in state:
+            if r["board"] == board and r["label"] == label:
+                byq.setdefault(r["quartet"], {})[r["arm"]] = r
+        diffs = []
+        wl = [0, 0]
+        for q, arms in sorted(byq.items()):
+            if "A" in arms and "B" in arms:
+                d = arms["A"]["c3"] - arms["B"]["c3"]
+                diffs.append(d)
+                if arms["A"]["c3"] > arms["B"]["c3"]:
+                    wl[0] += 1
+                elif arms["A"]["c3"] < arms["B"]["c3"]:
+                    wl[1] += 1
+        if len(diffs) >= 3:
+            md = sum(diffs) / len(diffs)
+            print(
+                f"[{board[:8]}] n={len(diffs)} W{wl[0]}-L{wl[1]} mean={md:+.1f}",
+                flush=True,
+            )
+            if (wl[0] == len(diffs)) or (wl[1] == len(diffs)):
+                print(f"[{board[:8]}] sequential stop reached", flush=True)
+                return True, len(diffs)
+        return False, len(diffs)
+
+    if args.parallel_boards > 1 and len(boards) > 1:
+        # group schedule by board; each board's runs execute in its own
+        # thread, boards run concurrently. State file appends are serialized
+        # by a lock; done-keys checked under the same lock.
+        import threading
+
+        lock = threading.Lock()
+        stopped_boards = set()
+
+        def board_worker(board):
+            for b, quartet, arm in schedule:
+                if b != board:
+                    continue
+                with lock:
+                    key = (board, quartet, arm, label)
+                    if key in done_keys or board in stopped_boards:
+                        continue
+                print(
+                    f"[pair-live] board={board[:8]} q={quartet} arm={arm}", flush=True
+                )
+                row = process(board, quartet, arm, label, arm_a, arm_b)
+                with lock:
+                    if row is not None:
+                        append_state(row)
+                        state.append(row)
+                        done_keys.add((row["board"], row["quartet"], row["arm"], label))
+                        print(
+                            f"  c1={row['c1']} c2={row['c2']} c3={row['c3']}"
+                            f" ({board[:8]})",
+                            flush=True,
+                        )
+                    stop, _ = tally(state, board, label)
+                    if stop:
+                        stopped_boards.add(board)
+
+        threads = [threading.Thread(target=board_worker, args=(b,)) for b in boards]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        print("[pair-live] all boards done", flush=True)
+        return
+
     for board, quartet, arm in schedule:
-        key = (board, quartet, arm)
+        key = (board, quartet, arm, label)
         if key in done_keys:
             continue
         print(f"[pair-live] board={board[:8]} q={quartet} arm={arm}", flush=True)

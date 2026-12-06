@@ -1039,3 +1039,446 @@ changes needed for the 3 boards.
 # NOT promoted (stays env-gated OFF). B-arm peaks 410/415 today — general band rising.
 # Session totals now: 6 promotions live (GRACE, SPOT_AGE, STO_V2, PORT2) + 10 verified
 # wash/harmful reverts. Production stack: f1cfb2e+GRACE+SPOT_AGE+STO_V2+PORT2_K6.
+
+# 2026-11-30 (cont) MPO multi-pump orbits (tanker circuits over 2+ pump spots): live bab
+# n=3 W1-L2 mean -8.7 => WASH-NEG, NOT promoted (MPO=0 default). Multi-hex pump circuits
+# make tanker legs longer => MEET waits grow => net servings leak (tanker-barrier law).
+
+# 2026-11-30 (cont) REGRET-2 (greedy continuation term, gamma=5): live bab n=3
+# diffs +6/-22/+23 mean +2.3 => WASH. Neighborhood-continuation doesn't move pickups
+# on bab; P37's step-efficiency edge is NOT regret-myopia. Env REGRET_GAMMA=0 default.
+
+# 2026-11-30 (cont) ENERGY_LEX (lex-key accept chains>portions>residual Metropolis,
+# both accept sites): live bab n=3 diffs -17/+38/-28 mean -2.3 => WASH. SA already
+# sits in the lex-optimal basin via energyWeights; explicit lex accept adds nothing.
+# Env ENERGY_LEX=0 default.
+
+# 2026-11-30 (cont) BUGFIX paired_live.py: done_keys ignored label => campaigns on the
+# same board silently no-op'd after the first label's quartets. Fixed: key includes label.
+# (ENERGY_LEX initially launched q0-2 was skipped silently; rerun as q3-5.)
+
+# 2026-11-30 (cont) T4 REGEN arbitrage IMPLEMENTED (env-gated, default OFF, untested live):
+# - REGEN_SIM=1: simulator_impl + ref stock regen 1 unit/70 steps (REGEN_RATE env),
+#   server-truth model (492/492 events). Tests: fuzz 240k + fuzz-adv 751k mismatches=0
+#   both modes; 6 pre-existing sim_extra FAILs confirmed on pristine HEAD (not from T4).
+# - REGEN_BONUS=N: greedy late-arrival dup-claim bonus (arrival >= 70 steps after first
+#   claim, stock window). Default 0 (off). NEXT: campaign REGEN_BONUS=300 + REGEN_SIM=1.
+
+# 2026-11-30 (late) T4 REGEN-ARBITRAGE verdict: HARMFUL, env-gated OFF (REGEN_SIM=0, REGEN_BONUS=0).
+# Lesson (binary-sync): run_match.sh runs build-cmake/, build went to build-best/ — first
+# n=3 "campaign" (+11.7) tested OLD binary (pure noise); after syncing the binary, TRUE
+# result: q0 A=354 B=427 (-73), q1 A=334 B=381 (-47) => mean -60, decisive harm.
+# Mechanism: REGEN_BONUS=300 + 70-step-window dup-claim lure sends patrols to drained
+# spots; the regen model in sim may be right per-agent-per-day but the bonus mispredicts
+# WHICH spot will have stock when we arrive => white-knuckle servings lost.
+# KEEP REGEN_SIM code (sim truth model) for future reference; REGEN_BONUS dead.
+# Process rule: ALWAYS `cmp build-best/hexudon_rest build-cmake/hexudon_rest` before
+# reading any paired campaign as evidence.
+
+# 2026-12-01 PARK_ROLLOUT (=1, DPRP tomorrow-rollout park oracle, T1-class): live bab
+# n=3 diffs -23/-36/+18 W1-L2 mean -13.7 => WASH-NEG. Rollout-oracle park picks slightly
+# WORSE dawn positions than the stock+brand+orphan proxy on this board. Not promoted
+# (default OFF). T1 "rest-with-dawn-harvest" idea: existing park already parks AT
+# fresh-brand spots with collectAtDayStart dawn-harvest — the remaining P37 gap is NOT
+# dawn-harvest placement on bab; deprioritize the rest-quota variant (park machinery
+# saturated).
+
+# 2026-12-01 LATECAP restoration experiment — IMPORTANT SUPERSESSION FINDING:
+# Forensics: 653ab51 (GRACE_TOPUP merge, Nov-29) accidentally DELETED the
+# HEX_LATECAP=12 patience guard (promoted Nov-26 6a9a086, +6.8 ours-only).
+# All post-Nov-29 campaigns (SPOT_AGE/STO_V2/PORT2/GRACE) ran WITHOUT it; the
+# d7471f1d day-4 collapse (ag1 fuel=1 dawn, waits 58 steps for cross-map tanker,
+# types=18) traced directly to the missing cap in the autopsy run vf5adef6.
+# RESTORE + retest live paired (d7471f1d+bab7743c, ABBA): d7471f1d n=3
+# W0-L3 mean dC3=-32 (dC2 -5/-42/-19), bab incomplete => CAPPED patience is
+# HARMFUL on the modern stack. Interpretation: the dry-dawn patrol REQUIRES the
+# far-MEET confirmation (unconfirmed = fuel<=1 whole day, the collapse-day
+# signature itself). Nov-26 +6.8 verdict SUPERSEDED — stack pre-STO/GRACE relied
+# on tanker hogging differently. VERDICT: HEX_LATECAP default 0 (unlimited
+# patience), code kept env-gated. Commit includes the collapse-day root-cause
+# writeup: day-3 tanker busy to step 95/96 => no STO trailing idle => day-4
+# dawn-fuel=1 far from tanker. TRUE fix for the tail event remains open;
+# candidates: reserve tanker trailing idle fraction, or dawn-aware park of
+# dying patrols near tanker lane at day-3 EOD.
+
+# 2026-12-01 SWARM PHASE-1 DIAGNOSTIC (10-agent strategy round on "never all-dry"):
+# Implemented fleet-health telemetry (JSON "fleet_health" lines in engine game log:
+# per-day h_min/h_mean/h_lt25/tanker_tail_idle/dawn_fuel, logged after final submit).
+# 6 diagnostic runs (3x d7471f1d, 3x bab7743c), identical engines, PURE OBSERVATION.
+# RESULTS (n=60 days):
+#   - Dry-dawn (h_min<10) frequency: 33/60 = 55% — CHRONIC, not tail. Every match.
+#   - Precursor->next-day-crash precision: 3/33 (9%) — low; most dry-dawns are rescued
+#     by dawn FUEL_CRAWL/MEET and the day still nets 25-32 types.
+#   - Crash sensitivity: 3/3 crashes had a precursor, 0 missed. All 3 crashes followed
+#     dry-days with LOW tanker trailing idle (1,4,26... d747 d5->d6: tkIdle=4 then 24):
+#     dry + busy-tanker = crash; dry + idle-tanker = rescued. The 2-variable signature
+#     (h_min AND tk_tail_idle) is the discriminant, not h_min alone.
+# CONCLUSION: correct lever is REDUCING dry-dawn frequency (booking-time fuel floors /
+# tail-reservation), and the responder should trigger on the (h_min, tkIdle) pair.
+# Process notes: run_match.sh score_of_me rename bug (archive section silently skipped
+# since morning — all today's runs lost replay.json archiving) FIXED. 6 pre-existing
+# sim_extra FAILs confirmed to predate T4 (present at pristine HEAD).
+# NEXT per swarm plan: tactic #5 soft tail-reserve (decline-new-grace when it would
+# strand a <E_MIN patrol AND eat the tail) targeting the crash signature; then #2
+# greedy fuel floor for the chronic 55%.
+
+# 2026-12-01 TAIL_RESERVE v1 (swarm tactic #5): decline COMFORT grace bookings
+# (patrol fuel >= TAIL_E_MIN=5) when the projected tanker would end with < TAIL_BUDGET=24
+# trailing idle steps; rescue bookings always pass; booking-time only (ledger law).
+# Interim live n=5 (d7471f1d x3, bab x2): W3-L1 mean dC3=+4.2 dC2=+4.8.
+# d7471f1d (crash-class board): ALL 3 pairs positive (+15/+5/+2 dC3) — matches the
+# (dry + busy-tanker) crash signature this targets. bab (control): wash (0,-1).
+# Not yet promoted (n=5, need stronger margin). EXTEND d747 pairs to n>=5 on the
+# target board before verdict.
+
+# 2026-12-01 TAIL_RESERVE FINAL + PROMOTED: d7471f1d extended to n=5:
+# W4-L1 mean dC3=+7.4 dC2=+5.6 (q3 +22 the largest single pair win since PORT2).
+# Combined with bab control wash: overall n=7 W4-L2 mean +4.9. PROMOTED default ON
+# (TAIL_RESERVE=0 kill-switch retained). Mechanism recap: comfort grace bookings
+# (fuel>=TAIL_E_MIN=5) declined when they'd leave the tanker < TAIL_BUDGET=24
+# trailing-idle steps; rescue bookings always pass; booking-time only (never
+# cancels confirmed duties — duty-ledger law respected). Diagnostic-driven:
+# targets the (h_min<10 AND low tanker tail-idle) crash signature found in the
+# 60-day telemetry run. First promotion since PORT2_K=6.
+
+# 2026-12-01 IDLE-MINER ZOMBIE FIX (portions-gap forensics aa3/bab):
+# ROOT CAUSE: IdleMiner computed tEnd = max t1 over ALL timeline segments —
+# including the compiler's terminal pad-WAIT — so idleT was always ~0 and the
+# miner NEVER FIRED in the entire history (0 "idle-miner accepted" lines
+# across all 229 archived game logs). Meanwhile aa3 leaves ~115 spare
+# stock-servings/DAY unharvested (160 stock vs 35-54 taken); gap vs P37 on
+# aa3 = 31 srv total.
+# FIX: tEnd now = end of last WORK (moving) or BOOKED-wait segment; terminal
+# pad-WAIT (t1==day.steps, not booked) counts as free mining time. Same fix in
+# PatrolTailHarvest (IDLEM_OFF arm). Exact-sim gate unchanged (strict portions
+# improvement + chains nondecreasing), stock dedup unchanged.
+# SMOKE aa3bb06f solo: c3 425 (band was 418), miner fires daily. Validating via
+# paired campaign next (aa3+bab, n=3 pairs each).
+
+# 2026-12-01 MINER-FIX v1 VERDICT (paired n=4 each, fix vs IDLEM_LEGACY bug-arm):
+# aa3bb06f: W3-L1 mean dC3=+6.2 dC2=+2.2 (q0 +34) — POSITIVE.
+# bab7743c: W1-L3 mean dC3=-10.8 dC2=-4.0 — NEGATIVE, mechanism understood:
+# telemetry shows FIX-arm bab dawn h_mins collapsed to 0-9 (vs legacy 19-68):
+# mining trips burn end-of-day fuel + displace EOD park cells (breaks STO
+# rendezvous), costing tomorrow's morning more than the mined portions.
+# => v2 SAFETY GATES added (env-gated, default ON): IDLEM_FLOOR=30 per-trip
+# fuel reserve + RETURN-TO-BASE walk home before pad-WAIT. v2 campaign next
+# on bab FIRST (the board that broke v1), then 5-board sweep if clean.
+
+# 2026-12-01 MINER v4 (dynamic round-trip fuel gate, IDLEM_MODE=4 default):
+# mine trip allowed iff fuel covers go+harvest+return + 50% trip margin —
+# board-adaptive by construction. Paired vs legacy (zombie) n=3 each:
+#   bab: W3-L0 mean dC3=+26.3 dC2=+12.3 (q10 +58!) — STRONGEST bab result ever
+#   aa3: W0-L2-1 mean dC3=-14.7 — still negative; aa3 fuel ends 1-30 normally
+#   (dawn-rescue dependent), so round-trip gate bans most trips AND the
+#   allowed ones compete with STO overnight top-ups for scarce fuel.
+# 5-board sweep next to decide default.
+
+# 2026-12-01 MINER v4 VERDICT: NOT PROMOTED. 5-board solo sweep (v4 default +
+# TAIL_RESERVE stack): d747 336 (-24 vs yest), aa3 406 (-12), bab 405 (+35, matches
+# paired +26.3), ff3 336 (+7), b501 334 (-28). TOTAL 1717 vs stack band 1805-1904
+# => net harmful on the boards NOT covered by the paired campaign (d747/b501 pay
+# for bab's gain). Root: round-trip gate is still ONE global policy for boards
+# with different fuel economies; d747/b501 lose morning-rescue margin to mining
+# fuel they cannot spare. DECISION: revert default to IDLEM_LEGACY (zombie) —
+# miner fix stays env-gated (IDLEM_MODE 1/2/4) for future board-adaptive work.
+# P37 absence explained: the id-81 fronting token (commented .env line used as
+# P37_TOKEN by auto_battle.py) EXPIRED 2026-11-29 — needs manual re-login refresh.
+# Token id 82 expires ~EOD 12-02: refresh BOTH soon.
+
+# 2026-12-01 DAWN_SAFE PROMOTED (swarm tactic #4, dead-agent forensics):
+# Two-tier lexicographic park: patrol with end-fuel < DAWN_SAFE_THETA=15 parks at
+# the best-value stocked spot within DAWN_SAFE_R=6 hex of the tanker's PROJECTED
+# end cell (last duty position, not spawn); survival overrides dawn-value tier.
+# Forensic origin: d7471f1d ag2 ended d4 fuel=3 at cell 1016 (far half of map,
+# tanker busy both d4+d5) => TWO consecutive dead days, types 28->20.
+# Paired live vs OFF: d7471f1d n=3 W3-0 mean dC3=+19.7 (+34/+6/+19);
+# bab7743c n=2 W2-0 mean +29.5 (+33/+26). CLEAN SWEEP 5/5 pairs — the only
+# mechanism besides PORT2 to win every pair at n>=2 per board. Default ON.
+# Stack now: f1cfb2e + GRACE + SPOT_AGE + STO_V2 + PORT2_K6 + TAIL_RESERVE + DAWN_SAFE.
+# NOTE: P37 id-81 token still expired; id-82 expires EOD 12-02 — refresh both.
+
+# 2026-12-01 FINAL 5-BOARD SWEEP (stack + TAIL_RESERVE + DAWN_SAFE):
+# d747 328 / aa3 410 / bab 364 / ff3 368 / b501 359 => TOTAL 1829 (band-equiv,
+# n=1 noise +-60). ff3e79e8 +39 (329->368, near P37-parity 371!) — biggest single
+# board improvement today. d747 328 looks like a bad draw (paired DAWN_SAFE on
+# the same board measured +19.7; band 314-376). Telemetry shows the d4 twin-zero
+# dawn (ag1=1, ag3=0 with tanker busy tkIdle=2) survived to healthy d5 (36/32/72)
+# — DAWN_SAFE d7-rescue visible (ag0 3->100 at d8 within one day).
+# Stack confirmed stable overall; paired verdicts remain the promote evidence.
+# TODO: refresh id-81 (P37) + id-82 tokens; watch d747 for repeat of the 328 draw.
+
+# 2026-12-02 LIVE-GAME FORENSICS (004df232 rank#3/61 c3=190 vs winner 316):
+# board = 20 spots x4 stock (80/day), steps 59-206, F=68, 3+1 kinds => demands
+# ~3 refills/patrol/day; we delivered 1.33/patrol/day with 28 total refills,
+# patrols stood drained (fuel 5-7) for half-days. NOT solvable by naive grace
+# uncapping: SHIFT_SCHED (budget->inf + tenderR 4->6-8 on deficit boards)
+# offline 13-board A/B: 004df232 172->109 (!), bab 326->289, de0d 497->471,
+# HELPED aa3 330->351 / ff3 312->323 / 2dd1 566->577. NET HARMFUL => default
+# OFF. Lesson: unlimited MEET bookings = duty-ledger flooding = barriers
+# between patrols and pumps (law confirmed AGAIN). The live gap on deficit
+# boards is ROUTE/SERVING efficiency (winner 78 harvests 75% of stock vs our
+# 45% with similar move counts), not refuel count alone.
+# bench5 offline harness now has 13 real boards converted (/tmp/board_*.board)
+# — future solver changes can triage offline before burning live runs.
+
+# 2026-12-02 CLUSTER_PULL (geo-continuation credit, live-004df232 route-efficiency
+# forensics: winner 0.176 srv/fuel vs ours 0.106): post-coverage +CLUSTER_W*near
+# (claimable stocked spots within 5 hex). Offline 13-board sweep vs base:
+# w200 -142 tot (2 up/6 down), w800 -211 (2/7), w2000 -282 (1/9) => MONOTONE
+# HARMFUL with weight. Post-coverage cluster bias traps agents in local minima
+# away from the fresh-stock frontier; the winner's advantage is NOT greedy pull
+# strength (likely global route planning: beam/multi-trial). Default CLUSTER_PULL=0.
+# LIVE-GAP summary for next session: deficit-board routing is a GLOBAL problem —
+# candidates: beam-search width-up on portions-tier, P37-style best-of-N replan
+# with SPREAD penalties (their observed kinds: agents converge to SAME rich spots
+# via multi-claim, stock=4/spot boards), or min-cost-flow assignment.
+# Offline harness: /tmp/board_*.board (13 boards) via PROD_ASSIGN=1 bench5.
+
+# 2026-12-02 EXP-A BEAM_FAT (width 64->256 + branch 6->8 on stock-surplus boards):
+# offline 13-board single pass: total -15, ups {004df232,+16;1addebd7,+32;b501,+30;
+# de0d,+17} downs {2dd1,-42;5892,-17;aa3,-39;d747,-17} => MIXED/negative, NOT promoted.
+# Default OFF. Wider beams find better harvest chains on sparse-stock boards but
+# degrade on dense (width 256 dilutes the chain-tier frontier).
+#
+# 2026-12-02 EXP-B REPLAN_SPREAD (saRestartCount 3->8 on surplus boards): offline
+# paired BENCH_SEED A/B n=30 (6 boards x 5 seeds): mean -4.1 W12-L13 => WASH.
+# The earlier single-pass +24 was seed luck; more restarts split the time budget
+# thinner without improving the best-of distribution. NOT promoted, default OFF.
+# META-LESSON (repeated 3x today): all four deficit-board fixes (SHIFT_SCHED,
+# CLUSTER_PULL, BEAM_FAT, REPLAN_SPREAD) fail because the live winner's advantage
+# (0.176 vs 0.106 srv/fuel) is NOT parameterizable greedy juice — it needs a
+# different plan representation (tour/flow). NEXT: implement min-cost-flow or
+# multi-commodity route assignment as a SEPARATE planner competing with greedy
+# in the portfolio (accept-gate protects).
+
+# 2026-12-02 HUB_LOOP v1 (EOD economy-tier park: moderate-fuel patrols return to
+# stocked spots within HUB_R=8 of the PLAIN-cell demand-hub; doc §3d/§3f port;
+# winner-78 live pattern). Offline paired BENCH_SEED n=24 (8 boards x 3 seeds):
+# ALL mean -5.2 W8-L13, but SPLIT: fuel-tight practice boards POSITIVE
+# (aa3 +18.7, d747 +18.7, bab +4.0), large surplus boards NEGATIVE
+# (1addebd7 -50, ff3 -16, b501 -13). Theta ladder (fuel-tight boards):
+# 40 best for aa3/d747; 55 flips ff3 to +17.7 but degrades d747 to -5; 70
+# degrades everything. => no single theta wins; mechanism is real on
+# fuel-tight geometry but the theta optimum is board-dependent (again).
+# Default HUB_LOOP=0 (OFF). Candidate follow-up: board-fingerprint gate
+# (fuel-tightness ratio) enabling hub-return only when F_max/steps tight —
+# same fingerprint idea from swarm #2; OR restrict hub-return to patrols
+# whose END cell is > HUB_R from hub already (no double-parking).
+
+# 2026-12-02 PMETA-persistent-pool (spawn-per-iter fix) vs SEQ — live paired, 5 practice boards
+# Verdict: WASH-to-slight-PMETA n=3 pairs (d747 -22,-16 PMETA wins; aa3 +14 SEQ). Offline d747:
+#   SEQ 359 -> PMETA-pool 392 -> MULTITRIAL(K=8) 404 -> MT-auto 421 srv. PMETA superseded by
+#   SA_MULTITRIAL (P37 runParallel semantics: K=min(hw-1,32) independent full-deadline annealers,
+#   baseSeed+7919*t). P37 own client measured: 726% CPU, threads=8, 7.8M-50M SA iters/day.
+# Decision: PMETA stays OFF (SA_PMETA=0); SA_MULTITRIAL default AUTO ON (K=hw-1). MT server
+# campaign pending (1-board-at-a-time runner).
+
+# 2026-12-02 MT sizing audit (offline bench5 wclock 2000ms, d747 x3 seeds):
+#   SEQ 379 | K=4 399 (+20, stable) | K=8 386 (variance explodes 426/382/350
+#   — HT oversubscription: M2 = 4P+4E logical-8). Best-of-K law holds: all
+#   MT configs >= SEQ; no worker-copy bug found in audit (K=4 clean win).
+#   Default AUTO set to K = hw/2 = 4 (M2 perf-cluster sized).
+# Beam phase (~30% of live day budget) still single-thread — parallel
+#   K-widths beam is the NEXT multicore lever, unimplemented.
+
+# 2026-12-02 VERDICT: SA_MULTITRIAL (P37 runParallel semantics, K=min(hw/2,32)
+# default AUTO=4 on M2) — server paired A/B vs SEQ, 5 practice boards, 7 pairs:
+#   bab7743c 4p mean -2 (W3-L1) | b501dcef -38 | d747 -8 | aa3 -2 | ff3 SKIPPED
+#   TOTAL: SEQ W1-L6, mean -8 srv for SEQ. Matches offline d747 (+33).
+# Perf stack landed same day (all ctest 5/5, semantics-invariant):
+#   - getenv hoist out of fastEval hot loop (was ~50% of SA CPU, env locks)
+#   - dead Schedule cand removed; pmr[8] hoisted out of outer loop (-74KB memset/iter)
+#   - NEON freshChains: 1024-trip bitset::test chain (~2870 cyc, 40-60% of
+#     fastEval) -> word popcount via matchCollectedBB_ mirror (~7 cyc)
+#   - QoS: MT workers USER_INITIATED (P-cores), owner demoted back after burst
+# Offline d747 8-seed trace: SEQ 379 -> 381.6 -> MT 412.25 -> +NEON 419.5.
+# K=8 measured harmful (HT oversubscription: 426/382/350), K=4 stable.
+# PMETA (parallel proposals) retired OFF: stale-ctx race corrupted MEET cells
+# (pond assert + segfault on live boots), marginal live verdict anyway.
+# Deep-research followups queued (designs verified, NOT implemented):
+#   undo-log mutation (46x copy cut, per-mutator journal table done),
+#   incremental fastEval (bit-identity PROVEN 1e6 trials, 1.3-1.6x realistic),
+#   beam slim-node 10.7KB->344B + dom/buf destaticization + survivor eval pool.
+
+# 2026-12-02 (late) ff3e79e8 MT-full-stack solo: K=4 run1 c3=372 (P37 ref 378,
+#   gap -6; SEQ today 328-335). K=6 solo x4 in flight. Binary full-stack =
+#   commit 822d6a8 + NEON freshChains (offline d747 8-seed mean 419.5).
+# NEXT WORK (not started): beam multicore — K-parallel-widths beams reusing
+#   SA_MULTITRIAL K. Prereq verified by research agents: buf[2]/dom[512] are
+#   function-local STATICS shared across all invocations/threads (race
+#   landmine, no live race today — beam runs main-thread only, 4 callers);
+#   must destaticize BEFORE parallel beams. Survivor evalSchedule calls
+#   (solvers.hpp ~3586) are embarrassingly parallel AFTER giving each
+#   BeamSearch a private PlanCompiler (claimMask/fuelDummy_ are the only
+#   mutable members — racy under concurrent compile). Design + migration
+#   order in research notes 2026-12-02; implement as separate A/B-gated
+#   change per process rules.
+
+# 2026-12-02 beam destaticize (prereq for K-parallel beams): buf[2]+dom[512]
+#   function-local statics -> per-call heap (2x512x10.7KB). NOT bit-identical:
+#   deterministic bench (SA_MT=0) old 350 vs new 358 — old code's static
+#   buffers carried stale node data across beam invocations (only root node
+#   was re-initialized), new zero-init removes that hidden state dependence.
+#   Treat as correctness IMPROVEMENT; watch next paired live for regression.
+
+# 2026-12-03 UNDO-LOG (SA_UNDOLOG) — NOT promoted, default OFF:
+#   Implemented full journal (MutJournal 2-entry row snapshots, all 10
+#   run() mutators save-at-first-write, seq path mutates cur in place).
+#   Shadow verification PASSED (bit-exact restore on both reject paths,
+#   6 wclock runs). BUT live-path wclock d747 3 seeds: ON mean -80 srv
+#   (344/322/332 vs OFF 439/395/375) — behavioral divergence upstream of
+#   restore correctness: RNG streams diverge <1024 iters (extra/missing
+#   rng draw or state-dependent flow in jmode). +18% iters only — the
+#   9.25KB copy was NOT the bottleneck after the 12-02 getenv fix.
+#   Root cause open. Code retained, SA_UNDOLOG=1 re-enables.
+# LESSON: perf fixes must be re-paired AFTER each prior perf change —
+#   the 3-6x copy-savings estimate predates the getenv hoist that had
+#   dominated; measure before building (study's profiling was pre-fix).
+
+# 2026-12-03 PARK_EXCURSION — NOT promoted, default OFF:
+#   Forensics 004df232 day3 found patrols idling 26-56 steps post-refill
+#   full-fuel next to stocked spots (ag2@259: spot209 d=2; ag1@643: 572 d=6).
+#   Excursion tier: pre-settle visit nearest stocked spot, harvest, return.
+#   Live paired (practice only, campaign died early on reset-400): ff3 q0
+#   350/350, ff3 q1 372/341 OFF+31, d747 q1 362/346 OFF+16 -> W0-L2-t1,
+#   mean -16 for ON. Hypothesis: excursion burns the trailing-WAIT window
+#   that positions patrols for the dawn MEET (TAIL_RESERVE/DAWN_SAFE
+#   interplay); the handful of extra servings loses more than it gains.
+#   Code retained behind PARK_EXCURSION=1.
+
+================================================================================
+2026-12-05 EARLY_BOOK (design + 3-agent risk review + offline paired verdict)
+================================================================================
+# Design: book MEET on FORECAST (fuel-after-this-leg minus pessimistic next-leg
+# cost) instead of waiting for the near-empty crisis trigger. Data (meet_cost.py
+# 557 team-days): 76% of refills happen with patrol already <F/2, wait-cost
+# 3.7x worse than fuel-rich bookings. Guards shipped with the gate: R1
+# backlog-window check (tkFreeArr open near arrival) + HEX_EARLY_N=1 per-patrol
+# cap; R2 hybrid-pessimistic f_hat_nextLeg = max(nearest, predicted-top-gain
+# soft-radius) + pad min(F/8, 6*c_bar); R3 20%S tanker-steps budget (bookMeet
+# isEarly) + 40%-day cutoff preserving STO overnight tail.
+# Env HEX_EARLY_BOOK=1 (default OFF). Ran on prod-merge tree 7840ed4 (a4ced36
+# merged with f3569d7 main).
+# OFFLINE paired (25 pairs, 5 live5 maps x 5 seeds, SA_MODE=wclock MT K=4,
+# sequential runner paired_ab_seq.py — ProcessPool executor deadlocks on this
+# box were bypassed): W10-L15 mean dPortions=-2.0 95% CI [-4.9,+1.0].
+# Per-board: aa3 A+ sweep; ff3e79e8 B+ 4/5 (-11..-13) — same tanker-saturated
+# board that killed GRACE unbounded (ff3e79e8 A/B -23). Pump-barrier pattern
+# instance #4: extra mid-day duty load loses on patrol-heavy/few-tanker maps.
+# VERDICT: WASH-negative => LAND-OFF (stays default OFF; gate retained for
+# later variants e.g. per-board-kind gating on S/F_max deficit ratio).
+# Infra lessons (paid tuition): paired_ab ProcessPoolExecutor silently dies
+# (leaked semaphores) -> use scripts/paired_ab_seq.py (sequential, flushes per
+# pair); wclock MT burst only in SA phase (~5s SA_MS/day); bench stdout is
+# "dailyTypes=" not "daily=".
+
+================================================================================
+2026-12-05 FARM_EVAL (aa3 forensics round: repeat-credit fastEval + farm-loop SA op)
+================================================================================
+# Hypothesis (W3 3-agent research): old-best trees scored aa3 439-472 via
+# 149-153 credited repeat picks (gap<=60); merged tree dropped to 68 repeats /
+# 387 because (1) fastEvalSchedule hard per-agent dedup paid 0 for EVERY
+# revisit (reward 0 minus fuel penalty => SA suicided farm-loop mutations),
+# (2) no SA op could ever propose a revisit. Fix: FARM_EVAL=1 replaces dedup
+# with regen-gap credit (per-spot lastClaimT + agent-bitset, day stock cap
+# maxStock*(S/REGEN_GATE+1)) + new mutation slot mutateFarmLoop (insert GOTO
+# to already-visited spot at regen-gap position). Default OFF = bit-identical.
+# BUG FOUND & FIXED during rollout: farmAgentAt declared as
+# array<BitBoard, MAX_AGENTS> but indexed by SPOT id (0..127) => OOB heap
+# write => SIGABRT (Abort trap 6) on every live run. Fixed to array<...,128>.
+# Offline smoke (seed 777): aa3 321->333 portions, dailyTypes +2. ctest 5/5.
+# LIVE (5 boards x 2 runs, solo, same epoch as default band):
+#   aa3 385/381 (band 384-397) -> wash; bab 371/342 (349-353) mixed;
+#   d747 319/317 (332) ~-12; ff3 335/322 (337) ~-8; b501 364/348 (341) mixed.
+# No board shifted beyond noise +-12; aa3 (the target) did NOT move toward 420.
+# VERDICT: WASH-negative => LAND-OFF (gate env-gated, default OFF).
+# Lesson (3rd instance): offline self-scoring with the new credit model
+# overvalues farm loops; the server's real regen/cooldown stays tighter than
+# a naive per-agent gap model (matches the live REGEN sweep 60>30>0 from
+# earlier today). Idle-block campaign conclusion: idle was NOT the gap;
+# remaining gaps are short-day planning ceiling (d747/ff3) and tanker cadence.
+
+================================================================================
+2026-12-05 SHORT_DAY_PARK (W1 short-day design: d747/ff3 per-day forensics)
+================================================================================
+# Finding: every day <=73 steps plans only 21-30 daily types while >=79-step
+# days reach 30-32 (d747 day6 65 steps -> 21; ff3 day4/5 70/73 -> 30/28);
+# W1 isolated structural causes (dawn fixed-cost, regen spacing, EOD park
+# blind to tomorrow's length) and proposed: when tomorrow is short
+# (<75% of today), boost park score by cluster density (+25/spot within
+# nextSteps/4 hops) and penalize long repositions (-8/step). Inserted in
+# EOD argmax + joint branch + DPRP top-K. Env SHORT_DAY_PARK (was default
+# ON for the experiment).
+# LIVE (d747 x2: 324/309 vs band 332; ff3 x2: 339/342 vs 337): d747 -15
+# NEGATIVE, ff3 +3 wash. No board helped; the density bonus drags d747
+# parks into central clusters that hurt its spread-out chains.
+# VERDICT: WASH-negative => LAND-OFF (default flipped to opt-in).
+# Campaign-level lesson (5 gates tested live today: EARLY_BOOK, DUTY_SKIP,
+# FARM_EVAL, SDP + REGEN sweep): NONE moved any board beyond noise. The
+# remaining P37 gaps (aa3 -92, d747 -47, ff3 -40 per band) do not sit in
+# micro-policy tweaks; they sit in compute depth / tanker sweep cadence
+# (JUNC_MEET designed, unimplemented) — or P37's own variance band is
+# tighter than our single-run noise allows us to see (need paired ABBA H2H).
+
+================================================================================
+2026-12-06 Levers L1+L2 (remaining-untouched-levers round, solo live n=1-2 each)
+================================================================================
+# L1 MID_DAILY_EARLY=70 (lower the C1-lock gate for the mid-match daily-boost
+# from >=90% to >=70%; W1 bench promised +28 daily on d747): live d747 292/316
+# vs band 332 (-16), bab 316/361 vs 349-353 (+8, first positive tilt of the
+# day). NET: wash. 4th instance of offline-bench-promise not transferring live.
+# L2 HEX_K_OVERRIDE=3 (force 3 patrol + 2 tanker on the two never-tested
+# boards): ff3 312/332 vs 337 (-5), b501 317/350 vs 341 (+9). NET: wash —
+# consistent with the historical "2-tanker neutral" verdict on bab. CAVEAT:
+# override sits AFTER the fast pre-boot kinds POST, so if the selection window
+# closed early the engine silently kept K=4 (unverifiable from telemetry/
+# result API; engine stdout wasn't flushed to the archive). Fix before any
+# rerun: move the override ABOVE the preSelectedK fast POST block.
+# Both gates default OFF. BEAM_MT=3 (3-lane K-width beams, ledger #1307
+# "next multicore lever"): bab 316/354 (+1), d747 297/317 (-15), aa3 318/394
+# (wash) => WASH-NEG, stays default OFF (1 lane). Answer to "is turning beam
+# on better?": NO — single-lane beam is the keeper.
+# Session totals: 8 gates measured live, 0 promotions. The remaining gap to
+# P37 (-295 c3) survives every micro-lever tried; next high-value moves are
+# DAWN_SAFE trigger widening (L3), LATECAP scoped (L4), or accepting that only
+# paired ABBA H2H can resolve signal from noise at this magnitude.
+
+# 2026-12-06 DAWN_SAFE architecture fixes (stale-anchor + comment-lie + M2/M3
+# adversarial hardening) + HEX_EFLOOR verdict. 5-agent research session:
+# A1 found grace top-up feasibility measures the tanker's DAWN cell
+# (stale-position barrier ~1-1.5 refills/day lost); A2 dry-dawn stats: 23% of
+# days dawn with a patrol <=5 fuel on ALL 5 boards, same agent recidivist;
+# A3 srv/fuel 0.132-0.146 vs winner 0.176, deficit is LEG QUALITY (40% legs
+# >10 steps on d747/ff3, drive-by only 9%), VIA_CREDIT never swept; A4
+# adversarial: DAWN_SAFE fixes hold (centroid mirror line-equivalent, fuel
+# accounting clean) but found M2 (park emissions mutate plan between pre-pass
+# and tier => anchor recomputed lazily per-agent) and M3 (crawl abandoned
+# reachable food + road hygiene => relaxed-spot pass + road-shift added);
+# HEX_EFLOOR pumpAfter is a FALSE POSITIVE hole (window belongs to other
+# patrols' duties) + cold-start bias => HEX_EFLOOR default OFF.
+# Paired A/B (binary-new vs af51f30-old, both HEX_EFLOOR=0, 5 boards x s1000,
+# seq runner): d747 +13d/+16p, ff3 +8d/+5p (both TARGET boards of the bug
+# class positive), aa3 -6d/+2p, b501 -2d/-6p, bab -1d/-7p (within noise).
+# Overall W2-L3 wash mean +1.0 => BUG-FIX KEEP (not a tuning gate; no
+# significant regression, target boards improved). Solo smoke d747+bab
+# post-fix in-band, zero crashes. Committed with EFLOOR telemetry intact.
+# NEXT (session plan, user-approved order): GRACE_LEDGER_POS (grace feasibility
+# from tkCellArr/tkFreeArr instead of dawn cell, ~10 LOC, canary ff3) then
+# DAWN_BOOK (pre-book dawn-MEET for driest patrol at tomorrow compile, ~50-60
+# LOC) then VIA_CREDIT sweep offline {400,1000,2000,4000}. Sequential, one
+# thing at a time (user rule).
+
+# 2026-12-06 GRACE_LEDGER_POS PROMOTED (5-agent A1 -> fix -> A/B -> promote,
+# same session). Root cause: grace top-up feasibility measured tanker ETA
+# from its DAWN cell while the duty ledger sat in scope — after the first
+# booked duty every mid-day pump was falsely declined (supply-starved
+# tanker: tail_idle 1-19 nightly vs fleet demand 5+ refills/day). Fix:
+# feasibility from tkCellArr/tkFreeArr with bookMeet's arrive<=mt+1 rule.
+# Paired A/B (binary self, GLP=1 vs GLP=0, 5 boards x s1000, seq runner):
+# aa3 +4d/+14p, b501 0d/+8p, bab -10d/-15p (control-style negative, same
+# profile as TAIL_RESERVE control), d747 +2d/+6p, ff3 +16d/+31p (CANARY:
+# the grace-killer board is the biggest winner). W4-L1 mean +4.4p — best
+# verdict since DAWN_SAFE. Default flipped ON, GRACE_LEDGER_POS=0 to A/B.
+# NEXT in queue (sequential per user rule): DAWN_BOOK (pre-book dawn-MEET
+# for driest patrol at tomorrow compile), then VIA_CREDIT sweep.

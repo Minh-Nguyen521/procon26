@@ -198,6 +198,49 @@ def gather_forensics(env, gid, tokens, run_dir, verdict_txt):
         base, ours_tok, f"/api/game/replay?game_id={urllib.parse.quote(gid)}"
     )
     json.dump(replay, open(os.path.join(run_dir, "replay.json"), "w"), indent=1)
+
+    # PLAN-vs-SERVED reconciliation: parse '[SA] result: E,C,P' lines from the
+    # runner log and pair them with per-day servings credited by the server.
+    # This is THE learning signal: a large gap means our submit timing or
+    # sim semantics diverge from the server (see h2h ca4f5676 days 8/9).
+    plan_vs_served = []
+    try:
+        log = open(os.path.join(run_dir, "ours_runner.log")).read()
+        import re
+
+        sa = {}
+        for m in re.finditer(r"day (\d+) SA result: (\d+),(\d+),(\d+)\(v\d\)", log):
+            sa[int(m.group(1))] = int(m.group(4))
+        days = replay.get("days") or []
+        served = {}
+        for day in days:
+            for t in day.get("teams", []):
+                if t.get("team_id") == "82":
+                    served[day.get("day")] = t.get("servings")
+        for d in sorted(sa):
+            plan_vs_served.append(
+                {
+                    "day": d,
+                    "sa_planned_portions": sa[d],
+                    "server_credited": served.get(d),
+                }
+            )
+    except Exception as e:
+        plan_vs_served = [{"error": str(e)}]
+
+    # copy proxy logs INTO the run dir: anything left in /tmp is unreadable
+    # by the spawned agent (opencode auto-rejects external_directory) and
+    # ABORTS its session the moment it tries.
+    import glob, shutil
+
+    proxy_copy = []
+    for p in glob.glob("/tmp/proxy_*.log") + glob.glob("/tmp/proxy_reject_*.json"):
+        dst = os.path.join(run_dir, os.path.basename(p))
+        try:
+            shutil.copy(p, dst)
+            proxy_copy.append(dst)
+        except Exception:
+            pass
     report = {
         "verdict": verdict_txt,
         "game_id": gid,
@@ -205,7 +248,7 @@ def gather_forensics(env, gid, tokens, run_dir, verdict_txt):
             "replay": os.path.join(run_dir, "replay.json"),
             "ours_runner_log": os.path.join(run_dir, "ours_runner.log"),
             "p37_runner_log": os.path.join(run_dir, "p37_runner.log"),
-            "proxy_log": "/tmp/proxy_8099.log",
+            "proxy_logs": proxy_copy,
             "state_snapshots": os.path.join(run_dir, "state_snapshots"),
             "solver_source": [
                 "src/main.cpp",
@@ -214,29 +257,45 @@ def gather_forensics(env, gid, tokens, run_dir, verdict_txt):
             ],
             "ledger": "scripts/test_game_ids.txt",
         },
+        "plan_vs_served": plan_vs_served,
         "known_semantics": [
             "server freezes team state on plan reject; resubmit same day is legal (revision bumps)",
             "refill credited at patrol move-DEPARTURE step; PATROL_IDLE standing refill exists",
             "terrain arrives numeric from bridge; F_max is per-match fuelLimits",
             "kind window closes when all teams submitted; all-patrol needs peak-day tau gate",
         ],
+        "replay_reading_guide": {
+            "structure": "replay.json: days[] -> teams[] (ALL 58 teams, keyed team_id) -> kinds[], frames[] (per-day end snapshot: agent cells, fuel, servings, types)",
+            "how_to_use": (
+                "1) Compare our team_id entry vs the rank-#1 team and P37: kinds chosen, "
+                "per-day servings/types growth, agent cells (which spots they harvested). "
+                "2) If a rival beats us on c2/c3 with the SAME board, study their kinds mix and "
+                "day-end positions per day to infer their route strategy. "
+                "3) More detail available live via GET /api/game/actions?game_id=<gid> "
+                "(submitted plans per day) and GET /api/game/day?game_id=<gid> — "
+                "use scripts/probe.py patterns, Authorization: Bearer <HEXUDON_TOKEN from .env>."
+            ),
+        },
     }
     path = os.path.join(run_dir, "loss_report.json")
     json.dump(report, open(path, "w"), indent=1)
     return path
 
 
-def call_llm(report_path, run_dir, llm_lock=None):
+def call_llm(report_path, run_dir, llm_lock=None, session_store=None):
     prompt = f"""We just played a Hexagon Udon match against proton37 (P37) and did NOT finish rank #1. Full forensics are in {report_path} — read it first. Also read AGENTS.md at the repo root — it is the operating manual with proven server semantics, fixes that must never regress, and process rules. NOTE: replay.json may be a mid-match-reset artifact (0 scores) — if so, diagnose why the server reset us (plan rejects are the usual cause; check ours_runner.log and state_snapshots) instead of chasing chains.
+
+You may have diagnosed previous lost matches in this same session — recall what you found and fixed before starting.
 
 Do a full diagnose-improve cycle:
 1. Read the loss report and every artifact it points to (replay, ours_runner.log, p37_runner.log, state snapshots, ledger scripts/test_game_ids.txt).
 2. Find the ROOT CAUSE of not being #1 (plan rejects, kinds mis-selection, fuel starvation, fewer chains — compare our actions against P37's and the top-ranked team's in the replay).
 3. Improve the solver (src/, scripts/ours_client.py). Prefer surgical fixes; do not regress committed fixes (numeric terrain parse, F_max parse, departure-step refill, TAU_KINDS peak-day gate, urgency sort, LATECAP=12, trim-shrink). NEVER revert a fix without paired local-H2H evidence (scripts/paired_ab.py).
 4. Verify: rebuild (cmake --build build-cmake -j), run ctest; then a quick local H2H sanity check with scripts/local50_driver.py on 2-3 configs (e.g. cfg_00, cfg_12) — never trust a single run (P37 variance ±40-260 chains).
-5. Append the verdict to scripts/test_game_ids.txt and commit with a descriptive message.
+5. Append the verdict to scripts/test_game_ids.txt (the ledger).
 
-Work log dir: {run_dir} (inside the repo). Do not push."""
+DO NOT commit, DO NOT push — leave all changes in the worktree; the human reviews and commits. Work log dir: {run_dir} (inside the repo).
+CONSTRAINT: NEVER access paths outside the repo root — /tmp is permission-blocked and will ABORT your session. All evidence you need is inside {run_dir} and the repo."""
     print("[llm] invoking opencode run ...", flush=True)
     log = open(os.path.join(run_dir, "llm_session.log"), "w")
     # SERIALIZED: two parallel matches losing near-simultaneously would spawn
@@ -246,12 +305,31 @@ Work log dir: {run_dir} (inside the repo). Do not push."""
         llm_lock.acquire()
         print("[llm] lock acquired — starting session", flush=True)
     try:
+        cmd = ["opencode", "run"]
+        # PERSISTENT SESSION: continue the same diagnose thread across lost
+        # matches so the agent recalls previous diagnoses and fixes.
+        sid = (session_store or {}).get("session_id")
+        if sid:
+            cmd += ["--session", sid]
         r = subprocess.run(
-            ["opencode", "run", prompt],
+            cmd + [prompt],
             cwd=ROOT,
             stdout=log,
             stderr=subprocess.STDOUT,
         )
+        if session_store is not None and r.returncode == 0 and sid is None:
+            # first successful run created the session — adopt it
+            ids = subprocess.run(
+                ["opencode", "session", "list"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            # newest session is ours (we hold the lock, nothing else spawns)
+            for ln in reversed(ids.stdout.splitlines()):
+                if ln.strip():
+                    session_store["session_id"] = ln.strip().split()[0]
+                    break
     finally:
         if llm_lock is not None:
             llm_lock.release()
@@ -289,6 +367,15 @@ def game_is_fresh(s):
     if s.get("status") == "in_progress":
         return int(s.get("day", 0)) == 0
     return True  # waiting / pre-start
+
+
+def game_was_reset(s):
+    """A played game becomes eligible AGAIN only if an admin reset it to the
+    start: back at the kind-selection window before day 0."""
+    return (
+        s.get("status") in ("selecting_agents", "waiting")
+        and int(s.get("day", -1) or -1) < 0
+    )
 
 
 def pick_active_game(env, ours_tok, ids):
@@ -351,6 +438,20 @@ def main():
     llm_lock = threading.Lock()  # one opencode session at a time
     lock = threading.Lock()
     busy = set()  # gids currently watched by a thread
+
+    # PERSISTENT played-games ledger: gid -> last verdict (WIN/LOSS/TIE).
+    # A gid with a real verdict is DONE until an admin resets it, which we
+    # detect as status flipping back to selecting_agents/waiting with day -1.
+    played_path = os.path.join(run_root, "played_games.json")
+    played = {}
+    if os.path.exists(played_path):
+        try:
+            played = json.load(open(played_path))
+        except Exception:
+            played = {}
+
+    def save_played():
+        json.dump(played, open(played_path, "w"), indent=1)
 
     def judge_one(env, gid, rnd):
         run_dir = os.path.join(
@@ -417,6 +518,8 @@ def main():
             "game_id": gid,
         }
         with lock:
+            played[gid] = verdict  # real verdict: gid is DONE until reset
+            save_played()
             if rank_pos == 1:
                 state["wins_streak"] += 1
                 if state["wins_streak"] >= args.wins:
@@ -435,22 +538,31 @@ def main():
             print(f"=== VICTORY: {args.wins} consecutive wins ===")
             return 0
         env = load_env()  # re-read .env: admins publish new ids here
-        ids = [g for g in current_game_ids(env, extra_ids) if g not in busy]
+        cands = [g for g in current_game_ids(env, extra_ids) if g not in busy]
+        # PRIORITY: never-played gids first, then played-but-admin-reset ones
+        never = [g for g in cands if g not in played]
+        replayable = [g for g in cands if g in played]
+        ordered = never + replayable
         free_slots = args.parallel - len(busy)
         started = []
-        for gid in ids[:free_slots]:
+        for gid in ordered[: max(0, free_slots)]:
             st, s = api(
                 env["HEXUDON_API_BASE"],
                 ours_tok,
                 f"/api/game/state?game_id={urllib.parse.quote(gid)}",
             )
-            if st == 200 and game_is_fresh(s):
-                busy.add(gid)
-                started.append(gid)
-                threading.Thread(
-                    target=judge_one, args=(env, gid, rnd), daemon=True
-                ).start()
-                rnd += 1
+            if st != 200 or not game_is_fresh(s):
+                continue
+            if gid in played and not game_was_reset(s):
+                # we already have a verdict for this game and the server has
+                # NOT reset it back to the selection window — wait, don't join
+                continue
+            busy.add(gid)
+            started.append(gid)
+            threading.Thread(
+                target=judge_one, args=(env, gid, rnd), daemon=True
+            ).start()
+            rnd += 1
         if not started:
             print(
                 f"[loop] watching {len(busy)} game(s); rescanning in 20s ...",

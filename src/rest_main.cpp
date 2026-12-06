@@ -512,6 +512,19 @@ int main() {
             }
         }
     }
+    // REGRET-2 spot-pair distance table (greedy continuation term)
+    std::vector<int16_t> regretTbl;
+    {
+        const auto& spots = bi.map.spots;
+        if (viaNS <= 64) {
+            regretTbl.assign((size_t)viaNS * 64, -1);
+            for (int i = 0; i < viaNS; ++i)
+                for (int j = 0; j < viaNS; ++j)
+                    if (i != j)
+                        regretTbl[(size_t)i * 64 + j] =
+                            (int16_t)apBoot.steps(spots[i].cell, spots[j].cell);
+        }
+    }
 
     int A = (int)bi.map.agentStartCells.size();
     const char* actionsEp = bi.isPractice ? "/api/game/practice/actions"
@@ -536,6 +549,23 @@ int main() {
         DayInfo d2; d2.steps = bi.daySteps.size() > 1 ? bi.daySteps[1] : d1.steps;
         d2.roadState.assign(bi.map.N, RoadState::CLEAR);
         int K = ra.assignTwoDay(states, d1, d2, types, scfg.tuning(), scfg.energyWeights(), tm);
+        // HEX_K_OVERRIDE (2026-12-05, L2 kinds lever): per-board kinds sweep —
+        // 2-tanker was only ever tested on bab (neutral); ff3/b501 may want
+        // K=3 (more pump redundancy on tanker-saturated boards). =N forces
+        // exactly N patrols (rest tankers), applied AFTER the assigner + the
+        // short-fuel heuristic so the sweep observes the true engine response.
+        // Default: absent = legacy behavior bit-identical.
+        {
+            const char* e = getenv("HEX_K_OVERRIDE");
+            if (e && *e) {
+                int ko = atoi(e);
+                if (ko > 0 && ko <= A) {
+                    K = ko;
+                    RoleAssigner<CoreSimulator>::fillTypes(types, A, K);
+                    printf("[rest] HEX_K_OVERRIDE=%d forced kinds\n", ko);
+                }
+            }
+        }
         // Short-fuel heuristic v2: decide by TOTAL MATCH DEMAND, not a bare
         // F_max cutoff. Non-resetting fuel means each patrol must cover its
         // share of ~1.5 fuel/step (plain 1, road 2) for the WHOLE match from
@@ -772,10 +802,20 @@ int main() {
             // novelty premium remains. Boost wDailyChain from THAT day on,
             // not just the final egDays window (debate consensus Nov-20: the
             // 2-day cliff was a top-3 cause of the proton37 dailyTypes gap).
-            // midDaily=true resumes the SAME profile as the endgame days.
-            bool midDaily = !endgame && egWDaily > 0
-                            && (int)matchMask.count() * 10
-                                   >= bi.map.numChains * 9; // >=90% C1 locked
+             // midDaily=true resumes the SAME profile as the endgame days.
+             // MID_DAILY_EARLY (2026-12-05, W1 short-day lever): W1 bench saw
+             // mid-match daily boost worth +28 total daily types on d747
+             // (307 vs 279) when applied from day 1; the >=90% gate delays it
+             // on boards that unlock C1 slowly (short days unlock later).
+             // =1 lowers the lock threshold to >=70%. Default OFF preserves
+             // the promoted 90% behavior bit-identically.
+             static const int mdEarlyPct = []() {
+                 const char* e = getenv("MID_DAILY_EARLY");
+                 return e ? std::max(51, std::min(90, atoi(e))) : 90;
+             }();
+             bool midDaily = !endgame && egWDaily > 0
+                             && (int)matchMask.count() * 100
+                                    >= bi.map.numChains * mdEarlyPct; // lock gate
             w = wBase;
             if (endgame || midDaily) {
                 if (egWDaily > 0) w.wDailyChain = egWDaily;
@@ -896,6 +936,8 @@ int main() {
         DayInfo day;
         day.steps = (int)steps;
         day.roadState.assign(bi.map.N, RoadState::CLEAR);
+        day.dayIndex = dayDone;
+        day.numDays = bi.numDays;
         // fuel endgame decay (proton37 port): in the final egDays days,
         // scale the fuel penalty down to 0 — leftover fuel has no value
         // once the match is about to end.
@@ -960,14 +1002,26 @@ int main() {
         // accumulate which chains the whole MATCH has collected. Drives the
         // solver's criterion-1 bonus (see SolverBase::matchCollected_).
         static DayInfo prevDayInfo;
+        // P-3 staleness ledger: days since each spot last served by US.
+        static std::vector<int> spotAge;
+        static std::vector<int> spotLastDay;
+        if (spotAge.empty() || (int)spotAge.size() != (int)bi.map.spots.size()) {
+            spotAge.assign(bi.map.spots.size(), 0);
+            spotLastDay.assign(bi.map.spots.size(), -10);
+        }
         if (!prevDayStart.empty() && dayDone > 0) {
             CoreSimulator cs;
             SimResult pr = cs.simulate(bi.map, grid, rules, bi.cfg, prevDayInfo,
                                        prevDayStart, prevDayPlan);
             if (pr.ok) {
                 for (int c = 0; c < 1024; ++c) if (pr.dayChains.test(c)) matchMask.set(c);
+                for (const auto& h : pr.harvest)
+                    if (h.spot >= 0 && h.spot < (int)spotLastDay.size())
+                        spotLastDay[h.spot] = dayDone - 1;
             }
         }
+        for (int si = 0; si < (int)spotAge.size(); ++si)
+            spotAge[si] = dayDone - spotLastDay[si];
         prevDayStart.assign(states.begin(), states.end());
         prevDayPlan = DayPlan{};
         prevDayInfo = day;
@@ -1243,18 +1297,15 @@ int main() {
                 // day ends — prevents the "low-tank dawn" failure mode where a
                 // patrol ends at fuel=8, dawn-harvests, then sits dead all next
                 // day (live day-5 incident: 6/20 types instead of 18).
-                if (dayDone + 1 < bi.numDays) {
-                    DayPlan tail = out;
-                    SupplierTailOptimizer sto;
-                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
-                    sto.cfg = &bi.cfg;
-                    if (sto.apply(day, states, types, rules, tail, cs)
-                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
-                        out = tail;
-                }
-                // research #1: IdleMiner v2 replaces PTH as the tail filler
-                // (stock-aware prize-collecting, up to IDLEM_MAX=8 chained
-                // visits vs PTH's 2). IDLEM_OFF restores legacy PTH.
+                // PIPELINE-ORDER FIX (#10): mine FIRST, THEN supplier tail.
+                // IdleMiner ran after STO previously — mining moved patrols
+                // off their final cells while the tanker was already routed
+                // there for overnight top-up (rendezvous voided).
+                // LIVE A/B (bab n=3): p-fix W1-L2 mean -6.7 => NOT promoted;
+                // default = LEGACY order, PIPE_FIX=1 opts into the reorder.
+                bool pipeFixed = getenv("PIPE_FIX")
+                               && atoi(getenv("PIPE_FIX")) == 1;
+                if (pipeFixed) {
                 if (dayDone + 1 < bi.numDays || true) {
                     bool mined = false;
                     if (getenv("IDLEM_OFF")) {
@@ -1272,6 +1323,44 @@ int main() {
                         logf("day %d idle-miner: extra servings accepted",
                              dayDone);
                 }
+                if (dayDone + 1 < bi.numDays) {
+                    DayPlan tail = out;
+                    SupplierTailOptimizer sto;
+                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
+                    sto.cfg = &bi.cfg;
+                    if (sto.apply(day, states, types, rules, tail, cs)
+                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
+                        out = tail;
+                }
+                } else {
+                // legacy order (STO then IdleMiner) — NOPIPE_FIX A/B arm
+                if (dayDone + 1 < bi.numDays) {
+                    DayPlan tail = out;
+                    SupplierTailOptimizer sto;
+                    sto.ap = apToday; sto.grid = &grid; sto.map = &bi.map;
+                    sto.cfg = &bi.cfg;
+                    if (sto.apply(day, states, types, rules, tail, cs)
+                        && cs.simulate(bi.map, grid, rules, bi.cfg, day, states, tail).ok)
+                        out = tail;
+                }
+                if (dayDone + 1 < bi.numDays || true) {
+                    bool mined = false;
+                    if (getenv("IDLEM_OFF")) {
+                        PatrolTailHarvest pth;
+                        pth.ap = apToday; pth.grid = &grid; pth.map = &bi.map;
+                        pth.cfg = &bi.cfg;
+                        mined = pth.apply(day, states, types, rules, out, cs);
+                    } else {
+                        IdleMiner im;
+                        im.ap = apToday; im.grid = &grid; im.map = &bi.map;
+                        im.cfg = &bi.cfg;
+                        mined = im.apply(day, states, types, rules, out, cs);
+                    }
+                    if (mined)
+                        logf("day %d idle-miner: extra servings accepted",
+                             dayDone);
+                }
+                }
             }
             CoreSimulator cs;
             return cs.simulate(bi.map, grid, rules, bi.cfg, day, states, out).ok;
@@ -1284,6 +1373,7 @@ int main() {
         Schedule sched; sched.clear(A);
         DayEvaluation bestEv;
         DayPlan plan;
+        int efloorDeclinesToday = 0;   // HEX_EFLOOR anchor-rollout counter (telemetry)
         // True lexicographic preference (mirrors BTC criteria): dayChains >
         // portions > roadStops > energy. Used for ALL submit/adopt decisions
         // so weighted-energy drift can never trade chains for portions.
@@ -1297,8 +1387,13 @@ int main() {
             RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
             ra.setFuelPenalty(fpToday);
             ra.setViaTable(viaTbl, viaNS);
+            ra.setRegretDist(regretTbl, viaNS);
             ra.setMatchCollected(matchMask);
+            ra.setSpotAge(spotAge);
             ra.setOpponentForecast(forecast);
+            ra.resetFloorDeclines();
+            sched = ra.greedyRollout(states, day, types);
+            efloorDeclinesToday = ra.floorDeclines();
             double biasToday = (egDays > 0 && bi.numDays - (dayDone + 1) < egDays)
                                ? egBias : 1.0;
             ra.setDayPhaseBias(biasToday);
@@ -1419,10 +1514,83 @@ int main() {
             bs.setMatchCollected(matchMask);
             bs.setOpponentForecast(forecast);
             DayEvaluation ev;
-            Schedule bsched = bs.run(states, day, types, sched, scfg.beamWidth, scfg.beamBranch, tmB, ev);
-            printf("[rest] day %d phases: greedy=%lld,%d,%d beam=%lld,%d,%d(v%d)\n",
-                   dayDone, bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
-                   ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
+            // BEAM_FAT (2026-12-02, live 004df232 forensics): on stock-surplus
+            // boards (total daily stock >> realistic patrol capacity) the
+            // portions-tier is route-bound — a wider beam explores long
+            // harvest chains the greedy misses. Scale width with the stock/
+            // step-budget surplus; leave the default 64 on tight boards.
+            // Env BEAM_FAT=0 disables (A/B arm).
+            int beamW = scfg.beamWidth;
+            int beamB = scfg.beamBranch;
+            {
+                static const bool beamFat = getenv("BEAM_FAT")
+                    ? atoi(getenv("BEAM_FAT")) != 0 : false;
+                if (beamFat) {
+                    long long stockUnits = 0;
+                    for (const auto& s : bi.map.spots) stockUnits += s.maxStock;
+                    long long capacity = 0;
+                    for (int a = 0; a < A; ++a)
+                        if (types[a] == AgentType::PATROL)
+                            capacity += day.steps / 2;   // ~1 serve / 4 steps incl. travel
+                    if (capacity > 0 && stockUnits > capacity * 3 / 2)
+                        beamW = std::max(beamW, 256),
+                        beamB = std::max(beamB, 8);
+                }
+            }
+             // BEAM_MT (2026-12-05, next multicore lever per ledger #1307:
+             // K-parallel-widths beams reusing the SA_MULTITRIAL best-of
+             // pattern; beam destaticize landed 12-02 made instances
+             // independent. K beams of DIFFERENT widths race the same
+             // wall-clock deadline; pick lexicographic best (c2 daily
+             // chains, then c3 portions). Widths: narrow 64 exploits quick,
+             // wide 256 explores long harvest chains (BEAM_FAT's own
+             // finding); on stock-surplus boards a third fat lane joins.
+             // Env BEAM_MT=K (default 1 = legacy single-lane, OFF).
+             static const int beamMt = []() {
+                 const char* e = getenv("BEAM_MT");
+                 return e ? std::max(1, atoi(e)) : 1;
+             }();
+             Schedule bsched;
+             if (beamMt > 1) {
+                 struct BmLane { Schedule s; DayEvaluation ev; bool pat = false; };
+                 std::vector<BmLane> lanes(beamMt);
+                 std::vector<int> laneW(beamMt), laneB(beamMt);
+                 laneW[0] = beamW; laneB[0] = beamB;                  // nominal
+                 laneW[1 % beamMt] = std::max(64, std::min(beamW, 64));
+                 laneB[1 % beamMt] = std::max(4, std::min(beamB, 6));
+                 if (beamMt > 2) {
+                     laneW[2] = 256; laneB[2] = 8;                   // wide lane
+                 }
+                 std::vector<std::thread> th(beamMt - 1);
+                 for (int k = 1; k < beamMt; ++k) {
+                     th[k-1] = std::thread([&, k]() {
+                         BeamSearch<CoreSimulator> bk(bi.map, grid, rules, bi.cfg, *apToday);
+                         bk.weights_ = w;
+                         bk.setFuelPenalty(fpToday);
+                         bk.setViaTable(viaTbl, viaNS);
+                         bk.setMatchCollected(matchMask);
+                         bk.setOpponentForecast(forecast);
+                         lanes[k].s = bk.run(states, day, types, sched,
+                                             laneW[k], laneB[k], tmB, lanes[k].ev);
+                         lanes[k].pat = true;
+                     });
+                 }
+                 {   // lane 0 on the calling thread (keeps rng/type order)
+                     lanes[0].s = bs.run(states, day, types, sched, laneW[0], laneB[0], tmB, lanes[0].ev);
+                     lanes[0].pat = true;
+                 }
+                 for (auto& t : th) t.join();
+                 for (const auto& L : lanes) {
+                     if (L.pat && L.ev.valid && (!ev.valid || lexBetter(L.ev, ev))) {
+                         ev = L.ev; bsched = L.s;
+                     }
+                 }
+             } else {
+                 bsched = bs.run(states, day, types, sched, beamW, beamB, tmB, ev);
+             }
+             printf("[rest] day %d phases: greedy=%lld,%d,%d beam=%lld,%d,%d(v%d)\n",
+                    dayDone, bestEv.energy, (int)bestEv.dayChains.count(), bestEv.portions,
+                    ev.energy, (int)(ev.valid ? ev.dayChains.count() : 0), ev.portions, (int)ev.valid);
             if (ev.valid && (!bestEv.valid || lexBetter(ev, bestEv))) {
                 bestEv = ev; sched = bsched;
                 DayPlan bp; if (finalizeSchedule(sched, bp)) { plan = bp; if (!holdSubmitNow) submitPlan(bp); }
@@ -1467,14 +1635,36 @@ int main() {
                 // (live: SA found 75-80 portion plans, server kept the 41
                 // greedy anchor for 6 of 10 days).
                 DayEvaluation preSA = bestEv;
+                // REPLAN_SPREAD (2026-12-02 Exp B): on stock-surplus boards
+                // (same gate as BEAM_FAT) widen the SA portfolio — more
+                // restarts = more noise-diverse plans racing (P37 runs 16
+                // tomorrow-replans; ours: 3). Cheap: restarts share the time
+                // budget. Env REPLAN_SPREAD=0 off.
+                int saRestarts = scfg.saRestartCount;
+                {
+                    static const bool rsOn = getenv("REPLAN_SPREAD")
+                        ? atoi(getenv("REPLAN_SPREAD")) != 0 : false;
+                    if (rsOn) {
+                        long long stockUnits = 0;
+                        for (const auto& s : bi.map.spots) stockUnits += s.maxStock;
+                        long long capacity = 0;
+                        for (int a = 0; a < A; ++a)
+                            if (types[a] == AgentType::PATROL)
+                                capacity += day.steps / 2;
+                        if (capacity > 0 && stockUnits > capacity * 3 / 2)
+                            saRestarts = std::max(saRestarts, 8);
+                    }
+                }
                 Schedule improved = an.runPortfolio(states, day, types, sched, bestEv,
                                                     saT0, saT1, tmS,
-                                                    scfg.saRestartCount);
+                                                    saRestarts);
                 // adopt the SA result if it is at least as good (guard vs eval drift)
                 RoleAssigner<CoreSimulator> ra(bi.map, grid, rules, bi.cfg, *apToday);
                 ra.setFuelPenalty(fpToday);
                 ra.setViaTable(viaTbl, viaNS);
+            ra.setRegretDist(regretTbl, viaNS);
                 ra.setMatchCollected(matchMask);
+            ra.setSpotAge(spotAge);
                 ra.setOpponentForecast(forecast);
                 DayEvaluation ev2 = ra.evalSchedule(day, states, improved, types, w);
                 printf("[rest] day %d SA result: %lld,%d,%d(v%d) vs pre-SA %lld,%d,%d\n",
@@ -1562,6 +1752,65 @@ int main() {
             }
         }
 
+        // COVERAGE-REPAIR PASS (2026-11-29, P37 solo benchmarks: P37 hits
+        // perfect c2=320 on 3/5 boards while we leak 1-2 chains/day): before
+        // the final submit, check the best schedule's dayChains vs chains
+        // REACHABLE today; force-insert the cheapest missing chain (append
+        // GOTO at a patrol's route tail). Real-sim veto via lexBetter.
+        {
+            RoleAssigner<CoreSimulator> raCov(bi.map, grid, rules, bi.cfg, *apToday);
+            static const bool covRepair = getenv("COV_REPAIR_OFF") == nullptr;
+            if (covRepair && bestEv.valid) {
+                std::vector<int> missing;
+                for (int ch = 0; ch < bi.map.numChains; ++ch) {
+                    if (bestEv.dayChains.test(ch)) continue;
+                    bool reachable = false;
+                    for (const auto& sp : bi.map.spots)
+                        if (sp.chain == ch) { reachable = true; break; }
+                    if (reachable) missing.push_back(ch);
+                }
+                if (!missing.empty()) {
+                    Schedule rep = sched;
+                    bool changed = false;
+                    for (int ch : missing) {
+                        int bestA = -1, bestSi = -1;
+                        for (int a = 0; a < A; ++a) {
+                            if (types[a] != AgentType::PATROL) continue;
+                            if (rep.len[a] + 1 > (int)(sizeof(rep.macro[a])/sizeof(rep.macro[a][0]))) continue;
+                            for (int si = 0; si < (int)bi.map.spots.size(); ++si) {
+                                if (bi.map.spots[si].chain != ch) continue;
+                                rep.macro[a][rep.len[a]] = {MacroKind::GOTO_SPOT, (int16_t)si, -1};
+                                rep.len[a]++;
+                                DayEvaluation rEv = raCov.evalSchedule(day, states, rep, types, w);
+                                bool lands = rEv.valid && rEv.dayChains.test(ch);
+                                rep.len[a]--;
+                                if (lands) { bestA = a; bestSi = si; break; }
+                            }
+                            if (bestA >= 0) break;
+                        }
+                        if (bestA >= 0) {
+                            rep.macro[bestA][rep.len[bestA]] = {MacroKind::GOTO_SPOT, (int16_t)bestSi, -1};
+                            rep.len[bestA]++;
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        DayEvaluation rEv = raCov.evalSchedule(day, states, rep, types, w);
+                        if (rEv.valid && lexBetter(rEv, bestEv)) {
+                            printf("[rest] day %d COV-REPAIR: chains %zu -> %zu (portions %d -> %d)\n",
+                                   dayDone, bestEv.dayChains.count(), rEv.dayChains.count(),
+                                   bestEv.portions, rEv.portions);
+                            sched = rep; bestEv = rEv;
+                            DayPlan gp;
+                            if (finalizeSchedule(sched, gp)) {
+                                plan = gp;
+                                heldNeedsSubmit = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Hold-anchor safety net: if the improve pipeline produced no submit
         // (nothing beat greedy lexicographically), the held plan MUST still
         // go out or a submit-paced venue would never advance the day.
@@ -1578,6 +1827,52 @@ int main() {
         // skip above): an earlier rejected submit stays retryable — the
         // day-gate (server already advanced) still protects against dupes.
         if (daySubmittedOk) submittedDay = dayDone;
+
+        // FLEET-HEALTH TELEMETRY (A7, 2026-12-01 swarm plan step 1):
+        // one JSON line per day with the end-of-day fuel distribution +
+        // tanker trailing idle — the dry-day precursor signal the collapse
+        // forensics (vf5adef6: day-3 min end-fuel=1 → day-4 types=18) needs.
+        // Pure observation: no engine behavior change. Analyzer joins these
+        // with replay.json per-day types to (a) count dry-day frequency,
+        // (b) measure precursor precision before any intervention gate.
+        if (daySubmittedOk) {
+            CoreSimulator csH;
+            SimResult rH = csH.simulate(bi.map, grid, rules, bi.cfg, day, states, plan);
+            if (rH.ok) {
+                int hMin = INT_MAX, hSum = 0, hLt25 = 0, nPat = 0;
+                int tankerTrailingIdle = 0;
+                char dawnBuf[128] = "";
+                int dawnLen = 0;
+                for (int a = 0; a < A; ++a) {
+                    if (types[a] == AgentType::PATROL) {
+                        int f = rH.endStates[a].fuel;
+                        if (f < hMin) hMin = f;
+                        hSum += f;
+                        if (f < 25) ++hLt25;
+                        ++nPat;
+                        dawnLen += snprintf(dawnBuf + dawnLen,
+                                            sizeof(dawnBuf) - dawnLen,
+                                            "%s%d", dawnLen ? "," : "", f);
+                    }
+                }
+                for (int r = 0; r < A; ++r) {
+                    if (types[r] != AgentType::REFUEL) continue;
+                    // trailing idle = contiguous WAIT at plan tail
+                    int idle = 0;
+                    const auto& acts = plan.perAgent[r];
+                    for (int i = (int)acts.size() - 1; i >= 0; --i) {
+                        if (acts[i].kind != Action::WAIT) break;
+                        idle += acts[i].k;
+                    }
+                    tankerTrailingIdle = std::max(tankerTrailingIdle, idle);
+                }
+                logf("{\"ev\":\"fleet_health\",\"day\":%d,\"h_min\":%d,"
+                     "\"h_mean\":%.1f,\"h_lt25\":%d,\"tanker_tail_idle\":%d,"
+                     "\"efloor_declines\":%d,\"dawn_fuel\":[%s]}",
+                     dayDone, hMin, nPat ? (double)hSum / nPat : 0.0,
+                     hLt25, tankerTrailingIdle, efloorDeclinesToday, dawnBuf);
+            }
+        }
 
         // research #6: Park-then-Re-SA — from THIS day's final (parked +
         // tail-mined) plan end-states, sketch tomorrow's schedule with a

@@ -1,0 +1,72 @@
+client.cpp（mainプログラム）の流れとしては以下のとおりです。
+
+
+
+
+client.cpp
+  ↓
+サーバーへ接続
+  ↓
+GET /setting
+  ↓
+試合設定を取得
+  ↓
+PreMatchInfoで設定を読み込み
+  ↓
+POST /agent
+  ↓
+AgentKindを送信
+  ↓
+試合開始待機
+  ↓
+GET /
+  ↓
+試合開始
+  ↓
+Day 0開始
+  ↓
+GET /
+  ↓
+MatchState取得
+  ↓
+DailyInfoで現在状態を読み込み
+  ↓
+Move_jodgment()
+  ↓
+planAllAgentsDayWithSupply()
+  ↓
+各Agentの経路・行動を計画
+  ↓
+ActionEncoder
+  ↓
+API用のaction配列に変換
+  ↓
+totalStepsOf()で消費Stepを確認
+  ↓
+POST /
+  ↓
+行動をサーバーへ送信
+  ↓
+次のDayまで待機
+  ↓
+GET /
+  ↓
+次のDay開始
+  ↓
+GET /
+  ↓
+MatchState取得
+  ↓
+DailyInfo
+  ↓
+アルゴリズム
+  ↓
+ActionEncoder
+  ↓
+POST /
+  ↓
+……
+  ↓
+全Day終了
+  ↓
+MATCH FINISHED

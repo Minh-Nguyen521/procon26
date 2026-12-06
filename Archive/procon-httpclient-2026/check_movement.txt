@@ -1,0 +1,13 @@
+client.cppの動作確認の仕方を説明します。
+
+clientというバイナリファイルがあるのでそれがある場所で
+
+└──╼ $./client <URL> <TOKEN>
+
+を実行してください。
+
+また、client.cppの内容を変更した際は以下のようにコンパイルしてください。
+
+└──╼ $g++ -std=c++17 client.cpp     -Iinclude     -I../proton37-main     -Lbuild     -lCppRestOpenAPIClient     -lcpprest     -lboost_system     -lssl     -lcrypto     -o client
+
+するとバイナリファイルが生成されるので上記のコマンドで実行してください。

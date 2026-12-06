@@ -4104,15 +4104,41 @@ public:
                             int etaTk = tkT + this->ap_->steps(tkCell, dst);
                             if (etaTk + hopeServe > S - 1) graceViable = false;
                         }
-                        if (graceViable) {
-                        // tanker's dawn cell as proxy for its position (old
-                        // worktree has no mid-plan tanker tracker; conservative
-                        // — dawn cell IS its station until first duty books).
+                         if (graceViable) {
+                        // GRACE_LEDGER_POS (2026-12-06, 5-agent A1 finding):
+                        // legacy grace feasibility measured the tanker's ETA
+                        // from its DAWN cell — stale after the first duty, so
+                        // most mid-day pumps were falsely declined (supply-
+                        // starved: tail_idle 1-19 while fleet needed 5+
+                        // refills/day). The duty ledger (tkCellArr/tkFreeArr)
+                        // is in scope and tracks the real position/free-time;
+                        // use it: tanker r serves iff it can ARRIVE by the
+                        // patrol's rendezvous window (same arrive<=mt+1 rule
+                        // as bookMeet). Env GRACE_LEDGER_POS=0 disables.
+                        // PROMOTED 2026-12-06: paired A/B (5 boards x s1000)
+                        // W4-L1 mean +4.4p; canary ff3e79e8 +16d/+31p (the
+                        // board that killed every prior grace variant);
+                        // bab control -10d/-15p (same control profile as the
+                        // TAIL_RESERVE promotion). Old dawn-cell proxy cost
+                        // ~1-1.5 refills/day (supply-starved tanker).
+                        static const bool glPos = []() {
+                            const char* e = getenv("GRACE_LEDGER_POS");
+                            return !e || atoi(e) != 0;   // default ON
+                        }();
                         int tkBest = -1, tkD = INT_MAX;
                         for (int r = 0; r < A; ++r) {
                             if (types[r] != AgentType::REFUEL) continue;
-                            int eta = this->ap_->steps(start[r].cell, dst);
-                            if (eta >= 0 && eta < tkD) { tkD = eta; tkBest = r; }
+                            if (glPos) {
+                                int eta = this->ap_->steps(tkCellArr[r], dst);
+                                if (eta < 0) continue;
+                                int gap = (tkDutyArr[r] > 0) ? 2 : 0;
+                                int arrive = tkFreeArr[r] + eta + gap;
+                                if (arrive > t[a] + d + 1) continue;
+                                if (eta < tkD) { tkD = eta; tkBest = r; }
+                            } else {
+                                int eta = this->ap_->steps(start[r].cell, dst);
+                                if (eta >= 0 && eta < tkD) { tkD = eta; tkBest = r; }
+                            }
                         }
                          // 4 = junction-tender radius: closer MEETs cost the
                          // tanker <=8 steps round trip; also require enough

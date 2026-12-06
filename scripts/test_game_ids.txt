@@ -1468,3 +1468,17 @@ changes needed for the 3 boards.
 # DAWN_BOOK (pre-book dawn-MEET for driest patrol at tomorrow compile, ~50-60
 # LOC) then VIA_CREDIT sweep offline {400,1000,2000,4000}. Sequential, one
 # thing at a time (user rule).
+
+# 2026-12-06 GRACE_LEDGER_POS PROMOTED (5-agent A1 -> fix -> A/B -> promote,
+# same session). Root cause: grace top-up feasibility measured tanker ETA
+# from its DAWN cell while the duty ledger sat in scope — after the first
+# booked duty every mid-day pump was falsely declined (supply-starved
+# tanker: tail_idle 1-19 nightly vs fleet demand 5+ refills/day). Fix:
+# feasibility from tkCellArr/tkFreeArr with bookMeet's arrive<=mt+1 rule.
+# Paired A/B (binary self, GLP=1 vs GLP=0, 5 boards x s1000, seq runner):
+# aa3 +4d/+14p, b501 0d/+8p, bab -10d/-15p (control-style negative, same
+# profile as TAIL_RESERVE control), d747 +2d/+6p, ff3 +16d/+31p (CANARY:
+# the grace-killer board is the biggest winner). W4-L1 mean +4.4p — best
+# verdict since DAWN_SAFE. Default flipped ON, GRACE_LEDGER_POS=0 to A/B.
+# NEXT in queue (sequential per user rule): DAWN_BOOK (pre-book dawn-MEET
+# for driest patrol at tomorrow compile), then VIA_CREDIT sweep.

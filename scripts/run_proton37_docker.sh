@@ -76,7 +76,9 @@ lsof -ti tcp:"$PORT" | xargs kill 2>/dev/null || true
 # account). Without this the proxy defaulted to OUR token and both clients
 # merged into one team on the result board (Nov-22 batch was void).
 if [ -z "${PROXY_TOKEN:-}" ]; then
-  PROXY_TOKEN=$(grep -m1 '^# HEXUDON_TOKEN=' "$HERE/.env" | cut -d= -f2-)
+  # grep exit-1 on no-match would kill the script silently under set -e
+  # (same class as the Windows no-second-token death).
+  PROXY_TOKEN=$(grep -m1 '^# HEXUDON_TOKEN=' "$HERE/.env" | cut -d= -f2- || true)
 fi
 if [ -z "$PROXY_TOKEN" ]; then
   echo "FATAL: no opponent token (set PROXY_TOKEN or uncomment a second HEXUDON_TOKEN in .env)" >&2

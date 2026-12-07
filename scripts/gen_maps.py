@@ -233,6 +233,26 @@ def gen_problem(rng, size=None, fuel_mode=None, edge_case=None, plain_only=False
     }
 
 
+
+# ============================================================
+# OFFICIAL MODE PRESETS (2026-12-07, V1-V3 config table):
+#   easy(V1) medium(V1) hard(V1) very_hard(V1) medium(V3) hard(V3)
+# Fixed axes from the official format spec; random terrain/spot layout.
+MODE_PRESETS = {
+    "easy":      dict(w=32, h=32, days=6,  spd=30, spots=32, agents=7,
+                      brands=None, cap=None, fuel="rich"),
+    "medium":    dict(w=20, h=20, days=7,  spd=45, spots=20, agents=4,
+                      brands=16, cap=4,    fuel="normal"),
+    "hard":      dict(w=26, h=26, days=8,  spd=45, spots=26, agents=5,
+                      brands=24, cap=5,    fuel="normal"),
+    "very_hard": dict(w=32, h=32, days=10, spd=45, spots=32, agents=5,
+                      brands=32, cap=5,    fuel="tight"),
+    "medium_v3": dict(w=24, h=24, days=7, spd=60, spots=24, agents=5,
+                      brands=18, cap=5,    fuel="normal"),
+    "hard_v3":   dict(w=32, h=32, days=8, spd=60, spots=32, agents=7,
+                      brands=26, cap=7,    fuel="normal"),
+}
+
 ECASES = [
     "tiny",
     "huge",
@@ -295,11 +315,72 @@ def connectivity_ok(prob):
     return True
 
 
+
+def gen_problem_mode(rng, mode_cfg, plain_only=False):
+    """Generate a problem matching one OFFICIAL mode preset (V1/V3 table).
+    Random terrain mix + spot layout; fixed dims/days/steps/agents/brands."""
+    W, H = mode_cfg["w"], mode_cfg["h"]
+    days, spd = mode_cfg["days"], mode_cfg["spd"]
+    A, n_spots = mode_cfg["agents"], mode_cfg["spots"]
+    n_brands = mode_cfg["brands"] or max(4, n_spots // 2)
+    cap = mode_cfg["cap"]
+
+    tw = [45, 25, 20, 10]
+    cells = [[rng.choices([0,1,2,3], weights=tw)[0] for _ in range(W)]
+             for _ in range(H)]
+    free = [(r,c) for r in range(H) for c in range(W) if cells[r][c] != 3]
+    rng.shuffle(free)
+
+    spot_pos = free[:n_spots]
+    spots = [{
+        "brand": i % n_brands,
+        "pos": r*W + c,
+        "stocks": cap if cap else rng.randint(1, A),
+    } for i,(r,c) in enumerate(spot_pos)]
+    taken = {r*W+c for r,c in spot_pos}
+
+    starts = []
+    step = max(1, len(free)//(A*3))
+    i0 = 0
+    while len(starts) < A and i0 < len(free):
+        r,c = free[i0]; i0 += step
+        p = r*W+c
+        if p not in taken and p not in starts:
+            starts.append(p)
+    for r in range(H):
+        for c in range(W):
+            p = r*W+c
+            if cells[r][c]!=3 and p not in taken and p not in starts and len(starts)<A:
+                starts.append(p)
+
+    # steps_per_day: [(w+h), 4*(w+h)] — draw high for meaningful days
+    lo, hi = W+H, (W+H)*4
+    daySteps = [rng.randint(lo*2, hi*3//4) for _ in range(days)]
+    total = sum(daySteps)
+    demand = total*3//2
+    fm = mode_cfg["fuel"]
+    if fm == "tight":   fuel = max(demand//(2*A), 20)
+    elif fm == "rich":  fuel = demand
+    else:               fuel = max(demand//A, 30)
+    fuel = min(max(fuel, daySteps[0]), daySteps[0]*3)
+
+    return {
+        "spots": spots, "agentStarts": starts,
+        "fuelLimits": fuel, "daySteps": daySteps,
+        "daySeconds": [spd]*days,
+        "busyThreshold": rng.randint(1,4),
+        "jammedThreshold": rng.randint(3,8),
+        "width": W, "height": H, "cells": cells,
+        "_fuelMode": fm, "_edge": "",
+    }
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=30)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="/tmp/genmaps")
+    ap.add_argument("--mode", default=None,
+                    help="official mode preset: easy|medium|hard|very_hard|medium_v3|hard_v3 (V1/V3 table)")
     ap.add_argument(
         "--plain-spots",
         action="store_true",
@@ -311,7 +392,14 @@ def main():
     made = 0
     i = 0
     while made < args.n:
-        prob = gen_problem(rng, plain_only=args.plain_spots)
+        if args.mode:
+            if args.mode not in MODE_PRESETS:
+                raise SystemExit(f"unknown mode {args.mode}; pick from {list(MODE_PRESETS)}")
+            prob = gen_problem_mode(rng, MODE_PRESETS[args.mode],
+                                    plain_only=args.plain_spots)
+        else:
+            prob = gen_problem(rng, plain_only=args.plain_spots)
+
         i += 1
         if not connectivity_ok(prob):
             continue

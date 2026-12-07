@@ -19,6 +19,7 @@
 #include "solver/simulator_bridge.hpp"
 #include "core/traffic_predictor.hpp"
 #include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <chrono>
 #include <thread>
@@ -472,6 +473,32 @@ int main() {
                 scfg.dailyBudgetMs = atoll(db);
                 printf("[rest] HEX_DAILY_BUDGET_MS=%lld override\n",
                        (long long)scfg.dailyBudgetMs);
+            }
+        }
+        // DAY_SECONDS_SCALING (2026-12-07, V3 config table port): the new
+        // format's per-mode day lengths vary 30-120s (easy 30, medium/hard
+        // 45, V3 medium 60, V3 hard 60, very_hard 45) while the legacy
+        // budget was tuned for 30s practice days. Scale the solve budget
+        // proportionally to the board's OWN median day length so longer
+        // clocks aren't wasted (60s day => ~68s solve: 2s submit-pad plus
+        // proportional compute) and shorter clocks stay safe. Env
+        // DAY_SCALE_BUDGET=0 disables (bit-identical legacy); practice
+        // boards (single-submit) keep the explicit env override above.
+        if (bi.daySeconds.size() > 0
+            && !(getenv("DAY_SCALE_BUDGET")
+                 && atoi(getenv("DAY_SCALE_BUDGET")) == 0)) {
+            double med = 0;
+            std::vector<double> sorted(bi.daySeconds);
+            std::sort(sorted.begin(), sorted.end());
+            med = sorted[sorted.size() / 2];
+            const double LEGACY_REF_S = 30.0;   // budget 40s tuned on this
+            double ratio = med / LEGACY_REF_S;
+            long long scaled = (long long)(scfg.dailyBudgetMs * ratio);
+            if (scaled != scfg.dailyBudgetMs) {
+                printf("[rest] day-length budget scaling: median day %.0fs "
+                       "(ref 30s) -> budget %lldms (was %lldms)\n",
+                       med, scaled, (long long)scfg.dailyBudgetMs);
+                scfg.dailyBudgetMs = scaled;
             }
         }
     }

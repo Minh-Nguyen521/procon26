@@ -15,7 +15,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include <unistd.h>
+#ifdef _WIN32
+#  include <process.h>          // _getpid
+#  include <direct.h>           // _mkdir not needed but standard
+#  define HEX_GETPID() _getpid()
+#else
+#  include <unistd.h>
+#  define HEX_GETPID() getpid()
+#endif
 
 namespace hexudon {
 
@@ -54,6 +61,24 @@ private:
         // us no way to read the response — the cause of the phantom "HTTP 0").
         std::string respFile = tmpPath_("hexresp");
         std::string bodyFile = tmpPath_("hexbody");
+        // Windows cmd.exe quoting (2026-12-07 port): cmd strips DOUBLE
+        // quotes, not single; curl.exe (Win10 1803+) takes the same flags.
+        // The command is still constructed from our own values only.
+#ifdef _WIN32
+        std::string q = "\"";
+        std::string cmd = "curl -s -m 30 -w \"\\n%{http_code}\""
+                          " -H \"Content-Type: application/json\""
+                          " -H \"User-Agent: Mozilla/5.0 (compatible; hexudon-bot/1.0)\"";
+        cmd += " -H \"Authorization: Bearer " + token_ + "\"";
+        if (isPost) {
+            {
+                FILE* bf = fopen(bodyFile.c_str(), "wb");
+                if (bf) { fwrite(body.data(), 1, body.size(), bf); fclose(bf); }
+            }
+            cmd += " -X POST --data-binary @" + bodyFile;
+        }
+        cmd += " " + q + url + q + " > " + q + respFile + q;
+#else
         std::string cmd = "curl -s -m 30 -w '\\n%{http_code}' -H 'Content-Type: application/json'"
                           " -H 'User-Agent: Mozilla/5.0 (compatible; hexudon-bot/1.0)'";
         cmd += " -H 'Authorization: Bearer " + token_ + "'";
@@ -65,6 +90,7 @@ private:
             cmd += " -X POST --data-binary @" + bodyFile;
         }
         cmd += " '" + url + "' > '" + respFile + "'";
+#endif
         int rc = ::system(cmd.c_str());
         (void)rc;
         HttpResponse r;
@@ -85,8 +111,15 @@ private:
 private:
     static std::string tmpPath_(const char* tag) {
         static int seq = 0;
-        char buf[128];
-        snprintf(buf, sizeof buf, "/tmp/hex_%s_%d_%ld", tag, getpid(), (long)(seq++));
+        char buf[160];
+#ifdef _WIN32
+        // %TEMP% (e.g. C:\Users\x\AppData\Local\Temp) — /tmp does not exist.
+        const char* tdir = getenv("TEMP");
+        if (!tdir || !*tdir) tdir = ".";
+        snprintf(buf, sizeof buf, "%s\\hex_%s_%d_%ld", tdir, tag, seq++, (long)HEX_GETPID());
+#else
+        snprintf(buf, sizeof buf, "/tmp/hex_%s_%d_%ld", tag, seq++, (long)HEX_GETPID());
+#endif
         return buf;
     }
     static std::string readFileOrEmpty_(const std::string& p) {

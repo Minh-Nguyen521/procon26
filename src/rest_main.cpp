@@ -251,7 +251,13 @@ std::vector<int> forecastOpponentRoadIdle(RestClient& api, const std::string& ga
 #include <cstdarg>
 
 namespace {
-void mkdirIfNeeded(const char* p) { ::mkdir(p, 0755); }
+void mkdirIfNeeded(const char* p) {
+#ifdef _WIN32
+    _mkdir(p);   // MSVC/MinGW: 1-arg mkdir
+#else
+    ::mkdir(p, 0755);
+#endif
+}
 // DPRP rollout-oracle context (research #3): park-stage rollout scoring of
 // tomorrow via RoleAssigner::greedyRollout — chain count of the rolled-out
 // macro schedule. Namespace-scope so the captureless function pointer and

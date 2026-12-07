@@ -135,7 +135,16 @@ CIDIR="$HERE/Archive/procon-httpclient-2026/client-cpp"
 BIN="$CIDIR/client_linux"
 
 # ---- opponent identity + board reset (identical logic) --------------
-lsof -ti tcp:"$PORT" 2>/dev/null | xargs kill 2>/dev/null || true
+# kill stale proxies on THIS port (portable: lsof or netstat+powershell)
+if command -v lsof >/dev/null 2>&1; then
+  lsof -ti tcp:"$PORT" 2>/dev/null | xargs kill 2>/dev/null || true
+else
+  # Git Bash/Windows: find the LISTENING pid via netstat, kill it.
+  netstat -ano 2>/dev/null | grep -E "TCP.*[:.]$PORT[^0-9]" | grep -i "LISTENING" \
+    | awk '{print $NF}' | sort -u | while read -r stale_pid; do
+      [ -n "$stale_pid" ] && taskkill //PID "$stale_pid" //F >/dev/null 2>&1 || true
+    done
+fi
 if [ -z "${PROXY_TOKEN:-}" ]; then
   PROXY_TOKEN=$(grep -m1 '^# HEXUDON_TOKEN=' "$HERE/.env" | cut -d= -f2-)
 fi
@@ -148,7 +157,9 @@ curl -s -X POST "$HEXUDON_API_BASE/api/game/practice/reset" \
   -d "{\"game_id\":\"$GAME_ID\"}" >/dev/null
 PROXY_START_IN_S="${PROXY_START_IN_S:-5}" \
 PROXY_TOKEN="$PROXY_TOKEN" \
-  python3 "$HERE/scripts/proxy_adapter.py" "$GAME_ID" "$PORT" > "${TEMP:-/tmp}/proxy_$PORT.log" 2>&1 &
+PY=python3
+command -v python3 >/dev/null 2>&1 || PY=python   # Windows Git Bash often has only 'python'
+$PY "$HERE/scripts/proxy_adapter.py" "$GAME_ID" "$PORT" > "${TEMP:-/tmp}/proxy_$PORT.log" 2>&1 &
 sleep 1
 if ! curl -s -m 3 "http://localhost:$PORT/" >/dev/null 2>&1; then
   echo "FATAL: proxy did not start (see proxy_$PORT.log):" >&2

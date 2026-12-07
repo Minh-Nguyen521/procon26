@@ -4153,19 +4153,39 @@ public:
                                  (long long)S / std::max(1, 2 * this->cfg_->F_max);
                              tenderR = std::min(8, 4 + (int)demandRatio / 2);
                          }
-                         if (tkBest >= 0 && tkD <= tenderR && t[a] + d + 1 <= S) {
-                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
-                            fuel[a] = this->cfg_->F_max;
-                            graceBooked = true;
-                            ++graceMeetCnt;
-                            // advance the lazy tanker projection (grace duty)
-                            if (tkCell >= 0) {
-                                int etaTk = tkT + this->ap_->steps(tkCell, dst);
-                                tkCell = dst;
-                                tkT = std::max(etaTk, t[a]) + hopeServe;
-                                ++tkDutyCnt;
+                          if (tkBest >= 0 && tkD <= tenderR && t[a] + d + 1 <= S) {
+                            // GRACE_BOOK_LEDGER (2026-12-06, bab postmortem):
+                            // legacy grace wrote the MEET macro directly and
+                            // advanced ONLY the lazy projection — tkCellArr/
+                            // tkFreeArr stayed stale, so under GLP every
+                            // later grace/crisis check booked against a
+                            // phantom-free tanker (parallel promises, one
+                            // tanker). On bab (1 tanker, lowest F_max, most
+                            // grace triggers) that flooded duties exactly
+                            // like SHIFT_SCHED (verified harmful). Fix:
+                            // book through the duty ledger — bookMeet both
+                            // VALIDATES the window serially and ADVANCES
+                            // tkCellArr/tkFreeArr/tkDutyArr. Env
+                            // GRACE_BOOK_LEDGER=0 restores direct-write (A/B).
+                            static const bool gbl = []() {
+                                const char* e = getenv("GRACE_BOOK_LEDGER");
+                                return !e || atoi(e) != 0;   // default ON
+                            }();
+                            int bookedR = gbl ? bookMeet(dst, t[a] + d) : tkBest;
+                            if (bookedR >= 0) {
+                             sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, best, -1};
+                             fuel[a] = this->cfg_->F_max;
+                             graceBooked = true;
+                             ++graceMeetCnt;
+                             // advance the lazy tanker projection (grace duty)
+                             if (tkCell >= 0) {
+                                 int etaTk = tkT + this->ap_->steps(tkCell, dst);
+                                 tkCell = dst;
+                                 tkT = std::max(etaTk, t[a]) + hopeServe;
+                                 ++tkDutyCnt;
+                             }
                             }
-                        }
+                         }
                         } // graceViable
                     }
                     if (!graceBooked) {

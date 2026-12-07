@@ -66,7 +66,17 @@ int main() {
                         n, first, (int)qoi::perf_cpu_set_linux_probe());
         }
 #else
-        std::printf("[heavy thread] SetThreadIdealProcessor hint applied (tag ran)\n");
+        // Windows: query the ACTUAL assigned ideal processor. Calling with
+        // MAXIMUM_PROCESSORS returns the previous value and resets to the
+        // process default; restore, then report both.
+        DWORD prev = SetThreadIdealProcessor(GetCurrentThread(), MAXIMUM_PROCESSORS);
+        DWORD def  = SetThreadIdealProcessor(GetCurrentThread(), prev);
+        std::printf("[heavy thread] ideal processor=%lu (process default=%lu; "
+                    "want 0 = performance class first, got %s)\n",
+                    (unsigned long)prev, (unsigned long)def,
+                    prev == 0 ? "P-CLASS OK" :
+                    (prev == MAXIMUM_PROCESSORS ? "NO PREFERENCE (tag failed)"
+                                               : "non-zero (still a hint; check Task Manager)"));
 #endif
         heavyReport = 1;
     });
@@ -80,6 +90,12 @@ int main() {
 #if defined(__APPLE__)
         qos_class_t q = qos_class_self();
         std::printf("[light thread] qos=%s (want UTILITY)\n", qosName(q));
+#elif defined(_WIN32)
+        DWORD prev = SetThreadIdealProcessor(GetCurrentThread(), MAXIMUM_PROCESSORS);
+        SetThreadIdealProcessor(GetCurrentThread(), prev);
+        std::printf("[light thread] ideal processor=%lu (round-robin E-class hint%s)\n",
+                    (unsigned long)prev,
+                    prev == 0 ? " — CONFLICT with heavy!" : "");
 #endif
         lightReport = 1;
     });

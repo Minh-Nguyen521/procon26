@@ -63,6 +63,52 @@ inline void setThreadQos(Workload wl) {
         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     }
 }
+#elif defined(__linux__)
+// ---- Linux hybrid topology (2026-12-07): ARM big.LITTLE / Intel hybrid
+// expose per-cpu max frequencies under sysfs; highest = performance
+// cores. sched_setaffinity narrows heavy workers to that set; light
+// workers keep the default mask (scheduler naturally uses idle cores).
+// Homogeneous CPUs -> single freq class -> no-op. No sysfs (container)
+// -> no-op. Nothing to configure.
+#  include <sched.h>
+#  include <unistd.h>
+#  include <cstdio>
+#  include <vector>
+#  include <algorithm>
+#  include <utility>
+enum class Workload { Heavy, Light };
+inline const std::vector<int>& perfCpuSet(){
+    static const std::vector<int> set = [] {
+        std::vector<std::pair<long long,int>> freqs;
+        for (int cpu = 0; cpu < 512; ++cpu) {
+            char path[128];
+            std::snprintf(path, sizeof path,
+                "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+            FILE* f = std::fopen(path, "r");
+            if (!f) break;
+            long long fr = 0;
+            if (std::fscanf(f, "%lld", &fr) == 1 && fr > 0)
+                freqs.push_back({fr, cpu});
+            std::fclose(f);
+        }
+        std::vector<int> out;
+        if (freqs.empty()) return out;
+        long long best = 0;
+        for (auto& p : freqs) best = std::max(best, p.first);
+        for (auto& p : freqs)
+            if (p.first * 100 >= best * 80) out.push_back(p.second);
+        return out;
+    }();
+    return set;
+}
+inline void setThreadQos(Workload wl) {
+    if (wl == Workload::Light) return;   // default mask: scheduler's call
+    const auto& perf = perfCpuSet();
+    if (perf.empty()) return;           // homogeneous/container: no-op
+    cpu_set_t cs; CPU_ZERO(&cs);
+    for (int c : perf) CPU_SET(c, &cs);
+    sched_setaffinity(0, sizeof(cs), &cs);   // failure = silent no-op
+}
 #elif defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>

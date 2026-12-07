@@ -66,10 +66,14 @@ core_count() {
 docker_path_convert() {  # make a host path docker-volume friendly
   local p="$1"
   if [ "$PLATFORM" = "win" ]; then
-    # Git Bash: /c/foo -> C:\foo (docker desktop accepts both, but be safe)
-    if [ "${p:0:2}" = "/" ] && [ "${p:2:1}" = "/" ]; then
-      local drive="${p:1:1}"
-      echo "${drive^^}:${p:3}"
+    # Git Bash mounts drives as /e/... or /e/... — Docker Desktop needs
+    # E:\... (or //e/...). Handle /<drive>/... of ANY single-letter drive.
+    if [[ "$p" =~ ^/([a-zA-Z])/([^/].*)$ ]]; then
+      local drive="${BASH_REMATCH[1]}"
+      local rest="${BASH_REMATCH[2]}"
+      # MSYS may also translate args that look like paths when passed to
+      # docker.exe; use the Windows form which never trips MSYS arg mangling.
+      echo "${drive^^}:\\${rest//\//\\}"
     else
       echo "$p"
     fi
@@ -209,7 +213,13 @@ stale_lock_check() {
 ARCHIVE_VOL="$(docker_path_convert "$HERE/Archive")"
 if [ ! -x "$BIN" ]; then
   if acquire_build_lock; then
-    if [ ! -x "$BIN" ]; then
+# Disable MSYS path auto-conversion of docker arguments (Git Bash turns
+# "E:\foo:/ar" into nonsense); the converted Windows path form is already
+# correct as-is.
+export MSYS_NO_PATHCONV=1
+export MSYS2_ARG_CONV_EXCL="*"
+
+if [ ! -x "$BIN" ]; then
       docker run --rm -v "$ARCHIVE_VOL:/ar" ubuntu:24.04 bash -c "
         apt-get update -qq >/dev/null && apt-get install -y -qq g++ cmake libcpprest-dev libssl-dev >/dev/null &&
         cd /ar/procon-httpclient-2026/client-cpp &&

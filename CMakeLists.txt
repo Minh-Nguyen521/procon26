@@ -83,6 +83,8 @@ target_include_directories(bench_ab PRIVATE src)
 target_include_directories(bench_traffic PRIVATE src)
 target_include_directories(cover_bound PRIVATE src)
 target_include_directories(score_replay PRIVATE src)
+add_executable(qoi_verify src/tools/qoi_verify.cpp)
+target_include_directories(qoi_verify PRIVATE src)
 
 enable_testing()
 add_test(NAME stage1 COMMAND test_stage1)

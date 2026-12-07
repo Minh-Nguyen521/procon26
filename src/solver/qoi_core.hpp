@@ -134,6 +134,9 @@ inline int performance_core_count() {
                         : (int)perf.size();
 }
 
+// verification helper (qoi_verify.cpp): expose the discovered P-set size
+inline int perf_cpu_set_linux_probe() { return (int)perf_cpu_set().size(); }
+
 #elif defined(_WIN32)
 
 inline void tag_this_thread(Workload wl) {

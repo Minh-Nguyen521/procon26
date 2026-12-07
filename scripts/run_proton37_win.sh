@@ -130,6 +130,30 @@ if [ -z "${PROCON_THREADS:-}" ]; then
 fi
 export PROCON_THREADS
 
+# Clear preflight errors instead of dying silently under set -e —
+# Windows users hit this when .env (gitignored, holds tokens) or python
+# is missing on a fresh clone.
+if [ ! -f "$HERE/.env" ]; then
+  echo "============================================================" >&2
+  echo "FATAL: $HERE/.env not found." >&2
+  echo ".env holds HEXUDON_API_BASE / HEXUDON_TOKEN and is GITIGNORED" >&2
+  echo "(never committed). Copy it from the Mac worktree or create:" >&2
+  echo "  HEXUDON_API_BASE=https://hexudon.hairbui76.id.vn" >&2
+  echo "  HEXUDON_TOKEN=<your-team-jwt>" >&2
+  echo "  # HEXUDON_TOKEN=<second-account-jwt>  (proxy opponent role)" >&2
+  echo "============================================================" >&2
+  exit 1
+fi
+grep -q '^HEXUDON_TOKEN=..*' "$HERE/.env" || {
+  echo "FATAL: .env has no HEXUDON_TOKEN value" >&2; exit 1; }
+if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then
+  echo "============================================================" >&2
+  echo "FATAL: python not found on PATH." >&2
+  echo "Install (PowerShell):  winget install -e --id Python.Python.3.12" >&2
+  echo "then REOPEN the terminal and retry." >&2
+  echo "============================================================" >&2
+  exit 1
+fi
 set -a; source "$HERE/.env"; set +a
 CIDIR="$HERE/Archive/procon-httpclient-2026/client-cpp"
 BIN="$CIDIR/client_linux"

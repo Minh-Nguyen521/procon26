@@ -263,6 +263,11 @@ struct DPRPCtx {
 } // namespace
 
 int main() {
+    // Main thread's default state = LIGHT (REST poll loop, HTTP waits,
+    // telemetry): let the scheduler run it on E-cores whenever the
+    // solver workers occupy the P-cores. Solver bursts re-tag this
+    // thread Heavy via qoi::tag_this_thread at their boundaries.
+    qoi::tag_this_thread(qoi::Workload::Light);
     const Env& env = Env::instance();
     std::string base = env.get("HEXUDON_API_BASE", "https://hexudon.hairbui76.id.vn");
     std::string token = env.get("HEXUDON_TOKEN");
@@ -1561,10 +1566,14 @@ int main() {
                  if (beamMt > 2) {
                      laneW[2] = 256; laneB[2] = 8;                   // wide lane
                  }
-                 std::vector<std::thread> th(beamMt - 1);
-                 for (int k = 1; k < beamMt; ++k) {
-                     th[k-1] = std::thread([&, k]() {
-                         BeamSearch<CoreSimulator> bk(bi.map, grid, rules, bi.cfg, *apToday);
+                  std::vector<std::thread> th(beamMt - 1);
+                  for (int k = 1; k < beamMt; ++k) {
+                      th[k-1] = std::thread([&, k]() {
+                          // beam lane = solver compute -> P-cores (all
+                          // platforms, qoi_core: mac QoS / linux affinity /
+                          // windows ideal-processor hint)
+                          qoi::tag_this_thread(qoi::Workload::Heavy);
+                          BeamSearch<CoreSimulator> bk(bi.map, grid, rules, bi.cfg, *apToday);
                          bk.weights_ = w;
                          bk.setFuelPenalty(fpToday);
                          bk.setViaTable(viaTbl, viaNS);

@@ -5,6 +5,7 @@
 #pragma once
 #include "hex_graph.hpp"
 #include "simulator_bridge.hpp"
+#include "qoi_core.hpp"
 #include "../core/rng.hpp"
 #include "../core/config.hpp"
 #include "../core/hexgrid.hpp"
@@ -3540,7 +3541,16 @@ public:
                     if ((int)spots.size() <= this->VIA_MAX_SPOTS)
                         for (int k = 0; k < (int)spots.size(); ++k)
                             if (spots[k].cell == cell[a]) { curSpot = k; break; }
-                     gain += 400LL * this->viaCount(curSpot, si);
+                     // VIA_CREDIT (A3 density research 2026-12-07): the flat
+                     // 400 pass-through credit was never swept; drive-by
+                     // share is only ~9% of harvests vs winner-78's central-
+                     // band chaining. Route-conditioned (credits only spots
+                     // ON the chosen path), so it lacks CLUSTER_PULL's
+                     // local-minima failure mode. Env VIA_CREDIT default
+                     // 400 = bit-identical legacy; sweep 1000/2000/4000.
+                     static const long long viaCredit = getenv("VIA_CREDIT")
+                         ? atoll(getenv("VIA_CREDIT")) : 400LL;
+                     gain += viaCredit * this->viaCount(curSpot, si);
                      // T4 REGEN_BONUS: spot bị thu hôm nay bởi agent khác vẫn
                      // còn tiềm năng — mỗi unit hồi sau ~70 steps cho agent
                      // KHÁC, nên GOTO một spot vừa bị claim khi tôi đến muộn
@@ -5088,6 +5098,9 @@ struct Annealer : SolverBase<SimT> {
                            pmetaPoolShutdown();
                            for (int t = 0; t < nWorkers; ++t) {
                                pool->workers.emplace_back([pool]() {
+                                   // PMETA proposal pool = pure SA mutation
+                                   // scoring (compute product) -> P-cores
+                                   qoi::tag_this_thread(qoi::Workload::Heavy);
                                    std::unique_lock<std::mutex> lk(pool->mu);
                                    for (;;) {
                                        pool->cvWork.wait(lk, [&] {
@@ -5294,14 +5307,16 @@ struct Annealer : SolverBase<SimT> {
                 for (int t = 1; t < mtK; ++t)
                     th.emplace_back([this, &start, &day, &types, &best, &bestEv,
                                      t0, t1, &tm, &res, &snaps, &restarts, t]() {
-#ifdef __APPLE__
-                        // QoS steering (M2 4P+4E): SA trials are the compute
-                        // product — demand P-cores. Without this, CLPC splits
-                        // the K workers evenly across P+E and trials land on
+                        // QoS steering via qoi_core (2026-12-07 portable):
+                        // was Apple-only; now also Linux hybrid affinity
+                        // (sched_setaffinity on high-max_freq cpus) and
+                        // Windows hybrid hint (SetThreadIdealProcessor).
+                        // SA trials are the compute product — demand
+                        // P-cores. Without this, CLPC/scheduler split the
+                        // K workers evenly across P+E and trials land on
                         // E-cores at ~1/3 throughput, exploding best-of-K
-                        // variance (measured K=8: 426/382/350).
-                        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
+                        // variance (measured M2 K=8: 426/382/350).
+                        qoi::tag_this_thread(qoi::Workload::Heavy);
                         DayEvaluation ev0 = bestEv;
                         Schedule got = snaps[t].runPortfolio(
                             start, day, types, best, ev0, t0, t1, tm, restarts);
@@ -5313,17 +5328,13 @@ struct Annealer : SolverBase<SimT> {
                 // state (asan: stale worker reading pmr[] of a prior round).
                 bool seqSave = this->seqForce_;
                 this->seqForce_ = true;
-#ifdef __APPLE__
                 // owner trial also deserves a P-core while annealing
-                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
+                qoi::tag_this_thread(qoi::Workload::Heavy);
                 DayEvaluation ev0 = bestEv;
                 Schedule got = this->runPortfolioInner(start, day, types, best,
                                                        ev0, t0, t1, tm, restarts);
-#ifdef __APPLE__
-                // back to default for the REST/network phases after SA burst
-                pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
-#endif
+                // back to LIGHT for the REST/network phases after SA burst
+                qoi::tag_this_thread(qoi::Workload::Light);
                 this->seqForce_ = seqSave;
                 res[0] = {got, ev0, ev0.valid};
                 for (auto& x : th) x.join();
@@ -5907,7 +5918,11 @@ private:
                 };
                 for (int t = 0; t < std::min((unsigned)(pmetaB - 1),
                         std::thread::hardware_concurrency()); ++t)
-                    ppool.emplace_back(worker, t + 1);
+                    ppool.emplace_back([&, t]() {
+                        // K-parallel PMETA proposals = Heavy (P-cores)
+                        qoi::tag_this_thread(qoi::Workload::Heavy);
+                        worker(t + 1);
+                    });
                 Xoshiro256 ownerRng(0x9e3779b97f4a7c15ULL
                                     ^ (base * 0x100000001b3ULL));
                 proposeOne(pmeta[0], ownerRng);

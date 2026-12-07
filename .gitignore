@@ -31,3 +31,9 @@ Archive/Procon37_Kyogi/main/
 # secrets
 scripts/.env.h2h
 scripts/.env
+
+# procon-httpclient-2026: source + docs only; skip build artifacts/binaries
+Archive/procon-httpclient-2026/.git/
+Archive/procon-httpclient-2026/client-cpp/client
+Archive/procon-httpclient-2026/client-cpp/client_linux*
+Archive/procon-httpclient-2026/client-cpp/build-lnx/

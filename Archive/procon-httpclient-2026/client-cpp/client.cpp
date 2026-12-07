@@ -6,6 +6,7 @@
 #include <string>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 
 #include "CppRestOpenAPIClient/api/Class1Api.h"
 #include "CppRestOpenAPIClient/api/Class2Api.h"
@@ -227,8 +228,51 @@ int main(int argc, char *argv[])
         std::cout
             << "Usage: " << argv[0] << " [BASE_URL] [TOKEN]" << std::endl
             << "  BASE_URL / TOKEN は環境変数 PROCON_URL / PROCON_TOKEN でも指定できます。" << std::endl
-            << "  既定値: " << DEFAULT_BASE_URL << std::endl;
+            << "  既定値: " << DEFAULT_BASE_URL << std::endl
+            << std::endl
+            << "複数同時実行 (multi-instance) オプション:" << std::endl
+            << "  PROCON_INSTANCE_TAG=NAME  stdout/stderr を pcon-NAME.log に分離" << std::endl
+            << "  PROCON_THREADS=N          このインスタンスのスレッド数上限" << std::endl
+            << "                          (PLAN_THREADS より優先。K 実行時は cores/K 目安)" << std::endl;
         return 0;
+    }
+
+    // ========================================================
+    // 2026-12-07 MULTI-INSTANCE SUPPORT
+    // 同一マシンで複数クライアントを同時実行できるようにする拡張。
+    //
+    //  1) PROCON_INSTANCE_TAG=NAME
+    //     stdout/stderr をカレントディレクトリの pcon-NAME.log に
+    //     リダイレクトする(インスタンスごとに別ファイル → 出力の
+    //     混在が起きない。起動側は `tail -f pcon-NAME.log` で監視)。
+    //
+    //  2) PROCON_THREADS=N
+    //     このインスタンスだけのスレッド数上限(PLAN_THREADS より優先)。
+    //     K 個同時実行するときは 合計スレッド数 <= 論理コア数 に
+    //     配分すること(例: M2 8コアで 4 実行なら PROCON_THREADS=2)。
+    //
+    // 安全性: プラン状態はすべて thread_local(プロセスローカル)で
+    // 共有ファイルへの書き込みは行わないため、プロセスを分ければ
+    // 競合は原理的に発生しない。サーバー側は TOKEN ごとに独立した
+    // チームとして扱われる(token=盤面インスタンスの分離)。
+    // ========================================================
+    std::string instanceTag;
+    if (const char *t = std::getenv("PROCON_INSTANCE_TAG"))
+        if (*t) instanceTag = t;
+
+    std::streambuf *savedCout = nullptr, *savedCerr = nullptr;
+    std::ofstream teeFile;
+    if (!instanceTag.empty())
+    {
+        std::string fname = "pcon-" + instanceTag + ".log";
+        teeFile.open(fname, std::ios::app);
+        if (teeFile.is_open())
+        {
+            savedCout = std::cout.rdbuf();
+            savedCerr = std::cerr.rdbuf();
+            std::cout.rdbuf(teeFile.rdbuf());
+            std::cerr.rdbuf(teeFile.rdbuf());
+        }
     }
 
     const std::string baseUrl =

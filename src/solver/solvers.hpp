@@ -3123,6 +3123,70 @@ public:
             tkFreeArr[r] = 0;
             tkDutyArr[r] = 0;
         }
+        // DAWN_BOOK (2026-12-07, A2 design; dry-dawn prophylaxis at the
+        // ROOT): fleet telemetry showed 23% of dawns open with a patrol at
+        // <=5 fuel on ALL 5 boards — same agent recidivist — while the
+        // tanker idles (tail_idle 8-30). All existing mechanisms treat the
+        // AFTERMATH; DAWN_BOOK primes the duty ledger AT ROLLOUT START:
+        // the driest patrol (fuel < THETA) gets the tanker's FIRST duty
+        // pre-booked at its dawn cell at t=0..1 — pump-first, nothing
+        // between patrol and pump (pump-barrier law respected). Later
+        // bookMeet calls serialize AFTER it (ledger-consistent, GBM law).
+        // Distinct from washed EARLY_BOOK (reshuffled same-day mid-plan
+        // meets, competed with greedy) and harmful HOPELESS_MEET (blocked
+        // legs): DAWN_BOOK adds ONE dawn-anchored duty and lets greedy plan
+        // around it. Env DAWN_BOOK=1 opts in; DAWN_BOOK_THETA (default 25),
+        // DAWN_BOOK_MAX (default 2 duties max).
+        static const bool dawnBook = []() {
+            const char* e = getenv("DAWN_BOOK");
+            return e && atoi(e) == 1;
+        }();
+        static const int dbTheta = getenv("DAWN_BOOK_THETA")
+            ? std::max(1, atoi(getenv("DAWN_BOOK_THETA"))) : 25;
+        static const int dbMax = getenv("DAWN_BOOK_MAX")
+            ? std::max(1, std::min(MAX_AGENTS, atoi(getenv("DAWN_BOOK_MAX")))) : 2;
+        int dawnBooks = 0;
+        int dawnEta[MAX_AGENTS]; bool dawnBookA[MAX_AGENTS]{};
+        for (int x = 0; x < MAX_AGENTS; ++x) dawnEta[x] = -1;
+        if (dawnBook) {
+            // collect driest-first patrols below theta
+            int order[MAX_AGENTS]; int nOrd = 0;
+            for (int a = 0; a < A && nOrd < MAX_AGENTS; ++a) {
+                if (types[a] != AgentType::PATROL) continue;
+                if (start[a].fuel < dbTheta) order[nOrd++] = a;
+            }
+            // insertion sort by fuel ascending (tiny n)
+            for (int i = 1; i < nOrd; ++i) {
+                int v = order[i], j = i - 1;
+                while (j >= 0 && start[order[j]].fuel > start[v].fuel) {
+                    order[j + 1] = order[j]; --j;
+                }
+                order[j + 1] = v;
+            }
+            for (int i = 0; i < nOrd && dawnBooks < dbMax; ++i) {
+                int a = order[i];
+                // manual bookMeet-equivalent (lambda defined below; use
+                // direct ledger write to avoid ordering with lambda decl)
+                int bestR = -1, bestFin = INT_MAX;
+                for (int r = 0; r < A; ++r) {
+                    if (types[r] != AgentType::REFUEL) continue;
+                    int eta = this->ap_->steps(tkCellArr[r], start[a].cell);
+                    if (eta < 0) continue;
+                    int fin = std::max(eta, 0) + 1;
+                    if (fin <= S && fin < bestFin) { bestFin = fin; bestR = r; }
+                }
+                if (bestR < 0) continue;
+                // remember meet step so the PATROL side emits its WAIT+MEET
+                // macro at dawn (the patrol is AT the rendezvous cell: t=0,
+                // 0-step meet; tanker arrives eta -> idle overlap)
+                dawnEta[a] = std::max(bestFin - 1, 0);
+                dawnBookA[a] = true;
+                tkCellArr[bestR] = start[a].cell;
+                tkFreeArr[bestR] = bestFin;
+                ++tkDutyArr[bestR];
+                ++dawnBooks;
+            }
+        }
         // Best tanker (by finish time, tie-break fewer duties) for a
         // rendezvous at cell mc that must overlap the patrol's idle step
         // ending at mt+1. Books the winner and returns its index, or -1 if
@@ -3184,6 +3248,20 @@ public:
         // picks; SEEN_GAIN env still overrides for A/B.
         static const long long seenGain = getenv("SEEN_GAIN")
             ? atoll(getenv("SEEN_GAIN")) : 5000;
+        // DAWN_BOOK patrol-side emission: a dawn-booked patrol leads its
+        // day with the MEET macro (rendezvous at its own dawn cell) and
+        // starts the day with a full tank — the greedy then plans the
+        // whole day from the refueled state. Macro spot field = any spot
+        // whose cell matches the rendezvous (-1 cell override carries the
+        // cell); use spot 0 with explicit cell to satisfy the struct.
+        int dbMeetSpot = (int)spots.empty() ? 0 : 0;
+        for (int a = 0; a < A; ++a) {
+            if (!dawnBookA[a]) continue;
+            sched.macro[a][sched.len[a]++] =
+                {MacroKind::MEET_REFUEL, dbMeetSpot, cell[a]};
+            fuel[a] = this->cfg_->F_max;
+            t[a] = dawnEta[a] > 0 ? dawnEta[a] : 1;
+        }
         bool progress = true;
         while (progress) {
             if (anchorTm && anchorTm->shouldStop()) {

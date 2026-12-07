@@ -1498,3 +1498,14 @@ changes needed for the 3 boards.
 # Combined GLP+GBM vs pre-session af51f30: ~+23d/+55p average per pair.
 # Default ON (GRACE_BOOK_LEDGER=0 to A/B). Both commits pushed to
 # prod-merge and merged to main (bea69e3).
+
+# 2026-12-07 DAWN_BOOK WASH -> default OFF. Design (A2): prime the greedy
+# duty ledger at rollout start with a dawn-MEET for the driest patrol
+# (<THETA=25 fuel, max 2 duties). Paired A/B (5 boards x s1000):
+# aa3 +4/+11, b501 -13/-24, bab 0/+1, d747 -2/-4, ff3 +8/+6 -> W3-L2
+# mean -1.0p. Post-mortem hypothesis: after GRACE_LEDGER_POS+GBM the
+# crisis/proactive machinery already serves dry-dawn patrols early
+# (same root as HOPELESS_MEET lesson — the fix landed FIRST made the
+# prophylactic addendum redundant); the locked dawn duty instead taxes
+# boards where mid-day flexibility matters (b501). Code kept env-gated
+# DAWN_BOOK=1 for future deficit-board variants; default OFF.

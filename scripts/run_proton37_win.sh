@@ -168,10 +168,19 @@ if command -v lsof >/dev/null 2>&1; then
   lsof -ti tcp:"$PORT" 2>/dev/null | xargs kill 2>/dev/null || true
 else
   # Git Bash/Windows: find the LISTENING pid via netstat, kill it.
-  netstat -ano 2>/dev/null | grep -E "TCP.*[:.]$PORT[^0-9]" | grep -i "LISTENING" \
-    | awk '{print $NF}' | sort -u | while read -r stale_pid; do
-      [ -n "$stale_pid" ] && taskkill //PID "$stale_pid" //F >/dev/null 2>&1 || true
+  # LAST-STAGE WHILE-READ TRAP: a trailing `while read` at the END of a
+  # pipeline returns read's nonzero status when input is EMPTY (no stale
+  # listener found) — under set -euo pipefail that killed the script
+  # SILENTLY right after the instance banner (diagnosed via bash -x on
+  # Windows: netstat|grep LISTENING matched nothing, read exit 1, death,
+  # zero output). Collect PIDs into a var first; loop separately.
+  STALE_PIDS="$(netstat -ano 2>/dev/null | grep -E "TCP.*[:.]$PORT[^0-9]" | grep -i "LISTENING" \
+    | awk '{print $NF}' | sort -u || true)"
+  if [ -n "$STALE_PIDS" ]; then
+    for stale_pid in $STALE_PIDS; do
+      taskkill //PID "$stale_pid" //F >/dev/null 2>&1 || true
     done
+  fi
 fi
 if [ -z "${PROXY_TOKEN:-}" ]; then
   # NOTE: grep exits 1 on no-match -> under set -e this pipeline killed the

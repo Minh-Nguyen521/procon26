@@ -1498,3 +1498,16 @@ changes needed for the 3 boards.
 # Combined GLP+GBM vs pre-session af51f30: ~+23d/+55p average per pair.
 # Default ON (GRACE_BOOK_LEDGER=0 to A/B). Both commits pushed to
 # prod-merge and merged to main (bea69e3).
+
+# 2026-12-07 GPU-METAL PROTOTYPE VERDICT (gpu-metal branch): kernel v2
+# bit-accurate vs CPU fastEval (0 mismatches at N=2048/8192/32768/131072)
+# but NEVER faster: 0.25x@2k, 0.43x@8k, 0.88x@32k, 0.41x@131k (Apple M2
+# 10-core, Metal 3). Bottleneck: each macro replay random-accesses the
+# 2MB APSP int16 tables per step (memory-bound, irregular) — GPU cores
+# idle on latency, CPU 3.2GHz+NEON prefetch wins; large N thrash. The
+# 2MB tables x2 resident per dispatch also dominate transfer cost.
+# Combined with ledger's compute-saturation verdicts (SA_MS/BEAM_MS/
+# restarts bought 0), GPU acceleration is CLOSED as a direction: the
+# engine's remaining gap vs P37 is strategic (representation), not FLOPs.
+# Artifacts kept: src/solver/metal_fast_eval.metal (kernel),
+# tools/bench_metal.mm + metallib (reproducible harness).

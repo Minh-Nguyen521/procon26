@@ -3317,7 +3317,7 @@ public:
                  if (!pmOff && !metToday && hasRefueler(types, A)
                      && fuel[a] * 3 < this->cfg_->F_max
                      && sched.len[a] < MAX_MACRO && !done[a]) {
-                      int near = -1; long long nrCost = LLONG_MAX;
+                      int nearSpot = -1; long long nrCost = LLONG_MAX;
                       for (int si = 0; si < (int)spots.size(); ++si) {
                           int dst = spots[si].cell;
                           int d = this->ap_->steps(cell[a], dst);
@@ -3333,17 +3333,17 @@ public:
                               if (eta >= 0) tc = std::min(tc, (long long)eta);
                           }
                           long long cost = std::max<long long>(d, tc);
-                          if (cost < nrCost) { nrCost = cost; near = si; }
+                          if (cost < nrCost) { nrCost = cost; nearSpot = si; }
                       }
                       int bookedR = -1;
-                      if (near >= 0)
-                          bookedR = bookMeet(spots[near].cell, t[a]
-                                             + this->ap_->steps(cell[a], spots[near].cell));
-                      if (near >= 0 && bookedR >= 0) {
-                          int nd = this->ap_->steps(cell[a], spots[near].cell);
-                          sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
+                      if (nearSpot >= 0)
+                          bookedR = bookMeet(spots[nearSpot].cell, t[a]
+                                             + this->ap_->steps(cell[a], spots[nearSpot].cell));
+                      if (nearSpot >= 0 && bookedR >= 0) {
+                          int nd = this->ap_->steps(cell[a], spots[nearSpot].cell);
+                          sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, nearSpot, -1};
                           t[a] += nd + 1;
-                          cell[a] = spots[near].cell;
+                          cell[a] = spots[nearSpot].cell;
                           fuel[a] = this->cfg_->F_max;
                           progress = true;
                           continue; // re-enter the greedy loop with a full tank
@@ -3604,7 +3604,7 @@ public:
                          if (clPull > 0 && this->regretNS_ > 0
                              && (int)spots.size() <= this->VIA_MAX_SPOTS
                              && unionChains.count() >= (size_t)nChainsTotal) {
-                             int near = 0;
+                             int nearSpot = 0;
                              for (int sj = 0; sj < (int)spots.size(); ++sj) {
                                  if (sj == si) continue;
                                  if (claimed.test(sj)) continue;
@@ -3612,9 +3612,9 @@ public:
                                  if (claimedBy[a].test(sj)) continue;
                                  int dd = this->regretD(si, sj);
                                  if (dd < 0 || dd > clR) continue;
-                                 ++near;
+                                 ++nearSpot;
                              }
-                             gain += (long long)clPull * near;
+                             gain += (long long)clPull * nearSpot;
                          }
                      }
                      // REGRET-2 (A3 spec): candidates whose NEIGHBORHOOD
@@ -3683,7 +3683,7 @@ public:
                         // rendezvous cost (worst of patrol/tanker leg) —
                         // then BOOKED through the duty ledger so the tanker
                         // model matches compile Phase-2 exactly.
-                        int near = -1; long long nrCost = LLONG_MAX;
+                        int nearSpot = -1; long long nrCost = LLONG_MAX;
                         for (int si = 0; si < (int)spots.size(); ++si) {
                             int dst = spots[si].cell;
                             int d = this->ap_->steps(cell[a], dst);
@@ -3697,18 +3697,18 @@ public:
                                 if (eta >= 0) tc = std::min(tc, (long long)eta);
                             }
                             long long cost = std::max<long long>(d, tc);
-                            if (cost < nrCost) { nrCost = cost; near = si; }
+                            if (cost < nrCost) { nrCost = cost; nearSpot = si; }
                         }
-                        int bookedR = (near >= 0)
-                            ? bookMeet(spots[near].cell,
-                                       t[a] + this->ap_->steps(cell[a], spots[near].cell))
+                        int bookedR = (nearSpot >= 0)
+                            ? bookMeet(spots[nearSpot].cell,
+                                       t[a] + this->ap_->steps(cell[a], spots[nearSpot].cell))
                             : -1;
-                        int nd = (near >= 0)
-                            ? this->ap_->steps(cell[a], spots[near].cell) : -1;
-                        if (near >= 0 && bookedR >= 0) {
-                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, near, -1};
+                        int nd = (nearSpot >= 0)
+                            ? this->ap_->steps(cell[a], spots[nearSpot].cell) : -1;
+                        if (nearSpot >= 0 && bookedR >= 0) {
+                            sched.macro[a][sched.len[a]++] = {MacroKind::MEET_REFUEL, nearSpot, -1};
                             t[a] += nd + 1;
-                            cell[a] = spots[near].cell;
+                            cell[a] = spots[nearSpot].cell;
                             fuel[a] = this->cfg_->F_max;
                             credit[a] += 1;
                             progress = true;
@@ -3724,7 +3724,7 @@ public:
                         // Strictly better than freezing: the agent was worth 0
                         // types today; any refilled remainder is pure upside.
                         // Env: FUEL_CRAWL=0 disables (A/B gate).
-                        if (near < 0 && sched.len[a] < MAX_MACRO - 1
+                        if (nearSpot < 0 && sched.len[a] < MAX_MACRO - 1
                             && !(getenv("FUEL_CRAWL")
                                  && atoi(getenv("FUEL_CRAWL")) == 0)) {
                             int rc = -1, rd = INT_MAX;
@@ -3765,7 +3765,7 @@ public:
                     // HEX_CAMP_SPOT v2 (ported from f3569d7 working tree;
                     // W3-forensics: 974 mid-day suspect idle blocks, ours
                     // parks whole half-days at high fuel while P37 rotates
-                    // rest near due spots). Patrol about to be marked done
+                    // rest nearSpot due spots). Patrol about to be marked done
                     // with a half-full-plus tank and a chunk of day left:
                     // walk to the reachable spot whose regen cooldown elapses
                     // SOONEST and camp there, harvesting the moment stock
@@ -3827,7 +3827,7 @@ public:
                     done[a] = true;
                     // PARK-BY-SPOT (d7471f1d route-mining forensics: our
                     // agents parked at dawn cells for whole days 4-6 while
-                    // P37 rotated rest near due spots; every spot of ours
+                    // P37 rotated rest nearSpot due spots; every spot of ours
                     // waited 4-6 days vs P37's <=3). With steps and fuel
                     // left, walk to the FARTHEST-spread spot the agent can
                     // still afford — tomorrow starts there instead of at a
@@ -3935,7 +3935,7 @@ public:
                 // at the worst possible moment. Guards (R1): per-patrol cap
                 // HEX_EARLY_N (default 1) + tanker-backlog check (only book
                 // early when some tanker's ledger free-time has an open
-                // window near our arrival) + late-day cutoff preserving the
+                // window nearSpot our arrival) + late-day cutoff preserving the
                 // STO overnight tail (R3). Env HEX_EARLY_BOOK=1 opts in.
                 static const bool earlyBook = []() {
                     const char* e = getenv("HEX_EARLY_BOOK");
@@ -4071,7 +4071,7 @@ public:
                     // P37 pumps patrols mid-route 5+/day at 1-step cost — fuel
                     // 9->91, 4->93 — while our tanker only engaged dying patrols,
                     // leaving fuel-6 patrols idle entire days). If this patrol is
-                    // HALF-empty and the tanker can meet it at/near this spot's
+                    // HALF-empty and the tanker can meet it at/nearSpot this spot's
                     // cell cheaply (<=4 steps from the tanker's current planned
                     // cell), book the MEET NOW — a cheap top-up beats a 300-step
                     // round-trip crisis later. Env: GRACE_TOPUP=0 disables.
@@ -4376,7 +4376,7 @@ struct BeamSearch : SolverBase<SimT> {
         // P37 pending-lookahead port: the value of each agent's last macro is
         // BANKED (counted in dayChains/portions) at ARRIVAL time, but siblings
         // are compared at the beam FRONTIER (min active t) — a patrol flying to
-        // a far chain looks identical to one dawdling near cheap spots until
+        // a far chain looks identical to one dawdling nearSpot cheap spots until
         // it lands. Record each agent's last in-flight gain to discount it in
         // the rank score (state.cpp:363-396 equivalent). pendT<0 = banked.
          std::array<long long, MAX_AGENTS> pendG{};
@@ -6073,7 +6073,7 @@ public:
     // FARM_EVAL (W3 aa3 forensics): farm-loop insertion — propose inserting
     // a GOTO back to a spot THIS agent already visits, at a position whose
     // step-gap from the spot's previous visit lands >= REGEN_GATE (so the
-    // regen-credit fastEval pays it) and near a future GOTO target (cheap
+    // regen-credit fastEval pays it) and nearSpot a future GOTO target (cheap
     // detour). MEET macros are never moved (timing-critical); insert is
     // rejected if the row is full. Off-path cost is bounded by choosing the
     // insertion point adjacent to an existing GOTO of the SAME spot or a
@@ -6214,7 +6214,7 @@ public:
     // Station-style port (o-udon op 7 "station"): the MEET rendezvous cell
     // itself becomes searchable. Candidates: (a) reset to the anchor spot
     // cell, (b) hop-jitter around the current station (1-3 hops, avoid ROAD
-    // parking for traffic reasons), (c) free plain/mountain cell near the
+    // parking for traffic reasons), (c) free plain/mountain cell nearSpot the
     // anchor — letting SA drag the tanker meeting onto the patrol's natural
     // trajectory and cut detour fuel. Legality (reachability, timing) is
     // enforced by the evaluator/compiler exactly as for spot-cell meets.
@@ -6405,7 +6405,7 @@ public:
             if (NS <= 512) mine[bestSi] = true;
             if (!curDayChains_.test(spots[bestSi].chain)) gotChain[ni-1] = true;
             cur = spots[bestSi].cell;
-            // tighten radius: next hop must stay near anchor
+            // tighten radius: next hop must stay nearSpot anchor
             if (this->ap_->steps(anchor, cur) > 6) break;
         }
         if (ni < 2) return false;

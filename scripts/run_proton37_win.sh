@@ -170,7 +170,12 @@ else
     done
 fi
 if [ -z "${PROXY_TOKEN:-}" ]; then
-  PROXY_TOKEN=$(grep -m1 '^# HEXUDON_TOKEN=' "$HERE/.env" | cut -d= -f2-)
+  # NOTE: grep exits 1 on no-match -> under set -e this pipeline killed the
+  # script SILENTLY on Windows boxes whose .env lacks the commented second
+  # token line (diagnosed: .env+python+server all OK, died right after the
+  # instance banner). Neutralize the exit status; the empty-string check
+  # below reports it properly.
+  PROXY_TOKEN=$(grep -m1 '^# HEXUDON_TOKEN=' "$HERE/.env" | cut -d= -f2- || true)
 fi
 if [ -z "$PROXY_TOKEN" ]; then
   echo "FATAL: no opponent token (set PROXY_TOKEN or uncomment a second HEXUDON_TOKEN in .env)" >&2

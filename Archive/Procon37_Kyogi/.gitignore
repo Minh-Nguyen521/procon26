@@ -1,0 +1,13 @@
+*.json
+!/match_info/*.json
+!/match_info/**/*.json
+/main
+/.build/
+/build/
+__pycache__/
+*.py[cod]
+/runtime/
+.env
+.github/
+.clang-format
+.clang-tidy

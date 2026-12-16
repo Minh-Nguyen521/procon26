@@ -14,7 +14,7 @@ build-cmake/
 test_games/
 
 # archive of reference materials (opponent solvers, problem data) — too heavy / embedded git repos
-# Archive/
+Archive/
 Archive.zip
 Testing/
 __pycache__/
